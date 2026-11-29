@@ -236,7 +236,7 @@ public sealed partial class MainWindow : Window
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     if (_closed || _seekTest is not null) return;
-                    _seekTest = new SeekTest(this, _player, DispatcherQueue, duration, _status);
+                    _seekTest = new SeekTest(this, _player, _source!, DispatcherQueue, duration, _status);
                     _seekTest.Start();
                 });
             }
@@ -245,6 +245,7 @@ public sealed partial class MainWindow : Window
         };
         _player.MediaFailed += (_, e) =>
         {
+            _seekTest?.Abort("MediaFailed");
             AppLog.Error($"MediaFailed error={e.Error} hr=0x{e.ExtendedErrorCode?.HResult:X8} msg={e.ErrorMessage}");
             // The raw HRESULT text stays in the log; a clean source error, if there is one, wins.
             DispatcherQueue.TryEnqueue(() =>
@@ -252,7 +253,11 @@ public sealed partial class MainWindow : Window
                 if (_status.Error is null) ShowError("Playback failed");
             });
         };
-        _player.MediaEnded += (_, _) => AppLog.Info("MediaEnded");
+        _player.MediaEnded += (_, _) =>
+        {
+            AppLog.Info("MediaEnded");
+            _seekTest?.Abort("MediaEnded");
+        };
         var session = _player.PlaybackSession;
         session.PlaybackStateChanged += (s, _) => AppLog.Info($"state={s.PlaybackState} pos={s.Position:hh\\:mm\\:ss\\.f}");
         session.BufferingStarted += (s, _) =>

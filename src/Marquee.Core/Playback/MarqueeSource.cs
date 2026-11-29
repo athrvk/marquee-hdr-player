@@ -45,6 +45,7 @@ public sealed class MarqueeSource : IDisposable
     private SourceState _sourceState = new SourceState.Streaming();
     private Action<SourceState>? _sourceStateChanged;
     private Action<EndReason, string?>? _ended;
+    private Action<TimeSpan, TimeSpan>? _seekLanded;
     private int _started;
     private int _videoSamplesServed;
     private int _audioSamplesServed;
@@ -209,6 +210,18 @@ public sealed class MarqueeSource : IDisposable
         remove { lock (_logGate) _ended -= value; }
     }
 
+    /// <summary>
+    /// Raised once per real seek (never for the initial start or a resume), right after the actual start was reported to
+    /// Media Foundation, with the requested target (clamped to [0, Duration - 1 s]) and the actual start, both on
+    /// Media Foundation's 0-based timeline. Raised on a background thread; handlers must be quick, and exceptions they
+    /// throw are swallowed.
+    /// </summary>
+    public event Action<TimeSpan, TimeSpan>? SeekLanded
+    {
+        add { lock (_logGate) _seekLanded += value; }
+        remove { lock (_logGate) _seekLanded -= value; }
+    }
+
     /// <summary>How the source ended on its own (the latest end), or null while running, after a seek, or if it was disposed first.</summary>
     public EndReason? EndedWith => _pump.EndedWith;
 
@@ -365,6 +378,18 @@ public sealed class MarqueeSource : IDisposable
         {
             try { handler(state); }
             catch { /* a subscriber must not break the network thread */ }
+        }
+    }
+
+    private void RaiseSeekLanded(TimeSpan target, TimeSpan actual)
+    {
+        Action<TimeSpan, TimeSpan>? handlers;
+        lock (_logGate) handlers = _seekLanded;
+        if (handlers is null) return;
+        foreach (Action<TimeSpan, TimeSpan> handler in handlers.GetInvocationList())
+        {
+            try { handler(target, actual); }
+            catch { /* a subscriber must not break the seek */ }
         }
     }
 
@@ -531,6 +556,7 @@ public sealed class MarqueeSource : IDisposable
             request.SetActualStartPosition(onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
             RaiseLog($"seek to {target}: starting at {actual}");
             Volatile.Read(ref _startReported)?.Invoke(actual);
+            RaiseSeekLanded(target - StartPosition, onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
         }
         catch (Exception ex)
         {

@@ -152,6 +152,32 @@ public class SeekTests
     }
 
     [FfmpegFact]
+    public async Task SeekLanded_fires_once_per_seek_with_the_actual_start_within_one_gop()
+    {
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
+        var landings = new ConcurrentQueue<(TimeSpan Target, TimeSpan Actual)>();
+        source.SeekLanded += (t, a) => landings.Enqueue((t, a));
+        source.SeekLanded += (_, _) => throw new InvalidOperationException("a faulty subscriber must not break seeking");
+        using var session = new Session(source);
+        await session.PlayAsync();
+        Assert.Empty(landings); // the initial start is not a seek
+
+        var target = TimeSpan.FromSeconds(21.3);
+        await session.SeekAsync(target);
+        Assert.True(await session.WaitUntilAsync(() => landings.Count == 1, Wait), session.ToString());
+        Assert.True(landings.TryPeek(out var landing));
+        Assert.Equal(target, landing.Target);
+        Assert.True(landing.Actual <= landing.Target && landing.Actual >= landing.Target - Gop,
+            $"target {landing.Target}, actual {landing.Actual}");
+
+        session.Pause();
+        session.Play();
+        await Task.Delay(500);
+        Assert.Single(landings); // a resume is not a seek
+    }
+
+    [FfmpegFact]
     public async Task Resume_after_pause_does_not_rereport_start()
     {
         var env = await PlaybackEnvironment.DetectAsync();
