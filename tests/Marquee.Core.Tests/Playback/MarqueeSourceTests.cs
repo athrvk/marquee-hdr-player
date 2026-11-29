@@ -144,6 +144,53 @@ public class MarqueeSourceTests
     }
 
     [FfmpegFact]
+    public async Task Plays_hevc_bframes_mkv_to_end()
+    {
+        await PlayFileToEndAsync(SyntheticClips.HevcBframesMkv());
+    }
+
+    [FfmpegFact]
+    public async Task Plays_h264_bframes_mp4_to_end()
+    {
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.H264BframesMp4()), env);
+
+        // The first DTS is negative (edit list) but the first presented frame is at 0: playback starts at 0.
+        Assert.Equal(TimeSpan.Zero, source.StartPosition);
+        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+    }
+
+    [FfmpegFact]
+    public async Task Decode_timestamps_are_monotonic_per_stream()
+    {
+        var env = await PlaybackEnvironment.DetectAsync();
+        foreach (var path in new[] { SyntheticClips.HevcBframesMkv(), SyntheticClips.H264BframesMp4() })
+        {
+            using var source = MarqueeSource.Open(new FileByteSource(path), env);
+            var served = new ConcurrentQueue<(int Stream, TimeSpan Pts, TimeSpan? Dts)>();
+            source.SampleServed = (stream, pts, dts) => served.Enqueue((stream, pts, dts));
+
+            AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+
+            var video = served.Where(s => s.Stream == source.Video!.Index).ToArray();
+            Assert.True(video.Length >= 100, $"{Path.GetFileName(path)}: only {video.Length} video samples");
+            foreach (var group in served.GroupBy(s => s.Stream))
+            {
+                TimeSpan? last = null;
+                foreach (var s in group)
+                {
+                    if (s.Dts is not { } dts) continue; // no container DTS: left unset for Media Foundation to reorder
+                    Assert.True(last is null || dts >= last,
+                        $"{Path.GetFileName(path)} stream {group.Key}: decode time {dts} after {last} (pts {s.Pts})");
+                    last = dts;
+                }
+            }
+            // The B-frame stream really is reordered: presentation times are not monotonic in decode order.
+            Assert.Contains(video.Zip(video.Skip(1)), pair => pair.Second.Pts < pair.First.Pts);
+        }
+    }
+
+    [FfmpegFact]
     public async Task Plays_mp4_to_end()
     {
         await PlayFileToEndAsync(SyntheticClips.H264AacMp4());

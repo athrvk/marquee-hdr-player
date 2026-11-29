@@ -42,6 +42,7 @@ public sealed class MarqueeSource : IDisposable
     private int _videoSamplesServed;
     private int _audioSamplesServed;
     private long _lastAudioTimestampTicks = -1;
+    private Action<int, TimeSpan, TimeSpan?>? _sampleServed;
     private readonly IReadOnlyList<string> _openNotes;
     private readonly object _logGate = new();
     private Action<string>? _log;
@@ -188,6 +189,13 @@ public sealed class MarqueeSource : IDisposable
     internal TimeSpan? LastAudioTimestampServed =>
         Interlocked.Read(ref _lastAudioTimestampTicks) is var t and >= 0 ? TimeSpan.FromTicks(t) : null;
 
+    /// <summary>Test seam: called with (stream index, presentation time, decode time) for each sample handed to Media Foundation.</summary>
+    internal Action<int, TimeSpan, TimeSpan?>? SampleServed
+    {
+        get => Volatile.Read(ref _sampleServed);
+        set => Volatile.Write(ref _sampleServed, value);
+    }
+
     /// <summary>
     /// Opens the container, picks the streams and starts reading ahead. Takes ownership of <paramref name="source"/>:
     /// it is disposed with this object, or before <see cref="Open"/> throws.
@@ -311,8 +319,11 @@ public sealed class MarqueeSource : IDisposable
         }
     }
 
+    // The decode timestamp is passed on only when the container gave a real DTS. Substituting the PTS where it is
+    // missing (e.g. the first packets of MKV B-frame video) makes decode times jump backwards; left unset, Media
+    // Foundation reorders by presentation time.
     private static PumpSample Compressed(DemuxPacket p, byte[] data, bool isKeyframe) =>
-        new(data, p.Timestamp, p.DecodeTimestamp ?? p.Timestamp, p.Duration, isKeyframe);
+        new(data, p.Timestamp, p.DecodeTimestamp, p.Duration, isKeyframe);
 
     /// <summary>
     /// Called from the constructor before the pump starts, and reads only values the demuxer computed at Open.
@@ -383,6 +394,7 @@ public sealed class MarqueeSource : IDisposable
             bool isVideo = request.StreamDescriptor is VideoStreamDescriptor;
             var stream = isVideo ? Video : Audio;
             MediaStreamSample? converted = null;
+            PumpSample? served = null;
             while (stream is not null && converted is null)
             {
                 var sample = await _pump.ReadAsync(stream.Index).ConfigureAwait(false);
@@ -390,6 +402,7 @@ public sealed class MarqueeSource : IDisposable
                 try
                 {
                     converted = ToMediaSample(sample, isVideo);
+                    served = sample;
                 }
                 catch (Exception ex)
                 {
@@ -401,6 +414,7 @@ public sealed class MarqueeSource : IDisposable
             request.Sample = converted;
             if (converted is not null)
             {
+                Volatile.Read(ref _sampleServed)?.Invoke(stream!.Index, served!.Timestamp, served.DecodeTimestamp);
                 if (isVideo) Interlocked.Increment(ref _videoSamplesServed);
                 else
                 {

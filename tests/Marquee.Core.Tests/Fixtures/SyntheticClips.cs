@@ -43,6 +43,22 @@ public static class SyntheticClips
         $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 0 {GopEvery2s} -sc_threshold 0 " +
         "-c:a aac -b:a 128k -t 8"));
 
+    // B-frames (bf 3): the muxer writes an edit list, so the first DTS is negative while the first PTS is 0.
+    private static readonly Lazy<string> H264Bframes = new(() => Generate("h264-bframes.mp4", _ =>
+        $"{Video} {Sine440} " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 3 {GopEvery2s} -sc_threshold 0 " +
+        "-c:a aac -b:a 128k -t 8"));
+
+    private static readonly Lazy<string> HevcBframes = new(() => Generate("hevc-bframes.mkv", _ =>
+        $"{Video} {Sine440} " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        $"-c:v libx265 -preset ultrafast -pix_fmt yuv420p {GopEvery2s} " +
+        "-x265-params keyint=48:min-keyint=48:scenecut=0:open-gop=0:bframes=3:log-level=error " +
+        "-c:a aac -b:a 128k -t 8"));
+
     private static readonly Lazy<string> Eac3Only = new(() => Generate("eac3-only.mkv", _ =>
         $"{Sine440} " +
         "-filter_complex \"[0:a]aformat=sample_fmts=fltp:channel_layouts=5.1(side)[a0]\" " +
@@ -134,6 +150,12 @@ public static class SyntheticClips
 
     /// <summary>H.264 320x240 24 fps + AAC stereo in MP4, 8 s.</summary>
     public static string H264AacMp4() => H264Aac.Value;
+
+    /// <summary>H.264 320x240 24 fps with 3 B-frames + AAC stereo in MP4 (edit list: first DTS negative), 8 s.</summary>
+    public static string H264BframesMp4() => H264Bframes.Value;
+
+    /// <summary>HEVC 320x240 24 fps with bframes=3 + AAC stereo in MKV (no container DTS), 8 s.</summary>
+    public static string HevcBframesMkv() => HevcBframes.Value;
 
     /// <summary>E-AC-3 5.1(side) only, eng default, in MKV, 8 s.</summary>
     public static string Eac3OnlyMkv() => Eac3Only.Value;
