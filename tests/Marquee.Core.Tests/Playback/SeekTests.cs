@@ -179,6 +179,37 @@ public class SeekTests
     }
 
     [FfmpegFact]
+    public async Task Seek_while_paused_plays_on_from_the_new_position()
+    {
+        // ← / → while paused: Media Foundation holds requests from before the seek; answering them empty must not
+        // end either stream.
+        foreach (var env in new[] { await PlaybackEnvironment.DetectAsync(), new PlaybackEnvironment(false, false) })
+        {
+            using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
+            using var session = new Session(source);
+            await session.PlayAsync();
+            await Task.Delay(1000);
+            session.Pause();
+            await Task.Delay(500);
+
+            var landed = await session.SeekAsync(TimeSpan.FromSeconds(30.5));
+            await Task.Delay(300);
+            int frames = session.Frames, audio = source.AudioSamplesServed;
+            session.Play();
+
+            Assert.True(await session.WaitUntilAsync(
+                    () => session.Frames >= frames + 10 && source.AudioSamplesServed > audio + 10 && session.Position > landed + TimeSpan.FromSeconds(0.5),
+                    Wait),
+                $"did not play on after a seek while paused ({env}): {session}");
+            Assert.InRange(landed, TimeSpan.FromSeconds(28.5), TimeSpan.FromSeconds(31));
+            Assert.InRange(session.Position, TimeSpan.FromSeconds(28.5), TimeSpan.FromSeconds(33));
+            Assert.Equal(0, session.EndedCount);
+            Assert.True(session.Failure is null, session.ToString());
+            Assert.Contains(session.Logs, l => l.Contains("seek to", StringComparison.Ordinal));
+        }
+    }
+
+    [FfmpegFact]
     public async Task Audio_only_seek_lands_within_1s()
     {
         // Both routes: compressed to Windows (when the Dolby decoder is present) and decoded to PCM by FFmpeg.
@@ -270,7 +301,17 @@ public class SeekTests
     }
 
     [FfmpegFact]
-    public async Task Seek_during_an_http_stall_resumes_from_the_new_position()
+    public Task Seek_during_an_http_stall_resumes_from_the_new_position() => SeekDuringStallAsync(pausedFirst: false);
+
+    [FfmpegFact]
+    public Task Seek_while_paused_during_an_http_stall_plays_on_after_play() => SeekDuringStallAsync(pausedFirst: true);
+
+    /// <summary>
+    /// The pump is blocked in a read behind a server stall and Media Foundation has requests pending (starved), then a
+    /// seek, optionally while paused (the spec's "repeat while paused and right after a seek"); the requests from
+    /// before the seek are answered empty, and playback must go on from the new position on both streams.
+    /// </summary>
+    private static async Task SeekDuringStallAsync(bool pausedFirst)
     {
         var bytes = File.ReadAllBytes(SyntheticClips.HevcEac3LongMkv());
         long pauseAt = bytes.Length / 20; // about 3 s in: reached while the pump is still filling its queues
@@ -304,6 +345,11 @@ public class SeekTests
         long pauseEnds = handler.PauseEndsAt!.Value;
         Assert.True(Environment.TickCount64 < pauseEnds - 2000, "too little of the stall left to seek in");
 
+        if (pausedFirst)
+        {
+            session.Pause();
+            await Task.Delay(300);
+        }
         var target = TimeSpan.FromSeconds(40);
         int requests = handler.RequestCount;
         int framesAtSeek = session.Frames;
@@ -321,6 +367,7 @@ public class SeekTests
         long completedAt = Environment.TickCount64;
         Assert.True(completedAt - pauseEnds < 2000, $"the seek completed {completedAt - pauseEnds} ms after the stall ended: {session}");
         Assert.InRange(landed, target - Gop, target + TimeSpan.FromSeconds(0.5));
+        if (pausedFirst) session.Play();
         int frames = session.Frames;
         Assert.True(await session.WaitUntilAsync(() => session.Frames >= frames + 10, TimeSpan.FromSeconds(2)),
             $"no frames within 2 s of the seek (frames at the seek {framesAtSeek}, at its completion {frames}; state {session.PlaybackSession.PlaybackState}): {session}");

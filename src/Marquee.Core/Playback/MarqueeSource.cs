@@ -485,7 +485,7 @@ public sealed class MarqueeSource : IDisposable
             var request = args.Request;
             var requested = request.StartPosition;
             bool first = Interlocked.Exchange(ref _started, 1) == 0;
-            if (first && (requested is null || requested.Value <= TimeSpan.Zero))
+            if (first && (requested is null || requested.Value <= TimeSpan.Zero || !_canSeek))
             {
                 request.SetActualStartPosition(TimeSpan.Zero); // StartPosition, on Media Foundation's timeline
                 return;
