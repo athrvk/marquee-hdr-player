@@ -1,7 +1,7 @@
 namespace Marquee.Core;
 
-/// <summary>Command line: <c>Marquee.exe &lt;file | http(s) url | .m3u/.m3u8&gt; [--log] [--overlay-check]</c>.</summary>
-public sealed record LaunchArgs(string Source, bool Log, bool OverlayCheck)
+/// <summary>Command line: <c>Marquee.exe &lt;file | http(s) url | .m3u/.m3u8&gt; [--log] [--overlay-check] [--seek-test]</c>.</summary>
+public sealed record LaunchArgs(string Source, bool Log, bool OverlayCheck, bool SeekTest = false)
 {
     /// <summary>
     /// The first non-flag argument is the source; a <c>.m3u</c>/<c>.m3u8</c> file is replaced by its first http(s) entry.
@@ -12,19 +12,20 @@ public sealed record LaunchArgs(string Source, bool Log, bool OverlayCheck)
     {
         ArgumentNullException.ThrowIfNull(args);
         string? source = null;
-        bool log = false, overlayCheck = false;
+        bool log = false, overlayCheck = false, seekTest = false;
         foreach (var arg in args)
         {
             if (arg.Equals("--log", StringComparison.OrdinalIgnoreCase)) log = true;
             else if (arg.Equals("--overlay-check", StringComparison.OrdinalIgnoreCase)) overlayCheck = true;
+            else if (arg.Equals("--seek-test", StringComparison.OrdinalIgnoreCase)) seekTest = true;
             else if (source is null && !arg.StartsWith("--", StringComparison.Ordinal)) source = arg;
         }
 
         if (string.IsNullOrWhiteSpace(source))
-            throw new ArgumentException("No source given. Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check]");
+            throw new ArgumentException("No source given. Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check] [--seek-test]");
 
         if (IsPlaylist(source)) source = FirstHttpEntry(source);
-        return new LaunchArgs(source, log, overlayCheck);
+        return new LaunchArgs(source, log, overlayCheck, seekTest);
     }
 
     private static bool IsPlaylist(string source) =>

@@ -19,6 +19,13 @@ public sealed class LaunchArgsTests : IDisposable
     }
 
     [Fact]
+    public void Parses_seek_test_flag()
+    {
+        Assert.True(LaunchArgs.Parse(["http://127.0.0.1:1/x/0", "--seek-test"]).SeekTest);
+        Assert.False(LaunchArgs.Parse(["http://127.0.0.1:1/x/0"]).SeekTest);
+    }
+
+    [Fact]
     public void Flags_may_come_before_the_source()
     {
         var args = LaunchArgs.Parse(["--overlay-check", "http://127.0.0.1:1/x/0"]);

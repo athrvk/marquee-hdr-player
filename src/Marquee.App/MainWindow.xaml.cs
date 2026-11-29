@@ -23,6 +23,7 @@ public sealed partial class MainWindow : Window
     readonly IntPtr _hwnd;
     MarqueeSource? _source;
     OverlayCheck? _overlayCheck;
+    SeekTest? _seekTest;
     readonly PlaybackStatus _status = new(TimeProvider.System);
     StatusOverlay? _statusOverlay;
     readonly Stopwatch _seekClock = Stopwatch.StartNew();
@@ -229,6 +230,18 @@ public sealed partial class MainWindow : Window
         {
             var ps = s.PlaybackSession;
             AppLog.Info($"MediaOpened natural={ps.NaturalVideoWidth}x{ps.NaturalVideoHeight} duration={ps.NaturalDuration} canSeek={ps.CanSeek}");
+            if (_launch is { SeekTest: true } && ps.CanSeek && ps.NaturalDuration > SeekTest.MinDuration)
+            {
+                var duration = ps.NaturalDuration;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_closed || _seekTest is not null) return;
+                    _seekTest = new SeekTest(this, _player, DispatcherQueue, duration, _status);
+                    _seekTest.Start();
+                });
+            }
+            else if (_launch is { SeekTest: true })
+                AppLog.Warn("seek test: not started (source can't seek or is too short)");
         };
         _player.MediaFailed += (_, e) =>
         {
@@ -269,6 +282,7 @@ public sealed partial class MainWindow : Window
         // Dispose also blocks any later switch. Each step is guarded so one failure can't skip the rest.
         Teardown("hdr session dispose", _hdr.Dispose);
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
+        Teardown("seek test stop", () => _seekTest?.Stop());
         Teardown("status overlay close", () => _statusOverlay?.Close());
         Teardown("status dispose", _status.Dispose);
         // Unbind the player from the MediaPlayerElement before disposing it. Disposing a MediaPlayer the element still
