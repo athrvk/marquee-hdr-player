@@ -5,6 +5,11 @@ namespace Marquee.Core.IO;
 /// Threading: a single consumer calls Read, Seek, Length and Position (no concurrent calls).
 /// Only <see cref="InterruptRead"/> and Dispose may be called from another thread; Dispose aborts a blocked Read.
 /// <see cref="ClearInterrupt"/> belongs to the consumer thread.
+/// <para>
+/// Wrappers (a source that delegates to another) must forward <b>both</b> <see cref="InterruptRead"/> and
+/// <see cref="ClearInterrupt"/>: the defaults do nothing, so a wrapper that forgets one silently swallows interrupts
+/// or leaves a stale one behind.
+/// </para>
 /// </summary>
 public interface IByteSource : IDisposable
 {
@@ -35,12 +40,28 @@ public interface IByteSource : IDisposable
     /// What happens with no Read in progress depends on the source, and is one of two kinds:
     /// <list type="bullet">
     /// <item><b>Sticky</b> (<see cref="ReadAheadSource"/>, the source a demuxer consumer reads through): the interrupt is
-    /// kept until it ends the next Read (or the one in progress), so it is never lost to a race with the consumer.
-    /// The consumer discards a stale one with <see cref="ClearInterrupt"/> before checking why it was interrupted.</item>
+    /// kept until it ends the next Read (or the one in progress), or until <see cref="ClearInterrupt"/>. It is never
+    /// lost, but it can arrive late: an interrupt whose reason the consumer has already handled ends a later, unrelated
+    /// Read (a <i>phantom</i>). Through <see cref="Demux.MediaDemuxer"/> a phantom is not harmless: the demuxer then
+    /// refuses to read until a Seek. The consumer protocol below rules phantoms out.</item>
     /// <item><b>In progress only</b> (<see cref="ResilientHttpSource"/>, read only by a <see cref="ReadAheadSource"/>
     /// producer, which re-issues interrupts itself): with no Read in progress it does nothing, so it can never end a
     /// later read. <see cref="ClearInterrupt"/> has nothing to do.</item>
     /// </list>
+    /// <para>
+    /// <b>Required consumer protocol</b> for a sticky source (e.g. a pump that interrupts its own reads to seek):
+    /// <list type="number">
+    /// <item>One lock (the consumer's own, taken before the source's) pairs the interrupt with its reason. The requester
+    /// records its reason (e.g. the pending seek) <i>and</i> calls <see cref="InterruptRead"/> under that lock; the
+    /// consumer calls <see cref="ClearInterrupt"/> <i>and</i> takes the reason under the same lock. A reason the consumer
+    /// takes therefore never leaves its interrupt behind, and an interrupt never arrives without a reason to find.</item>
+    /// <item>Defense in depth: if a Read (or <c>MediaDemuxer.TryReadPacket</c>) is interrupted and no reason is pending,
+    /// treat it as a phantom and recover by re-seeking to the current resume point; never just read again, which with a
+    /// demuxer would throw again forever.</item>
+    /// </list>
+    /// Do not interrupt a source that cannot seek (<see cref="CanSeek"/> false) while a demuxer reads it: an interrupted
+    /// demuxer needs a successful Seek before it reads again, and such a source has no way to provide one.
+    /// </para>
     /// Implementations must return promptly and never wait on the reading thread (wrappers may call it under a lock).
     /// The default does nothing (for sources whose reads never block for long).
     /// </summary>
@@ -50,8 +71,8 @@ public interface IByteSource : IDisposable
 
     /// <summary>
     /// Discards a kept (sticky) <see cref="InterruptRead"/> that has not yet ended a Read. Consumer thread only.
-    /// A consumer that reacts to interrupts calls this first and then checks its own reason for being interrupted
-    /// (e.g. a pending seek); an interrupt sent after the clear then ends the next Read, so none is ever lost.
+    /// Call it under the same consumer lock in which the interrupt's reason is taken (see the protocol on
+    /// <see cref="InterruptRead"/>); clearing outside that lock can drop an interrupt or leave a phantom.
     /// The default does nothing (sources without sticky interrupts).
     /// </summary>
     void ClearInterrupt()

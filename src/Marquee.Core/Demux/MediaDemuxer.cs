@@ -17,6 +17,20 @@ namespace Marquee.Core.Demux;
 /// demux thread disposes the demuxer afterwards.
 /// </para>
 /// <para>
+/// Interrupts: after a <see cref="ReadInterruptedException"/> the demuxer reads nothing until a <see cref="Seek"/>
+/// succeeds (every <see cref="TryReadPacket"/> throws it again). With a sticky source (<see cref="ReadAheadSource"/>),
+/// follow the consumer protocol on <see cref="IByteSource.InterruptRead"/>:
+/// <list type="number">
+/// <item>the requester records its reason (e.g. the pending seek) and calls <c>InterruptRead</c> under one consumer
+/// lock; the demux thread calls <c>ClearInterrupt</c> and takes the reason under that same lock (lock order: the
+/// consumer's lock, then the source's), so no interrupt outlives its reason;</item>
+/// <item>if <see cref="TryReadPacket"/> throws <see cref="ReadInterruptedException"/> with no reason pending (a phantom),
+/// recover by seeking to the current resume point; reading again would only throw again, forever.</item>
+/// </list>
+/// Never interrupt a source that cannot seek (<see cref="IByteSource.CanSeek"/> false): the required Seek then fails
+/// (<c>ESPIPE</c>), so an interrupted demuxer could never read again.
+/// </para>
+/// <para>
 /// Source failures surface from <see cref="Open"/>, <see cref="TryReadPacket"/> and <see cref="Seek"/>
 /// as the source's own exception (typically <see cref="SourceFailedException"/>).
 /// </para>
@@ -82,8 +96,13 @@ public sealed unsafe class MediaDemuxer : IDisposable
 
     /// <summary>
     /// Opens the container and reads its stream info. Throws <see cref="ReadInterruptedException"/> if the source's
-    /// <see cref="IByteSource.InterruptRead"/> ended a read during the open (nothing is left open; it can be retried),
+    /// <see cref="IByteSource.InterruptRead"/> ended a read during the open (nothing is left open),
     /// <see cref="InvalidDataException"/> for unreadable input, or the source's own failure exception.
+    /// <para>
+    /// To retry after <see cref="ReadInterruptedException"/>, first call <c>source.ClearInterrupt()</c> (a sticky
+    /// interrupt may still be pending) and <c>source.Seek(0)</c>: the open read part of the source, and a new open
+    /// assumes the source is at offset 0.
+    /// </para>
     /// </summary>
     public static MediaDemuxer Open(IByteSource source)
     {

@@ -331,6 +331,8 @@ public class MarqueeSourceTests
         public bool CanSeek => inner.CanSeek;
         public long Position => inner.Position;
         public int Read(Span<byte> buffer) => inner.Read(buffer);
+        public void InterruptRead() => inner.InterruptRead();
+        public void ClearInterrupt() => inner.ClearInterrupt();
         public long Seek(long offset) => inner.Seek(offset);
 
         public void Dispose()
@@ -348,6 +350,8 @@ public class MarqueeSourceTests
         public long Position => inner.Position;
         public long Seek(long offset) => inner.Seek(offset);
         public void Dispose() => inner.Dispose();
+        public void InterruptRead() => inner.InterruptRead();
+        public void ClearInterrupt() => inner.ClearInterrupt();
 
         public int Read(Span<byte> buffer)
         {

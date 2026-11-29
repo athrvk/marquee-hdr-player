@@ -334,6 +334,25 @@ public class MediaDemuxerTests
         }
     }
 
+    [FfmpegFact]
+    public void Interrupted_seek_keeps_the_demuxer_waiting_for_a_seek()
+    {
+        // MPEG-TS seeks by binary search over timestamps, so av_seek_frame reads; a pending (sticky) interrupt ends it.
+        using var readAhead = new ReadAheadSource(new FileByteSource(SyntheticClips.HevcAacTs()), 64 * 1024);
+        using var demuxer = MediaDemuxer.Open(readAhead);
+        Assert.True(demuxer.TryReadPacket(out _));
+
+        readAhead.InterruptRead();
+        Assert.Throws<ReadInterruptedException>(() => demuxer.Seek(TimeSpan.FromSeconds(4)));
+
+        // The failed seek did not count as the seek the demuxer needs.
+        Assert.Throws<ReadInterruptedException>(() => demuxer.TryReadPacket(out _));
+
+        demuxer.Seek(TimeSpan.FromSeconds(4));
+        Assert.True(demuxer.TryReadPacket(out var packet));
+        Assert.InRange(packet.Timestamp, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(6));
+    }
+
     [Fact]
     public void Parses_dovi_configuration_record()
     {
@@ -368,6 +387,8 @@ public class MediaDemuxerTests
         }
 
         public void InterruptRead() => inner.InterruptRead();
+
+        public void ClearInterrupt() => inner.ClearInterrupt();
 
         public void Dispose() => inner.Dispose();
     }
