@@ -11,8 +11,9 @@ namespace Marquee.Core.IO;
 /// <para>
 /// Interrupts come in two layers:
 /// <list type="bullet">
-/// <item><see cref="InterruptRead"/> wakes this source's own consumer <see cref="Read"/> (blocked waiting for the
-/// producer), which throws <see cref="ReadInterruptedException"/>. The producer is left alone and keeps filling.</item>
+/// <item><see cref="InterruptRead"/> is sticky and consumer-facing: it ends this source's own consumer <see cref="Read"/>
+/// in progress (blocked waiting for the producer), or else the next one, with <see cref="ReadInterruptedException"/>;
+/// <see cref="ClearInterrupt"/> discards one that is still pending. The producer is left alone and keeps filling.</item>
 /// <item>An out-of-window <see cref="Seek"/> (and <see cref="Dispose"/>) interrupts the producer's inner read when it is
 /// for a position the consumer has left, so a stalled read is abandoned and the pending seek runs at once.</item>
 /// </list>
@@ -48,7 +49,7 @@ public sealed class ReadAheadSource : IByteSource
     private long _length = -1;
     private bool _canSeek;
 
-    // Consumer side: a Read call is in progress / InterruptRead asked it to end.
+    // Consumer side: a Read call is in progress / a sticky InterruptRead is waiting to end a Read.
     private bool _readInProgress;
     private bool _interruptRequested;
 
@@ -121,12 +122,19 @@ public sealed class ReadAheadSource : IByteSource
             }
 
             _readInProgress = true;
-            _interruptRequested = false;
             try
             {
                 while (true)
                 {
                     ThrowIfDisposed();
+
+                    // Before data: the consumer asked to stop, and returning data instead would lose its interrupt.
+                    if (_interruptRequested)
+                    {
+                        _interruptRequested = false; // used up: it ends exactly this Read
+                        throw new ReadInterruptedException();
+                    }
+
                     if (_buffered > 0)
                     {
                         return CopyOut(buffer);
@@ -152,17 +160,11 @@ public sealed class ReadAheadSource : IByteSource
                     {
                         Monitor.Wait(_gate);
                     }
-
-                    if (_interruptRequested)
-                    {
-                        throw new ReadInterruptedException();
-                    }
                 }
             }
             finally
             {
                 _readInProgress = false;
-                _interruptRequested = false;
             }
         }
     }
@@ -212,18 +214,31 @@ public sealed class ReadAheadSource : IByteSource
     }
 
     /// <summary>
-    /// Makes a consumer <see cref="Read"/> in progress right now throw <see cref="ReadInterruptedException"/>. With no
-    /// Read in progress it does nothing. The producer and its inner read are not touched (no data is lost).
+    /// Sticky: makes the consumer <see cref="Read"/> in progress, or else the next one, throw
+    /// <see cref="ReadInterruptedException"/>. It ends exactly one Read (several interrupts before it are one), and
+    /// <see cref="ClearInterrupt"/> discards it. The producer and its inner read are not touched (no data is lost).
+    /// Safe from any thread; does nothing after Dispose.
     /// </summary>
     public void InterruptRead()
     {
         lock (_gate)
         {
-            if (_readInProgress)
+            if (_disposed)
             {
-                _interruptRequested = true;
-                Monitor.PulseAll(_gate);
+                return;
             }
+
+            _interruptRequested = true;
+            Monitor.PulseAll(_gate);
+        }
+    }
+
+    /// <summary>Discards a pending <see cref="InterruptRead"/> that has not ended a Read yet. Consumer thread only.</summary>
+    public void ClearInterrupt()
+    {
+        lock (_gate)
+        {
+            _interruptRequested = false;
         }
     }
 
@@ -404,7 +419,10 @@ public sealed class ReadAheadSource : IByteSource
 
                 if (failure is ReadInterruptedException)
                 {
-                    continue; // not a failure and nothing was read: read the same position again
+                    // Not a failure and nothing was read: try again. If the interrupt hit the inner Seek, that seek
+                    // may not have happened, so keep it pending (it is the current generation's; nothing newer exists).
+                    _pendingSeek ??= seek;
+                    continue;
                 }
 
                 if (failure is not null)

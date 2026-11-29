@@ -209,28 +209,68 @@ public class ReadAheadSourceTests
         Assert.Equal(data.AsSpan(100, 500).ToArray(), ReadExactly(ra, 500));
     }
 
-    [Fact]
-    public void Interrupt_with_no_read_in_progress_is_harmless()
+    private static byte[] ReadToEnd(IByteSource source, IEnumerable<byte> head)
     {
-        byte[] data = MakeData(300_000);
-        var inner = new MemorySource(data);
-        using var ra = new ReadAheadSource(inner, 10_000);
-
-        ra.InterruptRead();
-        byte[] head = ReadExactly(ra, 1_000);
-        ra.InterruptRead();
-        ra.InterruptRead();
-
         var all = new List<byte>(head);
         var buf = new byte[7_777];
         int n;
-        while ((n = ra.Read(buf)) > 0)
+        while ((n = source.Read(buf)) > 0)
         {
             all.AddRange(buf.AsSpan(0, n).ToArray());
         }
 
-        Assert.Equal(data, all.ToArray());
+        return all.ToArray();
+    }
+
+    [Fact]
+    public void Interrupt_with_no_read_in_progress_ends_the_next_Read()
+    {
+        // Sticky: an interrupt between reads is kept (never lost), ends exactly the next Read, then is used up.
+        byte[] data = MakeData(300_000);
+        var inner = new MemorySource(data);
+        using var ra = new ReadAheadSource(inner, 10_000);
+        byte[] head = ReadExactly(ra, 1_000);
+
+        ra.InterruptRead();
+        ra.InterruptRead(); // a second one before any Read is the same single interrupt
+        Assert.Throws<ReadInterruptedException>(() => ra.Read(new byte[100]));
+
+        Assert.Equal(1_000, ra.Position);
+        Assert.Equal(data, ReadToEnd(ra, head));
+        Assert.Equal(0, inner.InterruptCalls); // the consumer interrupt never reaches the inner source
+    }
+
+    [Fact]
+    public void ClearInterrupt_discards_a_pending_interrupt()
+    {
+        byte[] data = MakeData(300_000);
+        var inner = new MemorySource(data);
+        using var ra = new ReadAheadSource(inner, 10_000);
+        byte[] head = ReadExactly(ra, 1_000);
+
+        ra.InterruptRead();
+        ra.ClearInterrupt();
+
+        Assert.Equal(data, ReadToEnd(ra, head));
         Assert.Equal(0, inner.InterruptCalls);
+    }
+
+    [Fact]
+    public void Seek_whose_inner_seek_is_interrupted_is_retried()
+    {
+        // A same-generation interrupt that hits the inner Seek must not drop the pending seek: the producer would
+        // otherwise read on from the old inner position and serve those bytes as the new position's.
+        byte[] data = MakeData(100_000);
+        var inner = new MemorySource(data);
+        using var ra = new ReadAheadSource(inner, 5_000);
+        ReadExactly(ra, 10);
+        WaitUntil(() => inner.BytesServed >= 5_010);
+
+        inner.InterruptNextSeek = true;
+        Assert.Equal(60_000, ra.Seek(60_000));
+
+        Assert.Equal(data.AsSpan(60_000, 500).ToArray(), ReadExactly(ra, 500));
+        Assert.False(inner.InterruptNextSeek, "the inner seek was never interrupted");
     }
 
     [Fact]
@@ -264,8 +304,7 @@ public class ReadAheadSourceTests
         };
         using var ra = new ReadAheadSource(http, 1024 * 1024);
         ReadExactly(ra, 1_000);
-        WaitUntil(() => http.Position == 200_000);
-        Thread.Sleep(100); // the producer is now blocked in the stalled body read
+        WaitUntil(() => handler.HangsEntered == 1); // the producer is now blocked in the stalled body read
 
         var read = Task.Run(() =>
         {
@@ -310,6 +349,15 @@ public class ReadAheadSourceTests
         public bool Interruptible { get; init; }
         public bool DisposeUnblocks { get; init; } = true;
         public bool HoldBeforeBlocking { get; init; }
+
+        /// <summary>The next Seek throws ReadInterruptedException without moving (an interrupted inner seek).</summary>
+        public bool InterruptNextSeek
+        {
+            get => Volatile.Read(ref _interruptNextSeek);
+            set => Volatile.Write(ref _interruptNextSeek, value);
+        }
+
+        private bool _interruptNextSeek;
         public long BytesServed => Interlocked.Read(ref _served);
         public int SeekCalls => Volatile.Read(ref _seekCalls);
         public int InterruptCalls => Volatile.Read(ref _interruptCalls);
@@ -370,6 +418,12 @@ public class ReadAheadSourceTests
             try
             {
                 Interlocked.Increment(ref _seekCalls);
+                if (InterruptNextSeek)
+                {
+                    InterruptNextSeek = false;
+                    throw new ReadInterruptedException();
+                }
+
                 _pos = offset;
                 return offset;
             }

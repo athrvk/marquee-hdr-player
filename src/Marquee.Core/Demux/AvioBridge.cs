@@ -13,7 +13,9 @@ namespace Marquee.Core.Demux;
 /// <item>A failed <c>Seek</c> or <c>Length</c> is not permanent (FFmpeg may probe seeks on a non-seekable
 /// stream and carry on); it is kept as <see cref="LastSeekError"/> until <see cref="ClearSeekError"/>.</item>
 /// <item>An interrupted <c>Read</c> (<see cref="ReadInterruptedException"/>) is neither: it is not recorded as an error,
-/// is not reported as EOF, and is latched as <see cref="Interrupted"/> until <see cref="TakeInterrupt"/>.</item>
+/// is not reported as EOF, and is latched until <see cref="TakeInterrupt"/>. While latched, every callback fails fast
+/// with <c>AVERROR_EXIT</c> without touching the source, so the FFmpeg call unwinds at once (a demuxer may resync,
+/// i.e. seek and read again, after a failed read).</item>
 /// </list>
 /// Threading: all callbacks run on the thread that calls into FFmpeg (the demux thread).
 /// </summary>
@@ -77,13 +79,6 @@ internal sealed unsafe class AvioBridge : IDisposable
         _readError?.Throw();
         _seekError?.Throw();
     }
-
-    /// <summary>
-    /// A read was interrupted (<see cref="ReadInterruptedException"/>) during the current FFmpeg call. Not a failure
-    /// and not EOF: until <see cref="TakeInterrupt"/>, every callback fails fast with <c>AVERROR_EXIT</c> without touching
-    /// the source, so the call unwinds at once (a demuxer may resync, i.e. seek and read again, after a failed read).
-    /// </summary>
-    public bool Interrupted => _interrupted;
 
     /// <summary>
     /// After an FFmpeg call returns: if a read was interrupted during it, clears the latch and the end-of-file/error

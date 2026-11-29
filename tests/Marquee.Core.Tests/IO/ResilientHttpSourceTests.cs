@@ -329,8 +329,9 @@ public class ResilientHttpSourceTests
         {
             var reader = Task.Run(() => ReadUntilThrows(source, received));
             long stallAt = i * 100_000L;
-            WaitUntil(() => source.Position == stallAt);
-            Thread.Sleep(500);
+            int hang = i;
+            WaitUntil(() => handler.HangsEntered == hang); // the read is now blocked in the stalled body
+            Thread.Sleep(500); // deliberately long: the interrupted waits together outlast GiveUpAfter
 
             var watch = Stopwatch.StartNew();
             source.InterruptRead();
@@ -385,11 +386,12 @@ public class ResilientHttpSourceTests
 
         var received = new MemoryStream();
         var reader = Task.Run(() => ReadUntilThrows(source, received));
+        // Retrying is raised inside the Read, just before the 10 s backoff; the read's token stays live for the whole
+        // Read, so an interrupt from here on (even before the backoff's delay starts) ends it.
         WaitUntil(() =>
         {
             lock (states) return states.Count > 0;
         });
-        Thread.Sleep(100); // now waiting out the 10 s backoff
 
         source.InterruptRead();
         Assert.True(reader.Wait(OneSecond), "the read waited out the backoff");
@@ -414,8 +416,7 @@ public class ResilientHttpSourceTests
 
         var received = new MemoryStream();
         var reader = Task.Run(() => ReadUntilThrows(source, received));
-        WaitUntil(() => handler.RequestCount == 1);
-        Thread.Sleep(100);
+        WaitUntil(() => handler.HangsEntered == 1); // the read is now waiting for headers that never come
 
         source.InterruptRead();
         Assert.True(reader.Wait(OneSecond), "the read waited for the headers");

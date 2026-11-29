@@ -48,6 +48,7 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
     private bool _pauseTriggered;
     private long _pauseUntilMs;
     private bool _dead;
+    private int _hangs;
 
     /// <summary>Caps every 206 response at this many bytes: a clean short 206 whose Content-Range ends early.</summary>
     public long? MaxResponseBytes { get; init; }
@@ -77,6 +78,12 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
 
     public int RequestCount => RangeStarts.Count;
 
+    /// <summary>
+    /// How many times a request has started hanging for good (headers never sent, or a body stalled), counted just
+    /// before it waits: a deterministic "the client is now blocked on the server" signal.
+    /// </summary>
+    public int HangsEntered => Volatile.Read(ref _hangs);
+
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         FakeStep step;
@@ -98,6 +105,7 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
 
         if (step.NeverSendHeaders)
         {
+            Interlocked.Increment(ref _hangs);
             await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
         }
 
@@ -177,6 +185,7 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
                 long untilStall = limit - _served;
                 if (untilStall <= 0)
                 {
+                    Interlocked.Increment(ref owner._hangs);
                     await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
                 }
 

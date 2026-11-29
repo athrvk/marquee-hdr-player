@@ -45,6 +45,10 @@ public sealed unsafe class MediaDemuxer : IDisposable
     private AVPacket* _packet;
     private bool _eof;
 
+    // Set when a read was interrupted mid-parse (the demuxer's state is then undefined, e.g. matroska's resync can
+    // mark itself done, which would read as a false EOF); cleared only by a successful Seek.
+    private bool _mustSeek;
+
     private MediaDemuxer(AvioBridge bridge, AVFormatContext* format)
     {
         _bridge = bridge;
@@ -76,6 +80,11 @@ public sealed unsafe class MediaDemuxer : IDisposable
     /// </summary>
     public TimeSpan? StartTime { get; }
 
+    /// <summary>
+    /// Opens the container and reads its stream info. Throws <see cref="ReadInterruptedException"/> if the source's
+    /// <see cref="IByteSource.InterruptRead"/> ended a read during the open (nothing is left open; it can be retried),
+    /// <see cref="InvalidDataException"/> for unreadable input, or the source's own failure exception.
+    /// </summary>
     public static MediaDemuxer Open(IByteSource source)
     {
         ArgumentNullException.ThrowIfNull(source);
@@ -155,13 +164,15 @@ public sealed unsafe class MediaDemuxer : IDisposable
     /// <para>
     /// Throws <see cref="ReadInterruptedException"/> when the source's <see cref="IByteSource.InterruptRead"/> ended a
     /// read during this call. That is not a failure and not the end of the stream: the demuxer stays usable, but it was
-    /// stopped mid-packet, so <see cref="Seek"/> before reading on.
+    /// stopped mid-packet, so it must <see cref="Seek"/> before reading on. Until a Seek succeeds, every call throws
+    /// <see cref="ReadInterruptedException"/> again without reading (never a false end of stream).
     /// </para>
     /// </summary>
     public bool TryReadPacket(out DemuxPacket packet)
     {
         ObjectDisposedException.ThrowIf(_format == null, this);
         packet = null!;
+        if (_mustSeek) throw new ReadInterruptedException();
         if (_eof) return false;
 
         while (true)
@@ -173,6 +184,7 @@ public sealed unsafe class MediaDemuxer : IDisposable
             if (_bridge.TakeInterrupt())
             {
                 if (ret >= 0) ffmpeg.av_packet_unref(_packet);
+                _mustSeek = true;
                 throw new ReadInterruptedException();
             }
 
@@ -218,7 +230,9 @@ public sealed unsafe class MediaDemuxer : IDisposable
 
     /// <summary>
     /// Seeks backward to the keyframe at or before <paramref name="target"/>. A seek may read (e.g. a container's index);
-    /// if such a read is interrupted it throws <see cref="ReadInterruptedException"/>, and the seek can simply be retried.
+    /// if such a read is interrupted it throws <see cref="ReadInterruptedException"/> (the demuxer then needs a Seek,
+    /// as after an interrupted <see cref="TryReadPacket"/>), and the seek can simply be retried. Only a successful seek
+    /// lets <see cref="TryReadPacket"/> read again after an interrupt.
     /// </summary>
     public void Seek(TimeSpan target)
     {
@@ -230,7 +244,12 @@ public sealed unsafe class MediaDemuxer : IDisposable
         long ts = target.Ticks / (TicksPerSecond / ffmpeg.AV_TIME_BASE);
 
         int ret = ffmpeg.av_seek_frame(_format, -1, ts, ffmpeg.AVSEEK_FLAG_BACKWARD);
-        _bridge.ThrowIfInterrupted();
+        if (_bridge.TakeInterrupt())
+        {
+            _mustSeek = true;
+            throw new ReadInterruptedException();
+        }
+
         if (ret < 0)
         {
             _bridge.ThrowIfFailed();
@@ -239,6 +258,7 @@ public sealed unsafe class MediaDemuxer : IDisposable
 
         _bridge.ClearSeekError();
         _eof = false;
+        _mustSeek = false;
     }
 
     /// <summary>For tests: the AVIO context is flagged at end of file or failed (would stop or fail later reads).</summary>

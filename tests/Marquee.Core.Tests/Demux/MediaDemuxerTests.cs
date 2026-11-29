@@ -273,14 +273,15 @@ public class MediaDemuxerTests
         var stalling = new StallingSource(new FileByteSource(path));
         var readAhead = new ReadAheadSource(stalling, 64 * 1024);
         MediaDemuxer? demuxer = null;
-        Task<List<DemuxPacket>>? reading = null;
+        var background = new List<Task>();
         try
         {
             demuxer = MediaDemuxer.Open(readAhead);
             demuxer.Seek(TimeSpan.Zero); // matroska parses its cues (at the file's end) on the first seek: do it now
             stalling.StallFrom = length / 2; // persistent: every read past the middle blocks until interrupted
             var opened = demuxer;
-            reading = Task.Run(() => ReadAll(opened));
+            var reading = Task.Run(() => ReadAll(opened));
+            background.Add(reading);
             Assert.True(
                 SpinWait.SpinUntil(() => stalling.IsStalled && readAhead.IsReadInProgress, TimeSpan.FromSeconds(10)),
                 "the demuxer never blocked on the stall");
@@ -290,7 +291,19 @@ public class MediaDemuxerTests
             Assert.IsType<ReadInterruptedException>(reading.Exception?.InnerException);
             Assert.False(demuxer.IoAtEndOrFailed, "the interrupt left the AVIO context at EOF or failed");
 
-            // Seek back while the stall persists: no sticky pb error or EOF, the packets before the stall read normally.
+            // Reading on without a seek must never turn into a false EOF (matroska's resync can mark itself done): it
+            // keeps reporting the interrupt, without touching the source, until a Seek.
+            for (int i = 0; i < 2; i++)
+            {
+                var again = Task.Run(() => opened.TryReadPacket(out _));
+                background.Add(again);
+                Assert.True(Task.WaitAny([again], TimeSpan.FromSeconds(1)) == 0, "TryReadPacket without a seek blocked");
+                Assert.IsType<ReadInterruptedException>(again.Exception?.InnerException);
+            }
+
+            // Seek back while the stall persists, as the pump will (clear any stale interrupt, then seek): no sticky pb
+            // error or EOF, the packets before the stall read normally.
+            readAhead.ClearInterrupt();
             demuxer.Seek(TimeSpan.Zero);
             var replayed = new List<DemuxPacket>();
             for (int i = 0; i < 20; i++)
@@ -310,10 +323,10 @@ public class MediaDemuxerTests
         finally
         {
             // If a regression leaves TryReadPacket blocked, abort it before the demuxer is freed under it.
-            if (reading is { IsCompleted: false })
+            if (background.Any(t => !t.IsCompleted))
             {
                 readAhead.Dispose();
-                ((IAsyncResult)reading).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(10));
+                Task.WaitAny([Task.WhenAll(background)], TimeSpan.FromSeconds(10));
             }
 
             demuxer?.Dispose();
