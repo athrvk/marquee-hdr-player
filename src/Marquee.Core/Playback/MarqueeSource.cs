@@ -558,12 +558,22 @@ public sealed class MarqueeSource : IDisposable
             var deferral = request.GetDeferral();
             var target = ClampSeekTarget(position) + StartPosition; // in the streams' timestamps
             var reported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Media Foundation asks for no samples while this deferral is open: a seek stuck behind the network is starvation too.
+            AdjustWaiting(+1);
             Task<TimeSpan> seek;
-            lock (_serveGate)
+            try
             {
-                // From the generation bump on nothing older is served, and the new generation waits for `reported`.
-                _startReportedTask = reported.Task;
-                seek = _pump.SeekAsync(target);
+                lock (_serveGate)
+                {
+                    // From the generation bump on nothing older is served, and the new generation waits for `reported`.
+                    _startReportedTask = reported.Task;
+                    seek = _pump.SeekAsync(target);
+                }
+            }
+            catch
+            {
+                AdjustWaiting(-1); // ReportStartAsync (which releases it) never runs
+                throw;
             }
             _ = ReportStartAsync(request, deferral, target, seek, reported);
         }
@@ -602,6 +612,7 @@ public sealed class MarqueeSource : IDisposable
         finally
         {
             reported.TrySetResult();
+            AdjustWaiting(-1);
             try { deferral.Complete(); } catch { /* the source was closed meanwhile */ }
         }
     }

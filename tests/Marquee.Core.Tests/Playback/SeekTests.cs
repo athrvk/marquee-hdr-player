@@ -455,4 +455,77 @@ public class SeekTests
         Assert.True(session.Failure is null, session.ToString());
         Assert.IsNotType<SourceState.Failed>(source.SourceState);
     }
+
+    /// <summary>A file source whose reads and seeks can be made to hang, like a server that stopped responding.</summary>
+    private sealed class StallableSource(string path) : IByteSource
+    {
+        private readonly FileByteSource _inner = new(path);
+        private volatile bool _stalled;
+        private volatile bool _interrupted;
+
+        public bool Stalled { get => _stalled; set => _stalled = value; }
+        public long Length => _inner.Length;
+        public bool CanSeek => _inner.CanSeek;
+        public long Position => _inner.Position;
+
+        private void Gate()
+        {
+            while (_stalled)
+            {
+                if (_interrupted) throw new ReadInterruptedException();
+                Thread.Sleep(10);
+            }
+        }
+
+        public int Read(Span<byte> buffer)
+        {
+            Gate();
+            return _inner.Read(buffer);
+        }
+
+        public long Seek(long offset)
+        {
+            Gate();
+            return _inner.Seek(offset);
+        }
+
+        public void InterruptRead() => _interrupted = true;
+        public void ClearInterrupt() => _interrupted = false;
+        public void Dispose() => _inner.Dispose();
+    }
+
+    [FfmpegFact]
+    public async Task A_seek_stuck_behind_a_stalled_source_counts_as_starvation()
+    {
+        // Media Foundation waits on the Starting deferral during such a seek and asks for no samples: starvation must
+        // still be signalled, or the buffering line never appears.
+        var env = await PlaybackEnvironment.DetectAsync();
+        var file = new StallableSource(SyntheticClips.HevcEac3LongMkv());
+        using var source = MarqueeSource.Open(file, env);
+        var events = new ConcurrentQueue<(long Tick, bool Starved)>();
+        source.StarvationChanged += s => events.Enqueue((Environment.TickCount64, s));
+        using var session = new Session(source);
+        await session.PlayAsync();
+        await Task.Delay(1000);
+
+        file.Stalled = true;
+        events.Clear();
+        long seekAt = Environment.TickCount64;
+        var seek = session.SeekAsync(TimeSpan.FromSeconds(40));
+
+        Assert.True(await session.WaitUntilAsync(() => events.Any(e => e.Starved), TimeSpan.FromSeconds(1.5)),
+            $"no starvation within 1.5 s of a seek stuck behind a stalled source: {session}");
+        Assert.True(source.IsStarved);
+        await Task.Delay(500);
+        Assert.False(seek.IsCompleted, "the seek completed while the source was stalled");
+
+        file.Stalled = false; // the server is back
+        var landed = await seek;
+        Assert.InRange(landed, TimeSpan.FromSeconds(38), TimeSpan.FromSeconds(40.5));
+        int frames = session.Frames;
+        Assert.True(await session.WaitUntilAsync(() => session.Frames >= frames + 10, Wait), $"no frames after the stall: {session}");
+        Assert.True(await session.WaitUntilAsync(() => !source.IsStarved, TimeSpan.FromSeconds(2)), $"still starved after playback resumed: {session}");
+        Assert.False(events.Last().Starved, $"events: {string.Join(", ", events.Select(e => $"{e.Tick - seekAt}:{e.Starved}"))}");
+        Assert.True(session.Failure is null, session.ToString());
+    }
 }

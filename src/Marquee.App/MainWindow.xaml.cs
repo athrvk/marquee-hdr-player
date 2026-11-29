@@ -44,6 +44,7 @@ public sealed partial class MainWindow : Window
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1600, 900));
         Player.SetMediaPlayer(_player);
         _statusOverlay = new StatusOverlay(Root, _status, DispatcherQueue, ShowError);
+        _status.Changed += () => AppLog.Info($"buffering line: {(_status.ShowBuffering ? "shown" : "hidden")}");
         Player.DoubleTapped += (_, _) => ToggleFullscreen();
         Closed += OnClosed;
         AppWindow.Changed += OnAppWindowChanged;
@@ -111,7 +112,11 @@ public sealed partial class MainWindow : Window
             _source = source;
             source.Log += msg => AppLog.Info($"core: {msg}");
             source.SourceStateChanged += _status.OnSourceState;
-            source.StarvationChanged += _status.OnStarvation; // a sample request waiting on the pump; the 1 s rule is in the model
+            source.StarvationChanged += s =>
+            {
+                AppLog.Info($"starvation: {(s ? "on" : "off")}");
+                _status.OnStarvation(s);
+            }; // a sample request waiting on the pump; the 1 s rule is in the model
             _status.OnStarvation(source.IsStarved);
             source.Ended += (reason, detail) =>
             {
