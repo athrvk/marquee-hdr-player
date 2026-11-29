@@ -1,8 +1,11 @@
+using System.Diagnostics;
 using Marquee.Core;
 using Marquee.Core.Demux;
+using Marquee.Core.Display;
 using Marquee.Core.IO;
 using Marquee.Core.Playback;
 using Marquee.Core.Video;
+using Microsoft.Graphics.Display;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
@@ -15,19 +18,28 @@ public sealed partial class MainWindow : Window
 {
     readonly LaunchArgs? _launch;
     readonly MediaPlayer _player = new();
+    readonly IHdrDisplay _display;
+    readonly HdrSession _hdr;
+    readonly IntPtr _hwnd;
     MarqueeSource? _source;
     OverlayCheck? _overlayCheck;
+    DisplayTarget? _hdrTarget;
+    bool? _contentIsHdr;
     bool _closed;
 
-    internal MainWindow(LaunchArgs? launch, string? error)
+    internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr)
     {
         InitializeComponent();
         _launch = launch;
+        _display = display;
+        _hdr = hdr;
+        _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         Title = "Marquee";
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1600, 900));
         Player.SetMediaPlayer(_player);
         Player.DoubleTapped += (_, _) => ToggleFullscreen();
         Closed += OnClosed;
+        AppWindow.Changed += OnAppWindowChanged;
         ToggleFullscreen();
 
         if (error is not null) ShowError(error);
@@ -65,6 +77,10 @@ public sealed partial class MainWindow : Window
             source.Log += msg => AppLog.Info($"core: {msg}");
             AppLog.Info($"streams: video={Describe(source.Video)} audio={Describe(source.Audio)}");
 
+            // Auto-HDR: the display must be in HDR before the video opens, or Dolby Vision never engages.
+            await PrepareDisplayAsync(HdrContent.IsHdr(source.Video, env.DolbyVisionInstalled));
+            if (_closed) return;
+
             HookPlayer();
             _player.AudioCategory = MediaPlayerAudioCategory.Movie;
             _player.Source = MediaSource.CreateFromMediaStreamSource(source.Mss);
@@ -84,6 +100,60 @@ public sealed partial class MainWindow : Window
                 _ => $"{ex.GetType().Name}: {ex.Message}",
             });
         }
+    }
+
+    async Task PrepareDisplayAsync(bool contentIsHdr)
+    {
+        _contentIsHdr = contentIsHdr;
+        if (_display.TargetForWindow(_hwnd) is not { } t)
+        {
+            AppLog.Warn($"hdr: no display target for the window, setting left alone (contentIsHdr={contentIsHdr})");
+            return;
+        }
+        _hdrTarget = t;
+        AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={_display.IsHdrEnabled(t)} " +
+            $"contentIsHdr={contentIsHdr} displayKind={CurrentColorKind()}");
+        if (_hdr.PrepareFor(t, contentIsHdr)) await WaitForHdrAsync();
+    }
+
+    /// <summary>After a switch, give Windows up to 3 s to report the window's display as HDR.</summary>
+    async Task WaitForHdrAsync()
+    {
+        try
+        {
+            var info = DisplayInformation.CreateForWindowId(AppWindow.Id);
+            var clock = Stopwatch.StartNew();
+            while (clock.Elapsed < TimeSpan.FromSeconds(3))
+            {
+                if (info.GetAdvancedColorInfo().CurrentAdvancedColorKind == DisplayAdvancedColorKind.HighDynamicRange)
+                {
+                    AppLog.Info($"hdr: display reports HDR after {clock.ElapsedMilliseconds} ms");
+                    return;
+                }
+                await Task.Delay(100);
+                if (_closed) return;
+            }
+            AppLog.Warn("hdr: display did not report HDR within 3 s, playing anyway");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"hdr: waiting for HDR failed: {ex.Message}");
+        }
+    }
+
+    string CurrentColorKind()
+    {
+        try { return DisplayInformation.CreateForWindowId(AppWindow.Id).GetAdvancedColorInfo().CurrentAdvancedColorKind.ToString(); }
+        catch (Exception ex) { return $"unknown ({ex.Message})"; }
+    }
+
+    /// <summary>The window moved to another monitor: restore the old one, prepare the new one.</summary>
+    void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs e)
+    {
+        if (_closed || !(e.DidPositionChange || e.DidSizeChange) || _contentIsHdr is not { } contentIsHdr) return;
+        if (_display.TargetForWindow(_hwnd) is not { } t || t == _hdrTarget) return;
+        _hdrTarget = t;
+        _hdr.MoveTo(t, contentIsHdr);
     }
 
     static IByteSource CreateByteSource(string source) =>
@@ -123,9 +193,15 @@ public sealed partial class MainWindow : Window
     void OnClosed(object sender, WindowEventArgs args)
     {
         _closed = true;
-        _overlayCheck?.Stop();
         AppLog.Info("window closed");
+        // Restore first, so a teardown that hangs or throws can't leave HDR on. Runs even when playback never started;
+        // Dispose also blocks any later switch.
+        _hdr.Dispose();
+        AppLog.Info("hdr session disposed");
+        _overlayCheck?.Stop();
         _player.Dispose();
+        AppLog.Info("player disposed");
         _source?.Dispose();
+        AppLog.Info("source disposed");
     }
 }
