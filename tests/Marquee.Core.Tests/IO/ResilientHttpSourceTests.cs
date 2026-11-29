@@ -225,4 +225,56 @@ public class ResilientHttpSourceTests
         Assert.Equal(data[70_000..], ReadAll(source));
         Assert.Equal(70_000, handler.RangeStarts[^1]);
     }
+
+    [Fact]
+    public void Give_up_does_not_overshoot_by_the_stall_timeout()
+    {
+        // The give-up clock starts at the first failure (the first Retrying); every later wait for the server is cut
+        // to what is left of GiveUpAfter, so the source fails about 1 s after that, not up to a stall timeout later.
+        var options = new ResilienceOptions(
+            TimeSpan.FromMilliseconds(800),
+            [TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(40)],
+            TimeSpan.FromSeconds(1),
+            1024 * 1024);
+        var handler = new FakeHttpHandler(RandomBytes(1000), Enumerable.Repeat(FakeStep.HangHeaders, 100).ToArray());
+        using var source = new ResilientHttpSource(Url, options, handler);
+        var clock = Stopwatch.StartNew();
+        var states = new List<(TimeSpan At, SourceState State)>();
+        source.StateChanged += s => states.Add((clock.Elapsed, s));
+
+        Assert.Throws<SourceFailedException>(() => source.Read(new byte[100]));
+
+        var firstRetry = states.First(s => s.State is SourceState.Retrying).At;
+        var failed = Assert.Single(states, s => s.State is SourceState.Failed).At;
+        var giveUp = failed - firstRetry;
+        // 1.0–1.3 s, less 20 ms at the low end: the source's clock starts just before it raises the first Retrying,
+        // so this handler's timestamp of that event is a few ms late.
+        Assert.True(
+            giveUp >= TimeSpan.FromSeconds(0.98) && giveUp <= TimeSpan.FromSeconds(1.3),
+            $"failed {giveUp.TotalMilliseconds:0} ms after the first retry; states: " +
+            string.Join(", ", states.Select(s => $"{s.At.TotalMilliseconds:0} ms {s.State}")));
+    }
+
+    [Fact]
+    public void Short_206_is_reissued_without_backoff_or_retrying()
+    {
+        // A long backoff makes any retry obvious in the elapsed time.
+        var options = Fast with { Backoff = [TimeSpan.FromMilliseconds(300)] };
+        const int cap = 64 * 1024;
+        var data = RandomBytes(1_000_000);
+        var handler = new FakeHttpHandler(data) { MaxResponseBytes = cap };
+        var states = new List<SourceState>();
+        using var source = new ResilientHttpSource(Url, options, handler);
+        source.StateChanged += states.Add;
+
+        var watch = Stopwatch.StartNew();
+        var read = ReadAll(source);
+        watch.Stop();
+
+        Assert.Equal(data, read);
+        Assert.Empty(states);
+        Assert.Equal((data.Length + cap - 1) / cap, handler.RequestCount);
+        Assert.All(handler.RangeStarts.Select((start, i) => (start, i)), r => Assert.Equal((long)r.i * cap, r.start));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), $"took {watch.Elapsed}");
+    }
 }

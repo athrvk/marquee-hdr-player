@@ -11,9 +11,9 @@ namespace Marquee.Core.Tests.Playback;
 
 public class MarqueeSourceTests
 {
-    private static readonly TimeSpan EndTimeout = TimeSpan.FromSeconds(20);
+    internal static readonly TimeSpan EndTimeout = TimeSpan.FromSeconds(20);
 
-    private sealed record PlayResult(
+    internal sealed record PlayResult(
         bool Opened, bool Ended, string? Failure, TimeSpan EndPosition, TimeSpan Elapsed,
         int VideoSamples, int AudioSamples, int VideoFrames, IReadOnlyList<string> Logs,
         TimeSpan? FirstPlayingPosition = null, TimeSpan? PausedPosition = null, TimeSpan? ResumedPosition = null)
@@ -31,7 +31,7 @@ public class MarqueeSourceTests
     /// samples it cannot decode, so served samples alone don't prove the video plays.
     /// With <paramref name="pauseAfter"/>, playback is paused that long after it starts, for 1 s, then resumed.
     /// </summary>
-    private static async Task<PlayResult> PlayAsync(MarqueeSource source, TimeSpan timeout, TimeSpan? pauseAfter = null)
+    internal static async Task<PlayResult> PlayAsync(MarqueeSource source, TimeSpan timeout, TimeSpan? pauseAfter = null)
     {
         var logs = new ConcurrentQueue<string>();
         source.Log += logs.Enqueue;
@@ -105,7 +105,7 @@ public class MarqueeSourceTests
     /// The 8 s clip played to its end in real time, with every selected stream consumed: Media Foundation drops a
     /// stream it can't decode without failing, and the rest then runs unpaced, so "MediaEnded fired" alone proves little.
     /// </summary>
-    private static void AssertPlayedToEnd(MarqueeSource source, PlayResult result)
+    internal static void AssertPlayedToEnd(MarqueeSource source, PlayResult result)
     {
         Assert.True(result.Failure is null, $"MediaFailed: {result}");
         Assert.True(result.Opened, $"MediaOpened never fired: {result}");

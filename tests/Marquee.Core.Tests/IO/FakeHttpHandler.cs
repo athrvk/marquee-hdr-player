@@ -33,12 +33,35 @@ public sealed record FakeStep
     public HttpStatusCode? StatusCode { get; init; }
 }
 
-/// <summary>Serves a byte array over a fake HTTP handler; each request consumes the next scripted step (then behaves normally).</summary>
+/// <summary>
+/// Serves a byte array (e.g. a media file's bytes) over a fake HTTP handler with Range support; each request consumes
+/// the next scripted step (then behaves normally). The handler-wide behaviours (<see cref="MaxResponseBytes"/>,
+/// <see cref="PauseAt"/>, <see cref="DieAt"/>) apply to every request. Their offsets fire only when a response body
+/// crosses the offset from below, so a read that starts past it (e.g. a demuxer probing the file's tail) doesn't.
+/// </summary>
 public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : HttpMessageHandler
 {
+    private readonly byte[] _data = data;
     private readonly Queue<FakeStep> _script = new(script);
     private readonly List<long> _rangeStarts = [];
     private readonly object _gate = new();
+    private bool _pauseTriggered;
+    private long _pauseUntilMs;
+    private bool _dead;
+
+    /// <summary>Caps every 206 response at this many bytes: a clean short 206 whose Content-Range ends early.</summary>
+    public long? MaxResponseBytes { get; init; }
+
+    /// <summary>
+    /// When a body first reaches this offset, the server stops responding for <see cref="PauseFor"/>, like a suspended
+    /// process: the body in flight and every new request's headers hang until the pause ends (or the client cancels).
+    /// </summary>
+    public long? PauseAt { get; init; }
+
+    public TimeSpan PauseFor { get; init; }
+
+    /// <summary>When a body reaches this offset the server dies: that connection is reset, every later request refused.</summary>
+    public long? DieAt { get; init; }
 
     /// <summary>Start offset of the Range header of each request, in order.</summary>
     public IReadOnlyList<long> RangeStarts
@@ -57,17 +80,21 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         FakeStep step;
+        bool dead;
         long start = request.Headers.Range?.Ranges.FirstOrDefault()?.From ?? 0;
         lock (_gate)
         {
             _rangeStarts.Add(start);
             step = _script.Count > 0 ? _script.Dequeue() : FakeStep.Ok;
+            dead = _dead;
         }
 
-        if (step.RefuseConnection)
+        if (dead || step.RefuseConnection)
         {
             throw new HttpRequestException("connection refused (fake)");
         }
+
+        await WaitWhilePausedAsync(cancellationToken).ConfigureAwait(false);
 
         if (step.NeverSendHeaders)
         {
@@ -81,8 +108,13 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
 
         bool partial = !step.IgnoresRange;
         long from = partial ? start : 0;
-        long remaining = data.Length - from;
-        var body = new LimitedStallStream(data, (int)from, step.StallAfterBytes);
+        long remaining = _data.Length - from;
+        if (partial && MaxResponseBytes is { } cap)
+        {
+            remaining = Math.Min(remaining, cap);
+        }
+
+        var body = new LimitedStallStream(this, (int)from, (int)(from + remaining), step.StallAfterBytes);
         var content = new StreamContent(body);
         if (!step.OmitLength)
         {
@@ -93,15 +125,32 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
         if (partial)
         {
             content.Headers.ContentRange = step.OmitLength
-                ? new ContentRangeHeaderValue(from, data.Length - 1)
-                : new ContentRangeHeaderValue(from, data.Length - 1, data.Length);
+                ? new ContentRangeHeaderValue(from, from + remaining - 1)
+                : new ContentRangeHeaderValue(from, from + remaining - 1, _data.Length);
         }
 
         return response;
     }
 
-    /// <summary>Non-seekable stream over a slice of the data that can hang forever after N bytes.</summary>
-    private sealed class LimitedStallStream(byte[] data, int offset, long? stallAfter) : Stream
+    private async Task WaitWhilePausedAsync(CancellationToken cancellationToken)
+    {
+        long wait;
+        lock (_gate)
+        {
+            wait = _pauseTriggered ? _pauseUntilMs - Environment.TickCount64 : 0;
+        }
+
+        if (wait > 0)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(wait), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Non-seekable stream over <c>[offset, end)</c> of the data that can hang forever after N bytes, and that applies
+    /// the handler's pause and death offsets.
+    /// </summary>
+    private sealed class LimitedStallStream(FakeHttpHandler owner, int offset, int end, long? stallAfter) : Stream
     {
         private int _pos = offset;
         private long _served;
@@ -122,7 +171,7 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            int available = data.Length - _pos;
+            int available = end - _pos;
             if (stallAfter is { } limit)
             {
                 long untilStall = limit - _served;
@@ -134,10 +183,51 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
                 available = (int)Math.Min(available, untilStall);
             }
 
+            await owner.WaitWhilePausedAsync(cancellationToken).ConfigureAwait(false);
+
+            long? pauseAt;
+            long? dieAt = owner.DieAt;
+            lock (owner._gate)
+            {
+                if (owner._dead)
+                {
+                    throw new IOException("connection reset (fake)");
+                }
+
+                pauseAt = owner._pauseTriggered ? null : owner.PauseAt;
+            }
+
+            // Stop exactly at a trigger offset ahead of us, so the trigger fires as the body reaches it.
+            if (pauseAt is { } p && _pos < p)
+            {
+                available = (int)Math.Min(available, p - _pos);
+            }
+
+            if (dieAt is { } d && _pos < d)
+            {
+                available = (int)Math.Min(available, d - _pos);
+            }
+
             int n = Math.Min(buffer.Length, available);
-            data.AsMemory(_pos, n).CopyTo(buffer);
+            int before = _pos;
+            owner._data.AsMemory(_pos, n).CopyTo(buffer);
             _pos += n;
             _served += n;
+
+            lock (owner._gate)
+            {
+                if (pauseAt is { } pause && before < pause && _pos >= pause && !owner._pauseTriggered)
+                {
+                    owner._pauseTriggered = true;
+                    owner._pauseUntilMs = Environment.TickCount64 + (long)owner.PauseFor.TotalMilliseconds;
+                }
+
+                if (dieAt is { } die && before < die && _pos >= die)
+                {
+                    owner._dead = true;
+                }
+            }
+
             return n;
         }
 

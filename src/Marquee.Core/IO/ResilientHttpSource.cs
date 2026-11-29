@@ -24,6 +24,8 @@ public sealed class ResilientHttpSource : IByteSource
     private Stream? _body;
     private long _position;
     private long _length = -1;
+    private long _responseStart;      // offset the current response's body starts at
+    private long _responseEnd = -1;   // offset just past the current 206's Content-Range, or -1 when unknown (or a 200)
     private bool _canSeek = true;
     private bool _probed;
     private bool _eof;
@@ -141,23 +143,35 @@ public sealed class ResilientHttpSource : IByteSource
             return 0;
         }
 
-        await EnsureOpenAsync().ConfigureAwait(false);
-
-        using var cts = StallToken();
-        int n = await _body!.ReadAsync(buffer.AsMemory(0, count), cts.Token).ConfigureAwait(false);
-        if (n > 0)
+        while (true)
         {
-            _position += n;
-            return n;
-        }
+            await EnsureOpenAsync().ConfigureAwait(false);
 
-        if (_length >= 0 && _position < _length)
-        {
-            throw new RetryableException("connection closed before end of body");
-        }
+            using var cts = StallToken();
+            int n = await _body!.ReadAsync(buffer.AsMemory(0, count), cts.Token).ConfigureAwait(false);
+            if (n > 0)
+            {
+                _position += n;
+                return n;
+            }
 
-        _eof = true;
-        return 0;
+            if (_length >= 0 && _position < _length)
+            {
+                // A clean short 206: the body ended exactly where its Content-Range said, after delivering bytes.
+                // That is the server chunking the file, not a failure: ask for the rest at once (no backoff, no
+                // Retrying, no give-up clock). A 206 that delivered nothing is a failure, so this cannot spin.
+                if (_position == _responseEnd && _position > _responseStart)
+                {
+                    CloseConnection();
+                    continue;
+                }
+
+                throw new RetryableException("connection closed before end of body");
+            }
+
+            _eof = true;
+            return 0;
+        }
     }
 
     private async Task EnsureOpenAsync()
@@ -189,8 +203,10 @@ public sealed class ResilientHttpSource : IByteSource
                     throw Fail($"server returned unexpected range start {from}");
                 }
 
-                _length = range?.Length
-                    ?? (response.Content.Headers.ContentLength is { } c ? _position + c : -1);
+                long? contentLength = response.Content.Headers.ContentLength;
+                _length = range?.Length ?? (contentLength is { } c ? _position + c : -1);
+                _responseStart = _position;
+                _responseEnd = range?.To is { } to ? to + 1 : contentLength is { } n ? _position + n : -1;
             }
             else if (status == HttpStatusCode.OK)
             {
@@ -201,6 +217,8 @@ public sealed class ResilientHttpSource : IByteSource
                 }
 
                 _length = response.Content.Headers.ContentLength ?? -1;
+                _responseStart = 0;
+                _responseEnd = -1; // a 200 is the whole body: ending early is a failure
             }
             else if (status == HttpStatusCode.NotFound || (int)status >= 500)
             {
@@ -328,10 +346,26 @@ public sealed class ResilientHttpSource : IByteSource
         }
     }
 
+    /// <summary>
+    /// Bounds one wait for the server (connect + headers, or one body read) by the stall timeout. While the give-up
+    /// clock runs, the wait is cut to what is left of <see cref="ResilienceOptions.GiveUpAfter"/>, so giving up is not
+    /// delayed by up to a whole stall timeout.
+    /// </summary>
     private CancellationTokenSource StallToken()
     {
+        TimeSpan timeout = _options.StallTimeout;
+        if (_failureClock is { } clock)
+        {
+            TimeSpan left = _options.GiveUpAfter - clock.Elapsed;
+            if (left < timeout)
+            {
+                // Never negative: CancelAfter treats -1 ms as "never" and throws for other negative values.
+                timeout = left > TimeSpan.Zero ? left : TimeSpan.Zero;
+            }
+        }
+
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
-        cts.CancelAfter(_options.StallTimeout);
+        cts.CancelAfter(timeout);
         return cts;
     }
 
