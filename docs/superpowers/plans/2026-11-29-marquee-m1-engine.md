@@ -491,3 +491,71 @@ With `--overlay-check`, the overlay cycles through five 10 s phases while DV pla
 - [ ] **Step 5: Commit** `test(m1): overlay-over-DV risk check results`
 - [ ] **Step 6: STOP.** If any phase dropped DV, report to the owner before any UI work (spec: the owner decides whether DV or
   on-picture text wins). Milestones 2–5 are planned after this result.
+
+---
+
+### Task 11: Auto-HDR (switch Windows HDR on for HDR/DV content, restore afterwards)
+
+Added 2026-11-29 after the owner's test showed that with Windows HDR off, the DV plugin loads but the monitor stays out of Dolby Vision.
+Spec: the "Auto-HDR" convention.
+
+**Files:**
+- Create: `src/Marquee.Core/Display/DisplayTarget.cs`, `IHdrDisplay.cs`, `HdrContent.cs`, `HdrSession.cs`, `WindowsHdrDisplay.cs` (P/Invoke)
+- Modify: `src/Marquee.App/MainWindow.xaml.cs`, `src/Marquee.App/App.xaml.cs`
+- Test: `tests/Marquee.Core.Tests/Display/HdrSessionTests.cs`, `HdrContentTests.cs` (with a `FakeHdrDisplay`)
+
+**Interfaces:**
+- Consumes: `StreamInfo` (ColorTransfer: 16 = PQ, 18 = HLG; `Dovi`), `MarqueeSource.Video`, `DolbyVisionSupport.IsInstalled()`.
+- Produces:
+  - `readonly record struct DisplayTarget(long AdapterLuid, uint TargetId)`
+  - `interface IHdrDisplay { DisplayTarget? TargetForWindow(IntPtr hwnd); bool IsHdrSupported(DisplayTarget t); bool IsHdrEnabled(DisplayTarget t); bool TrySetHdrEnabled(DisplayTarget t, bool enabled, out string? error); }`
+  - `static class HdrContent { static bool IsHdr(StreamInfo? video, bool dolbyVisionInstalled); }`
+    - True for PQ (16) or HLG (18) transfer, or for `Dovi != null` when `dolbyVisionInstalled`.
+  - `sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action<string>? log = null) : IDisposable`:
+    - `bool PrepareFor(DisplayTarget target, bool contentIsHdr)`
+      - When content is HDR, the target supports HDR and HDR is off: write `{AdapterLuid, TargetId, OriginalEnabled=false}` to the state
+        file **before** calling `TrySetHdrEnabled(true)`.
+      - Returns true when it switched. Failures are logged and return false, never throw.
+    - `void MoveTo(DisplayTarget newTarget, bool contentIsHdr)`: restore the old target, then `PrepareFor` the new one.
+    - `void Restore()`: switch back only targets Marquee switched, then delete the state file. Idempotent. `Dispose` calls it.
+    - `static void RestorePending(IHdrDisplay display, string stateFilePath, Action<string>? log = null)`: at startup, if a state file
+      exists (left by a crash), restore it and delete it. A corrupt file is logged and deleted.
+  - `sealed class WindowsHdrDisplay : IHdrDisplay`:
+    - Uses `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`, `DisplayConfigGetDeviceInfo` (`GET_ADVANCED_COLOR_INFO` = 9, plus `GET_SOURCE_NAME`
+      = 1) and `DisplayConfigSetDeviceInfo` (`SET_ADVANCED_COLOR_STATE` = 10).
+    - On builds that support them, it may prefer `GET_ADVANCED_COLOR_INFO_2` / `SET_HDR_STATE`.
+    - Window → target: `MonitorFromWindow` → `GetMonitorInfo` device name → the path whose source name matches.
+- **App wiring:**
+  - Startup: `HdrSession.RestorePending(...)` with the state file at `%LOCALAPPDATA%\Marquee\hdr-restore.json`.
+  - After `MarqueeSource.Open` and **before** setting the player source: call `PrepareFor(target of this window, HdrContent.IsHdr(...))`.
+    If it switched, wait up to 3 s for `DisplayInformation.GetAdvancedColorInfo().CurrentAdvancedColorKind == HighDynamicRange`, then
+    play.
+  - Window moves to another monitor: `MoveTo`.
+  - Window closed: `Restore()`.
+  - Also best-effort `Restore()` on `AppDomain.UnhandledException` and `ProcessExit`.
+
+- [ ] **Step 1: Write the failing tests** (use `FakeHdrDisplay`, which records Set calls and can fail)
+
+```csharp
+[Fact] public void Hdr_content_on_supported_display_with_hdr_off_turns_on_and_persists_original() // state file written before the Set call
+[Fact] public void Hdr_already_on_is_never_touched()             // no Set calls on PrepareFor or Restore; no state file
+[Fact] public void Sdr_content_leaves_setting_alone()
+[Fact] public void Unsupported_display_does_nothing()
+[Fact] public void Restore_turns_off_only_what_it_turned_on_and_deletes_state_file() // Restore twice → one Set(false)
+[Fact] public void Failed_switch_is_logged_and_does_not_throw()  // PrepareFor returns false; state file removed; log has the error
+[Fact] public void Move_to_other_display_restores_old_and_prepares_new()
+[Fact] public void RestorePending_restores_and_clears_after_crash()
+[Fact] public void RestorePending_deletes_corrupt_state_file()
+[Theory] HdrContent.IsHdr: PQ → true; HLG → true; DV with DV installed → true; DV without DV installed + SDR transfer → false; SDR → false; null → false
+```
+
+- [ ] **Step 2: Run them to verify they fail.** Run: `dotnet test --filter "HdrSessionTests|HdrContentTests"`. Expected: compile failure.
+- [ ] **Step 3: Implement** the Core types, `WindowsHdrDisplay`, and the app wiring.
+- [ ] **Step 4: Run them to verify they pass, and build the app.** Expected: all new tests pass, full suite 0 failed / 0 skipped, app
+  builds.
+- [ ] **Step 5: Commit** `feat(m1): auto-HDR for HDR and Dolby Vision content`
+- [ ] **Step 6: Human check (the owner, controller-run).**
+  - With Windows HDR **off**, play the DV clip. HDR turns on, and the DV logo + picture appear.
+  - Close Marquee. Windows HDR is off again.
+  - With HDR **on**, play the clip and close. HDR stays on, untouched.
+  - Crash test: kill the process mid-playback with HDR switched. Relaunch Marquee on any file, and HDR is restored to off.

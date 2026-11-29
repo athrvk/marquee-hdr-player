@@ -162,8 +162,21 @@ index 7, played on an English system. Marquee picks the English Atmos track.
 - Otherwise, turn on a subtitle track in your language: prefer a regular track over SDH, and never pick a forced-only track. If none
   exists, subtitles stay off.
 
-**Picture:** Dolby Vision when the file and system support it, otherwise HDR10, otherwise SDR. Windows switches the monitor mode itself.
-Marquee never changes Windows HDR settings.
+**Picture:** Dolby Vision when the file and system support it, otherwise HDR10, otherwise SDR.
+
+**Auto-HDR** (owner decision, 2026-11-29). Tested: with Windows HDR off, the DV plugin still loads, but the monitor stays out of Dolby
+Vision mode and shows a tone-mapped picture. So:
+- **When Marquee switches HDR on:** for HDR or DV content (PQ, HLG, or Dolby Vision), on an HDR-capable monitor where Windows HDR is off.
+  It switches the window's monitor to HDR **before** the video opens, using the documented `DisplayConfigGetDeviceInfo` /
+  `DisplayConfigSetDeviceInfo` advanced-colour state. Kodi uses the same approach.
+- **When it leaves the setting alone:** SDR content, or a monitor where HDR is already on. Marquee then never touches the setting, on open
+  or on close.
+- **Restoring:**
+  - The original state is saved to local app data before the switch.
+  - Marquee restores it when the window closes.
+  - If Marquee crashes, the next launch restores it.
+- **Moving monitors:** the old monitor is restored, and the new one is switched if it qualifies.
+- **If Windows refuses:** playback continues, and the log records why.
 
 **Resume:** remember the position per stream identity (file name + size) in local app data. On the next open, resume if the saved
 position is more than 2 min in and less than 95% through. No prompt. A brief "Resumed from 0:42:10" line shows for 3 s with an Undo key
