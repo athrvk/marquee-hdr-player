@@ -1,0 +1,333 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+
+namespace Marquee.Core.IO;
+
+/// <summary>
+/// HTTP byte source that never hangs: every connect, header wait and body read is bounded by
+/// <see cref="ResilienceOptions.StallTimeout"/>; on a stall or transient error the request is
+/// reissued from the current position with a Range header, with backoff, until
+/// <see cref="ResilienceOptions.GiveUpAfter"/> of continuous failure has elapsed.
+/// </summary>
+public sealed class ResilientHttpSource : IByteSource
+{
+    private sealed class RetryableException(string reason) : Exception(reason);
+
+    private readonly Uri _uri;
+    private readonly ResilienceOptions _options;
+    private readonly HttpClient _http;
+    private readonly CancellationTokenSource _disposeCts = new();
+
+    private HttpResponseMessage? _response;
+    private Stream? _body;
+    private long _position;
+    private long _length = -1;
+    private bool _canSeek = true;
+    private bool _probed;
+    private bool _eof;
+    private bool _disposed;
+    private SourceState _state = new SourceState.Streaming();
+    private SourceFailedException? _failure;
+    private Stopwatch? _failureClock;
+    private int _attempt;
+
+    public ResilientHttpSource(Uri uri, ResilienceOptions options, HttpMessageHandler? handler = null)
+    {
+        _uri = uri;
+        _options = options;
+        _http = handler is null
+            ? new HttpClient { Timeout = Timeout.InfiniteTimeSpan }
+            : new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+    }
+
+    public event Action<SourceState>? StateChanged;
+
+    public long Length
+    {
+        get
+        {
+            Probe();
+            return _length;
+        }
+    }
+
+    public bool CanSeek => _canSeek;
+
+    public long Position => _position;
+
+    public int Read(Span<byte> buffer)
+    {
+        ThrowIfUnusable();
+        if (buffer.IsEmpty)
+        {
+            return 0;
+        }
+
+        int count = buffer.Length;
+        byte[] rented = ArrayPool<byte>.Shared.Rent(count);
+        try
+        {
+            // Task.Run keeps us off any caller SynchronizationContext, so blocking cannot deadlock.
+            int n = Task.Run(() => WithRetryAsync(() => ReadOnceAsync(rented, count))).GetAwaiter().GetResult();
+            rented.AsSpan(0, n).CopyTo(buffer);
+            return n;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    public long Seek(long offset)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ThrowIfUnusable();
+        if (offset == _position)
+        {
+            return offset;
+        }
+
+        Probe();
+        if (!_canSeek)
+        {
+            throw new SourceFailedException("server does not support seeking");
+        }
+
+        CloseConnection();
+        _position = offset;
+        _eof = false;
+        return offset;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _disposeCts.Cancel();
+        CloseConnection();
+        _http.Dispose();
+        _disposeCts.Dispose();
+    }
+
+    private void Probe()
+    {
+        ThrowIfUnusable();
+        if (_probed)
+        {
+            return;
+        }
+
+        Task.Run(() => WithRetryAsync(async () =>
+        {
+            await EnsureOpenAsync().ConfigureAwait(false);
+            return 0;
+        })).GetAwaiter().GetResult();
+    }
+
+    private async Task<int> ReadOnceAsync(byte[] buffer, int count)
+    {
+        if (_eof || (_length >= 0 && _position >= _length))
+        {
+            return 0;
+        }
+
+        await EnsureOpenAsync().ConfigureAwait(false);
+
+        using var cts = StallToken();
+        int n = await _body!.ReadAsync(buffer.AsMemory(0, count), cts.Token).ConfigureAwait(false);
+        if (n > 0)
+        {
+            _position += n;
+            return n;
+        }
+
+        if (_length >= 0 && _position < _length)
+        {
+            throw new RetryableException("connection closed before end of body");
+        }
+
+        _eof = true;
+        return 0;
+    }
+
+    private async Task EnsureOpenAsync()
+    {
+        if (_body is not null)
+        {
+            return;
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, _uri);
+        request.Headers.Range = new RangeHeaderValue(_position, null);
+
+        // The stall token covers connect + headers: a server that accepts but never answers is a stall.
+        HttpResponseMessage response;
+        using (var cts = StallToken())
+        {
+            response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token)
+                .ConfigureAwait(false);
+        }
+
+        try
+        {
+            var status = response.StatusCode;
+            if (status == HttpStatusCode.PartialContent)
+            {
+                var range = response.Content.Headers.ContentRange;
+                if (range?.From is { } from && from != _position)
+                {
+                    throw Fail($"server returned unexpected range start {from}");
+                }
+
+                _length = range?.Length
+                    ?? (response.Content.Headers.ContentLength is { } c ? _position + c : -1);
+            }
+            else if (status == HttpStatusCode.OK)
+            {
+                _canSeek = false;
+                if (_position > 0)
+                {
+                    throw Fail("server does not support seeking");
+                }
+
+                _length = response.Content.Headers.ContentLength ?? -1;
+            }
+            else if (status == HttpStatusCode.NotFound || (int)status >= 500)
+            {
+                throw new RetryableException($"HTTP {(int)status}");
+            }
+            else
+            {
+                throw Fail($"HTTP {(int)status}");
+            }
+
+            _body = await response.Content.ReadAsStreamAsync(_disposeCts.Token).ConfigureAwait(false);
+            _response = response;
+            _probed = true;
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
+    }
+
+    private async Task<T> WithRetryAsync<T>(Func<Task<T>> operation)
+    {
+        while (true)
+        {
+            string reason;
+            try
+            {
+                T result = await operation().ConfigureAwait(false);
+                if (result is int n && n > 0)
+                {
+                    OnBytesReceived();
+                }
+
+                return result;
+            }
+            catch (RetryableException e)
+            {
+                reason = e.Message;
+            }
+            catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+            {
+                throw new ObjectDisposedException(nameof(ResilientHttpSource));
+            }
+            catch (OperationCanceledException)
+            {
+                reason = $"stalled: no data for {_options.StallTimeout.TotalMilliseconds:0} ms";
+            }
+            catch (Exception e) when (e is HttpRequestException or IOException)
+            {
+                reason = e.Message;
+            }
+
+            await BackOffAsync(reason).ConfigureAwait(false);
+        }
+    }
+
+    private async Task BackOffAsync(string reason)
+    {
+        CloseConnection();
+
+        _failureClock ??= Stopwatch.StartNew();
+        TimeSpan remaining = _options.GiveUpAfter - _failureClock.Elapsed;
+        if (remaining <= TimeSpan.Zero)
+        {
+            throw Fail($"gave up after {_options.GiveUpAfter.TotalSeconds:0.###} s: {reason}");
+        }
+
+        _attempt++;
+        SetState(new SourceState.Retrying(_attempt, reason));
+
+        var backoff = _options.Backoff;
+        TimeSpan delay = backoff.Count == 0 ? TimeSpan.Zero : backoff[Math.Min(_attempt - 1, backoff.Count - 1)];
+        if (delay > remaining)
+        {
+            delay = remaining;
+        }
+
+        try
+        {
+            await Task.Delay(delay, _disposeCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new ObjectDisposedException(nameof(ResilientHttpSource));
+        }
+    }
+
+    private void OnBytesReceived()
+    {
+        _failureClock = null;
+        _attempt = 0;
+        if (_state is SourceState.Retrying)
+        {
+            SetState(new SourceState.Streaming());
+        }
+    }
+
+    private SourceFailedException Fail(string reason)
+    {
+        _failure = new SourceFailedException(reason);
+        SetState(new SourceState.Failed(reason));
+        return _failure;
+    }
+
+    private void SetState(SourceState state)
+    {
+        _state = state;
+        StateChanged?.Invoke(state);
+    }
+
+    private CancellationTokenSource StallToken()
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        cts.CancelAfter(_options.StallTimeout);
+        return cts;
+    }
+
+    private void CloseConnection()
+    {
+        _body = null;
+        _response?.Dispose();
+        _response = null;
+    }
+
+    private void ThrowIfUnusable()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_failure is not null)
+        {
+            throw _failure;
+        }
+    }
+}

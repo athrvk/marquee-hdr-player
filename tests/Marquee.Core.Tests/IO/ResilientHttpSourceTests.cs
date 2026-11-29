@@ -1,0 +1,205 @@
+using System.Diagnostics;
+using System.Net;
+using Marquee.Core.IO;
+
+namespace Marquee.Core.Tests.IO;
+
+public class ResilientHttpSourceTests
+{
+    private static readonly Uri Url = new("http://example.test/media");
+
+    private static readonly ResilienceOptions Fast = new(
+        TimeSpan.FromMilliseconds(200),
+        [TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(40)],
+        TimeSpan.FromSeconds(1),
+        1024 * 1024);
+
+    private static byte[] RandomBytes(int count)
+    {
+        var data = new byte[count];
+        new Random(1234).NextBytes(data);
+        return data;
+    }
+
+    private static byte[] ReadAll(IByteSource source, int chunk = 7 * 1024)
+    {
+        using var ms = new MemoryStream();
+        var buffer = new byte[chunk];
+        int n;
+        while ((n = source.Read(buffer)) > 0)
+        {
+            ms.Write(buffer, 0, n);
+        }
+
+        return ms.ToArray();
+    }
+
+    private static ResilientHttpSource Create(FakeHttpHandler handler, List<SourceState>? states = null)
+    {
+        var source = new ResilientHttpSource(Url, Fast, handler);
+        if (states is not null)
+        {
+            source.StateChanged += states.Add;
+        }
+
+        return source;
+    }
+
+    [Fact]
+    public void Reads_whole_body_in_order()
+    {
+        var data = RandomBytes(1_000_000);
+        var handler = new FakeHttpHandler(data);
+        using var source = Create(handler);
+
+        Assert.Equal(data, ReadAll(source));
+        Assert.Equal(data.Length, source.Length);
+        Assert.Equal(data.Length, source.Position);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public void Stall_mid_body_reissues_range_from_same_offset()
+    {
+        var data = RandomBytes(1_000_000);
+        var handler = new FakeHttpHandler(data, FakeStep.StallAfter(300_000));
+        using var source = Create(handler);
+
+        Assert.Equal(data, ReadAll(source));
+        Assert.Equal(2, handler.RequestCount);
+        Assert.Equal(0, handler.RangeStarts[0]);
+        Assert.Equal(300_000, handler.RangeStarts[1]);
+    }
+
+    [Fact]
+    public void Refused_then_ok_retries_and_raises_Retrying()
+    {
+        var data = RandomBytes(50_000);
+        var states = new List<SourceState>();
+        var handler = new FakeHttpHandler(data, FakeStep.Refuse);
+        using var source = Create(handler, states);
+
+        Assert.Equal(data, ReadAll(source));
+        var retrying = Assert.IsType<SourceState.Retrying>(states[0]);
+        Assert.Equal(1, retrying.Attempt);
+        Assert.False(string.IsNullOrEmpty(retrying.Reason));
+        Assert.IsType<SourceState.Streaming>(states[^1]);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public void Http_404_and_503_are_retried(HttpStatusCode code)
+    {
+        var data = RandomBytes(50_000);
+        var handler = new FakeHttpHandler(data, FakeStep.Status(code), FakeStep.Status(code));
+        using var source = Create(handler);
+
+        Assert.Equal(data, ReadAll(source));
+        Assert.Equal(3, handler.RequestCount);
+    }
+
+    [Fact]
+    public void Http_416_is_fatal_without_retry()
+    {
+        var states = new List<SourceState>();
+        var handler = new FakeHttpHandler(RandomBytes(1000), FakeStep.Status(HttpStatusCode.RequestedRangeNotSatisfiable));
+        using var source = Create(handler, states);
+
+        Assert.Throws<SourceFailedException>(() => source.Read(new byte[100]));
+        Assert.Equal(1, handler.RequestCount);
+        Assert.IsType<SourceState.Failed>(states[^1]);
+    }
+
+    [Fact]
+    public void Gives_up_after_GiveUpAfter()
+    {
+        var states = new List<SourceState>();
+        var handler = new FakeHttpHandler(RandomBytes(1000), Enumerable.Repeat(FakeStep.Refuse, 1000).ToArray());
+        using var source = Create(handler, states);
+
+        var sw = Stopwatch.StartNew();
+        Assert.Throws<SourceFailedException>(() => source.Read(new byte[100]));
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < Fast.GiveUpAfter + TimeSpan.FromMilliseconds(500), $"took {sw.Elapsed}");
+        Assert.IsType<SourceState.Failed>(states[^1]);
+        Assert.Throws<SourceFailedException>(() => source.Read(new byte[100]));
+    }
+
+    [Fact]
+    public void Eof_returns_zero_without_retry()
+    {
+        var data = RandomBytes(10_000);
+        var handler = new FakeHttpHandler(data);
+        using var source = Create(handler);
+
+        Assert.Equal(data, ReadAll(source));
+        Assert.Equal(0, source.Read(new byte[100]));
+        Assert.Equal(0, source.Read(new byte[100]));
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public void Server_ignoring_range_plays_from_zero_but_seek_fails()
+    {
+        var data = RandomBytes(100_000);
+        var handler = new FakeHttpHandler(data, FakeStep.IgnoreRange);
+        using var source = Create(handler);
+
+        var first = new byte[1000];
+        Assert.True(source.Read(first) > 0);
+        Assert.False(source.CanSeek);
+
+        var ex = Assert.Throws<SourceFailedException>(() => source.Seek(50_000));
+        Assert.Contains("seeking", ex.Message);
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public void Server_ignoring_range_reads_whole_body_from_zero()
+    {
+        var data = RandomBytes(100_000);
+        var handler = new FakeHttpHandler(data, FakeStep.IgnoreRange);
+        using var source = Create(handler);
+
+        Assert.Equal(data, ReadAll(source));
+        Assert.False(source.CanSeek);
+    }
+
+    [Fact]
+    public void Unknown_length_reports_minus_one_and_reads_to_end()
+    {
+        var data = RandomBytes(80_000);
+        var handler = new FakeHttpHandler(data, FakeStep.NoLength);
+        using var source = Create(handler);
+
+        Assert.Equal(-1, source.Length);
+        Assert.Equal(data, ReadAll(source));
+        Assert.Equal(1, handler.RequestCount);
+    }
+
+    [Fact]
+    public void Headers_never_arrive_counts_as_stall_and_retries()
+    {
+        var data = RandomBytes(50_000);
+        var handler = new FakeHttpHandler(data, FakeStep.HangHeaders);
+        using var source = Create(handler);
+
+        Assert.Equal(data, ReadAll(source));
+        Assert.Equal(2, handler.RequestCount);
+    }
+
+    [Fact]
+    public void Seek_reissues_range_at_new_offset()
+    {
+        var data = RandomBytes(100_000);
+        var handler = new FakeHttpHandler(data);
+        using var source = Create(handler);
+
+        source.Read(new byte[10]);
+        Assert.Equal(70_000, source.Seek(70_000));
+        Assert.Equal(data[70_000..], ReadAll(source));
+        Assert.Equal(70_000, handler.RangeStarts[^1]);
+    }
+}
