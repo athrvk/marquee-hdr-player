@@ -67,7 +67,8 @@ public sealed class MarqueeSource : IDisposable
         var descriptors = new List<IMediaStreamDescriptor>();
         if (video is not null && plan is not null)
         {
-            lanes.Add(new PumpStream(video.Index, VideoQueueCapacity, p => [Compressed(p, plan.ToSample(p), p.IsKeyframe)]));
+            var videoDts = new DtsPolicy(RaiseLog);
+            lanes.Add(new PumpStream(video.Index, VideoQueueCapacity, p => [Compressed(p, plan.ToSample(p), p.IsKeyframe, videoDts)]));
             descriptors.Add(new VideoStreamDescriptor(plan.Properties));
             var rate = plan.Properties.FrameRate;
             _frameDuration = rate.Numerator > 0 && rate.Denominator > 0
@@ -76,8 +77,9 @@ public sealed class MarqueeSource : IDisposable
         }
         if (audio is not null && audioProperties is not null)
         {
+            var audioDts = new DtsPolicy(RaiseLog);
             Func<DemuxPacket, IEnumerable<PumpSample>> convert = pcm is null
-                ? p => [Compressed(p, p.Data, isKeyframe: true)]
+                ? p => [Compressed(p, p.Data, isKeyframe: true, audioDts)]
                 : p => pcm.Decode(p).Select(f => new PumpSample(f.Samples, f.Timestamp, null, f.Duration, true));
             lanes.Add(new PumpStream(audio.Index, AudioQueueCapacity, convert));
             descriptors.Add(new AudioStreamDescriptor(audioProperties));
@@ -319,11 +321,37 @@ public sealed class MarqueeSource : IDisposable
         }
     }
 
-    // The decode timestamp is passed on only when the container gave a real DTS. Substituting the PTS where it is
-    // missing (e.g. the first packets of MKV B-frame video) makes decode times jump backwards; left unset, Media
-    // Foundation reorders by presentation time.
-    private static PumpSample Compressed(DemuxPacket p, byte[] data, bool isKeyframe) =>
-        new(data, p.Timestamp, p.DecodeTimestamp, p.Duration, isKeyframe);
+    private static PumpSample Compressed(DemuxPacket p, byte[] data, bool isKeyframe, DtsPolicy dts) =>
+        new(data, p.Timestamp, dts.Resolve(p.DecodeTimestamp), p.Duration, isKeyframe);
+
+    /// <summary>
+    /// Decode timestamps are never mixed within a stream. If the first packet has no container DTS (MKV has none),
+    /// the stream never gets one and Media Foundation reorders by presentation time. Otherwise every sample gets one:
+    /// a later missing DTS repeats the previous (so decode times stay non-decreasing; logged once), and a DTS that
+    /// goes backwards is held at the previous value. Used from the pump thread only.
+    /// </summary>
+    private sealed class DtsPolicy(Action<string> log)
+    {
+        private bool _decided, _useDts, _logged;
+        private TimeSpan _last;
+
+        public TimeSpan? Resolve(TimeSpan? dts)
+        {
+            if (!_decided)
+            {
+                _decided = true;
+                _useDts = dts is not null;
+            }
+            if (!_useDts) return null;
+            if (dts is null && !_logged)
+            {
+                _logged = true;
+                log("a packet had no decode timestamp in a stream that has them; repeating the previous one");
+            }
+            if (dts is { } d && d > _last) _last = d;
+            return _last;
+        }
+    }
 
     /// <summary>
     /// Called from the constructor before the pump starts, and reads only values the demuxer computed at Open.

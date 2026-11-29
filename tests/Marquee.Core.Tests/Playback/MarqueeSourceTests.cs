@@ -176,10 +176,15 @@ public class MarqueeSourceTests
             Assert.True(video.Length >= 100, $"{Path.GetFileName(path)}: only {video.Length} video samples");
             foreach (var group in served.GroupBy(s => s.Stream))
             {
+                // Never mixed: either every sample has a decode time (non-decreasing) or none does (Media Foundation
+                // then reorders by presentation time).
+                int withDts = group.Count(s => s.Dts is not null);
+                Assert.True(withDts == 0 || withDts == group.Count(),
+                    $"{Path.GetFileName(path)} stream {group.Key}: {withDts} of {group.Count()} samples have a decode time");
                 TimeSpan? last = null;
                 foreach (var s in group)
                 {
-                    if (s.Dts is not { } dts) continue; // no container DTS: left unset for Media Foundation to reorder
+                    if (s.Dts is not { } dts) continue;
                     Assert.True(last is null || dts >= last,
                         $"{Path.GetFileName(path)} stream {group.Key}: decode time {dts} after {last} (pts {s.Pts})");
                     last = dts;
