@@ -68,6 +68,24 @@ public class PacketPumpTests
     }
 
     [Fact]
+    public async Task An_interrupted_read_on_a_pump_that_cannot_seek_fails_with_a_named_cause()
+    {
+        // Nothing should interrupt a source that can't seek; if something does, it is a clear failure, not a NullReferenceException.
+        var reader = new FakeReader([Packet(Video, 0)]) { FailAtEnd = new ReadInterruptedException() };
+        var ended = new ConcurrentQueue<(EndReason Reason, string? Detail)>();
+        using var pump = new PacketPump(reader.TryRead, [Passthrough(Video, 10)], onEnded: (r, d) => ended.Enqueue((r, d)));
+        pump.Start();
+
+        Assert.NotNull(await pump.ReadAsync(Video).WaitAsync(Wait));
+        Assert.Null(await pump.ReadAsync(Video).WaitAsync(Wait));
+        await pump.Exited.WaitAsync(Wait);
+        var (reason, detail) = Assert.Single(ended);
+        Assert.Equal(EndReason.SourceFailed, reason);
+        Assert.DoesNotContain("NullReference", detail);
+        Assert.Contains("interrupted", detail);
+    }
+
+    [Fact]
     public async Task Ignores_packets_of_unselected_streams()
     {
         var reader = new FakeReader([Packet(5, 0), Packet(Video, 1), Packet(99, 2)]);

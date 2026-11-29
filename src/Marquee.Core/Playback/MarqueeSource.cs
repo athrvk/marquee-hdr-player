@@ -542,6 +542,9 @@ public sealed class MarqueeSource : IDisposable
     /// </summary>
     private void OnStarting(MediaStreamSource sender, MediaStreamSourceStartingEventArgs args)
     {
+        MediaStreamSourceStartingRequestDeferral? deferral = null;
+        TaskCompletionSource? reported = null;
+        bool waiting = false, handedOff = false;
         try
         {
             var request = args.Request;
@@ -555,31 +558,32 @@ public sealed class MarqueeSource : IDisposable
             if (requested is not { } position) return; // a resume
             if (!_canSeek) return;
 
-            var deferral = request.GetDeferral();
+            deferral = request.GetDeferral();
             var target = ClampSeekTarget(position) + StartPosition; // in the streams' timestamps
-            var reported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            reported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             // Media Foundation asks for no samples while this deferral is open: a seek stuck behind the network is starvation too.
             AdjustWaiting(+1);
+            waiting = true;
             Task<TimeSpan> seek;
-            try
+            lock (_serveGate)
             {
-                lock (_serveGate)
-                {
-                    // From the generation bump on nothing older is served, and the new generation waits for `reported`.
-                    _startReportedTask = reported.Task;
-                    seek = _pump.SeekAsync(target);
-                }
+                // From the generation bump on nothing older is served, and the new generation waits for `reported`.
+                _startReportedTask = reported.Task;
+                seek = _pump.SeekAsync(target);
             }
-            catch
-            {
-                AdjustWaiting(-1); // ReportStartAsync (which releases it) never runs
-                throw;
-            }
+            handedOff = true; // ReportStartAsync releases all three from here on
             _ = ReportStartAsync(request, deferral, target, seek, reported);
         }
         catch (Exception ex)
         {
             RaiseLog($"start request failed: 0x{ex.HResult:X8} {ex.Message}");
+            if (!handedOff)
+            {
+                // Never leave the samples waiting on a start that is never reported, nor Media Foundation on the deferral.
+                reported?.TrySetResult();
+                if (waiting) AdjustWaiting(-1);
+                try { deferral?.Complete(); } catch { /* the source was closed meanwhile */ }
+            }
         }
     }
 

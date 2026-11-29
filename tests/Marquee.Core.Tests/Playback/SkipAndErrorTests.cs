@@ -128,6 +128,9 @@ public class SkipAndErrorTests
     [InlineData("server does not support seeking", "Server doesn't support seeking")]
     [InlineData("InvalidDataException: bad box at host:80", "Playback stopped unexpectedly")]
     [InlineData("something odd", "Playback stopped unexpectedly")]
+    [InlineData("InvalidOperationException: the decoder is not installed", "Playback stopped unexpectedly")]
+    [InlineData("Install the codec pack", "Playback stopped unexpectedly")]
+    [InlineData("Stall: no bytes", "Stream stopped responding")]
     public void Detail_maps_to_a_friendly_line(string? detail, string expected)
     {
         Assert.Equal(expected, ErrorMessages.From(detail));

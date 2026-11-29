@@ -576,6 +576,39 @@ public class SeekTests
             $"{string.Join(", ", positions)}; sets {string.Join(", ", sets.Select(x => $"{x.Tick}:{x.Target.TotalSeconds:0.###}"))}";
     }
 
+    /// <summary>A file source whose InterruptRead throws, so the pump's SeekAsync throws inside OnStarting.</summary>
+    private sealed class ThrowingInterruptSource(string path) : IByteSource
+    {
+        private readonly FileByteSource _inner = new(path);
+
+        public long Length => _inner.Length;
+        public bool CanSeek => _inner.CanSeek;
+        public long Position => _inner.Position;
+        public int Read(Span<byte> buffer) => _inner.Read(buffer);
+        public long Seek(long offset) => _inner.Seek(offset);
+        public void InterruptRead() => throw new InvalidOperationException("interrupt failed");
+        public void ClearInterrupt() { }
+        public void Dispose() => _inner.Dispose();
+    }
+
+    [FfmpegFact]
+    public async Task A_seek_whose_start_request_throws_still_completes_and_playback_goes_on()
+    {
+        // OnStarting must never leave the Starting deferral, or the new generation's wait for its reported start, hanging.
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = MarqueeSource.Open(new ThrowingInterruptSource(SyntheticClips.HevcEac3LongMkv()), env);
+        using var session = new Session(source);
+        await session.PlayAsync();
+        await Task.Delay(500);
+
+        await session.SeekAsync(TimeSpan.FromSeconds(20)); // throws (times out) if the deferral is never completed
+        Assert.Contains(session.Logs, l => l.Contains("start request failed", StringComparison.Ordinal));
+        int frames = session.Frames;
+        Assert.True(await session.WaitUntilAsync(() => session.Frames >= frames + 10, Wait), $"no frames after the failed start request: {session}");
+        Assert.True(await session.WaitUntilAsync(() => !source.IsStarved, TimeSpan.FromSeconds(2)), $"still starved: {session}");
+        Assert.True(session.Failure is null, session.ToString());
+    }
+
     [FfmpegFact]
     public async Task A_seek_stuck_behind_a_stalled_source_counts_as_starvation()
     {

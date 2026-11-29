@@ -335,6 +335,8 @@ internal sealed class PacketPump : IDisposable
                 }
                 catch (ReadInterruptedException)
                 {
+                    // Without a seek callback there is no way to resume (and nothing should interrupt such a source).
+                    if (_seek is null) throw new SourceFailedException("a read was interrupted, and this source can't seek to resume");
                     OnInterrupted();
                     continue;
                 }
