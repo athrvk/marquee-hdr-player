@@ -253,6 +253,74 @@ public class MediaDemuxerTests
         }
     }
 
+    [FfmpegFact]
+    public void Demuxer_recovers_after_an_interrupted_read()
+    {
+        var path = SyntheticClips.HevcEac3Mkv();
+        long length = new FileInfo(path).Length;
+
+        // Baseline: the same Seek(0) + read to the end, with no stall and no interrupt.
+        List<DemuxPacket> expected;
+        using (var plain = new FileByteSource(path))
+        using (var reference = MediaDemuxer.Open(plain))
+        {
+            reference.Seek(TimeSpan.Zero);
+            expected = ReadAll(reference);
+        }
+
+        // Both interrupt layers: a consumer Read blocked in the read-ahead (the pump's case), and a producer read
+        // blocked in a stalled inner source (abandoned by the out-of-window seek).
+        var stalling = new StallingSource(new FileByteSource(path));
+        var readAhead = new ReadAheadSource(stalling, 64 * 1024);
+        MediaDemuxer? demuxer = null;
+        Task<List<DemuxPacket>>? reading = null;
+        try
+        {
+            demuxer = MediaDemuxer.Open(readAhead);
+            demuxer.Seek(TimeSpan.Zero); // matroska parses its cues (at the file's end) on the first seek: do it now
+            stalling.StallFrom = length / 2; // persistent: every read past the middle blocks until interrupted
+            var opened = demuxer;
+            reading = Task.Run(() => ReadAll(opened));
+            Assert.True(
+                SpinWait.SpinUntil(() => stalling.IsStalled && readAhead.IsReadInProgress, TimeSpan.FromSeconds(10)),
+                "the demuxer never blocked on the stall");
+
+            readAhead.InterruptRead();
+            Assert.True(Task.WaitAny([reading], TimeSpan.FromSeconds(1)) == 0, "TryReadPacket was not interrupted");
+            Assert.IsType<ReadInterruptedException>(reading.Exception?.InnerException);
+            Assert.False(demuxer.IoAtEndOrFailed, "the interrupt left the AVIO context at EOF or failed");
+
+            // Seek back while the stall persists: no sticky pb error or EOF, the packets before the stall read normally.
+            demuxer.Seek(TimeSpan.Zero);
+            var replayed = new List<DemuxPacket>();
+            for (int i = 0; i < 20; i++)
+            {
+                Assert.True(demuxer.TryReadPacket(out var packet), $"packet {i} after the seek");
+                replayed.Add(packet);
+            }
+
+            // Lift the stall: the rest reads to the normal end, identical to the baseline.
+            stalling.Lift();
+            replayed.AddRange(ReadAll(demuxer));
+            Assert.Equal(
+                expected.Select(p => (p.StreamIndex, p.Timestamp, p.Data.Length)),
+                replayed.Select(p => (p.StreamIndex, p.Timestamp, p.Data.Length)));
+            Assert.False(demuxer.TryReadPacket(out _));
+        }
+        finally
+        {
+            // If a regression leaves TryReadPacket blocked, abort it before the demuxer is freed under it.
+            if (reading is { IsCompleted: false })
+            {
+                readAhead.Dispose();
+                ((IAsyncResult)reading).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(10));
+            }
+
+            demuxer?.Dispose();
+            readAhead.Dispose();
+        }
+    }
+
     [Fact]
     public void Parses_dovi_configuration_record()
     {
@@ -286,7 +354,109 @@ public class MediaDemuxerTests
             throw new SourceFailedException("simulated seek failure");
         }
 
+        public void InterruptRead() => inner.InterruptRead();
+
         public void Dispose() => inner.Dispose();
+    }
+
+    /// <summary>
+    /// Wraps a source; every Read at or past <see cref="StallFrom"/> blocks (like a server that stopped sending) until
+    /// <see cref="InterruptRead"/> (throws <see cref="ReadInterruptedException"/>), <see cref="Lift"/> (reads on) or
+    /// Dispose. Only a read that is blocked right now can be interrupted.
+    /// </summary>
+    private sealed class StallingSource(IByteSource inner) : IByteSource
+    {
+        private readonly object _sync = new();
+        private long _stallFrom = long.MaxValue;
+        private bool _stalled;
+        private bool _interruptPending;
+        private bool _lifted;
+        private bool _disposed;
+
+        public long StallFrom
+        {
+            get { lock (_sync) return _stallFrom; }
+            set { lock (_sync) _stallFrom = value; }
+        }
+
+        public bool IsStalled
+        {
+            get { lock (_sync) return _stalled; }
+        }
+
+        public long Length => inner.Length;
+        public bool CanSeek => inner.CanSeek;
+        public long Position => inner.Position;
+
+        public int Read(Span<byte> buffer)
+        {
+            lock (_sync)
+            {
+                long remaining = _stallFrom - inner.Position;
+                if (!_lifted && remaining <= 0)
+                {
+                    _stalled = true;
+                    try
+                    {
+                        while (!_lifted)
+                        {
+                            ObjectDisposedException.ThrowIf(_disposed, this);
+                            if (_interruptPending)
+                            {
+                                _interruptPending = false;
+                                throw new ReadInterruptedException();
+                            }
+
+                            Monitor.Wait(_sync);
+                        }
+                    }
+                    finally
+                    {
+                        _stalled = false;
+                    }
+                }
+                else if (!_lifted && remaining < buffer.Length)
+                {
+                    buffer = buffer[..(int)remaining];
+                }
+            }
+
+            return inner.Read(buffer);
+        }
+
+        public long Seek(long offset) => inner.Seek(offset);
+
+        public void InterruptRead()
+        {
+            lock (_sync)
+            {
+                if (_stalled)
+                {
+                    _interruptPending = true;
+                    Monitor.PulseAll(_sync);
+                }
+            }
+        }
+
+        public void Lift()
+        {
+            lock (_sync)
+            {
+                _lifted = true;
+                Monitor.PulseAll(_sync);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_sync)
+            {
+                _disposed = true;
+                Monitor.PulseAll(_sync);
+            }
+
+            inner.Dispose();
+        }
     }
 
     private sealed class MemoryByteSource(byte[] data) : IByteSource

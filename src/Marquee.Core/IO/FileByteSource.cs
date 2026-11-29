@@ -14,5 +14,10 @@ public sealed class FileByteSource(string path) : IByteSource
 
     public long Seek(long offset) => _stream.Seek(offset, SeekOrigin.Begin);
 
+    /// <summary>Does nothing: a local file read never stalls, so there is nothing to interrupt.</summary>
+    public void InterruptRead()
+    {
+    }
+
     public void Dispose() => _stream.Dispose();
 }

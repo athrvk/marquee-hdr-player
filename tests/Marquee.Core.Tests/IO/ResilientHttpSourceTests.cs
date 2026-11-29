@@ -277,4 +277,152 @@ public class ResilientHttpSourceTests
         Assert.All(handler.RangeStarts.Select((start, i) => (start, i)), r => Assert.Equal((long)r.i * cap, r.start));
         Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), $"took {watch.Elapsed}");
     }
+
+    // A stall timeout far longer than the tests wait: only an interrupt can end a stalled read in time.
+    private static readonly ResilienceOptions LongStall = new(
+        TimeSpan.FromSeconds(10),
+        [TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(40)],
+        TimeSpan.FromSeconds(1),
+        1024 * 1024);
+
+    private static readonly TimeSpan OneSecond = TimeSpan.FromSeconds(1);
+
+    private static void WaitUntil(Func<bool> condition) =>
+        Assert.True(SpinWait.SpinUntil(condition, TimeSpan.FromSeconds(10)), "condition not reached in time");
+
+    /// <summary>Reads into <paramref name="sink"/> until a Read throws; returns that exception (null at the end of the stream).</summary>
+    private static Exception? ReadUntilThrows(IByteSource source, MemoryStream sink)
+    {
+        var buffer = new byte[16 * 1024];
+        try
+        {
+            int n;
+            while ((n = source.Read(buffer)) > 0)
+            {
+                sink.Write(buffer, 0, n);
+            }
+
+            return null;
+        }
+        catch (Exception e)
+        {
+            return e;
+        }
+    }
+
+    [Fact]
+    public void Interrupt_does_not_fail_the_source_or_count_toward_give_up()
+    {
+        // Three stalled reads, each interrupted after 500 ms: 1.5 s of interrupted waiting, longer than GiveUpAfter (1 s).
+        var data = RandomBytes(1_000_000);
+        var handler = new FakeHttpHandler(
+            data, FakeStep.StallAfter(100_000), FakeStep.StallAfter(100_000), FakeStep.StallAfter(100_000));
+        var states = new List<SourceState>();
+        using var source = new ResilientHttpSource(Url, LongStall, handler);
+        source.StateChanged += s =>
+        {
+            lock (states) states.Add(s);
+        };
+
+        var received = new MemoryStream();
+        for (int i = 1; i <= 3; i++)
+        {
+            var reader = Task.Run(() => ReadUntilThrows(source, received));
+            long stallAt = i * 100_000L;
+            WaitUntil(() => source.Position == stallAt);
+            Thread.Sleep(500);
+
+            var watch = Stopwatch.StartNew();
+            source.InterruptRead();
+            Assert.True(reader.Wait(OneSecond), $"stall {i}: the interrupted read did not return");
+            Assert.True(watch.Elapsed < OneSecond, $"stall {i}: took {watch.Elapsed}");
+            Assert.IsType<ReadInterruptedException>(reader.Result);
+            Assert.Equal(stallAt, source.Position);
+        }
+
+        // The source neither failed nor gave up: the next reads carry on from where the interrupted one stopped.
+        Assert.Null(ReadUntilThrows(source, received));
+        Assert.Equal(data, received.ToArray());
+        Assert.Equal([0L, 100_000L, 200_000L, 300_000L], handler.RangeStarts);
+        lock (states) Assert.Empty(states);
+    }
+
+    [Fact]
+    public void Interrupt_with_no_read_in_progress_is_harmless()
+    {
+        var data = RandomBytes(200_000);
+        var handler = new FakeHttpHandler(data);
+        var states = new List<SourceState>();
+        using var source = Create(handler, states);
+
+        source.InterruptRead();
+        var head = new byte[10_000];
+        Assert.True(source.Read(head) > 0);
+        source.InterruptRead();
+        source.InterruptRead();
+
+        var received = new MemoryStream();
+        received.Write(head, 0, (int)source.Position);
+        Assert.Null(ReadUntilThrows(source, received));
+
+        Assert.Equal(data, received.ToArray());
+        Assert.Equal(1, handler.RequestCount); // the interrupts did not even drop the connection
+        Assert.Empty(states);
+    }
+
+    [Fact]
+    public void Interrupt_during_backoff_returns_promptly()
+    {
+        var options = LongStall with { Backoff = [TimeSpan.FromSeconds(10)], GiveUpAfter = TimeSpan.FromSeconds(30) };
+        var data = RandomBytes(50_000);
+        var handler = new FakeHttpHandler(data, FakeStep.Refuse);
+        var states = new List<SourceState>();
+        using var source = new ResilientHttpSource(Url, options, handler);
+        source.StateChanged += s =>
+        {
+            lock (states) states.Add(s);
+        };
+
+        var received = new MemoryStream();
+        var reader = Task.Run(() => ReadUntilThrows(source, received));
+        WaitUntil(() =>
+        {
+            lock (states) return states.Count > 0;
+        });
+        Thread.Sleep(100); // now waiting out the 10 s backoff
+
+        source.InterruptRead();
+        Assert.True(reader.Wait(OneSecond), "the read waited out the backoff");
+        Assert.IsType<ReadInterruptedException>(reader.Result);
+
+        Assert.Null(ReadUntilThrows(source, received));
+        Assert.Equal(data, received.ToArray());
+        lock (states) Assert.Single(states, s => s is SourceState.Retrying); // only the real failure raised Retrying
+    }
+
+    [Fact]
+    public void Interrupt_while_waiting_for_headers_returns_promptly()
+    {
+        var data = RandomBytes(50_000);
+        var handler = new FakeHttpHandler(data, FakeStep.HangHeaders);
+        var states = new List<SourceState>();
+        using var source = new ResilientHttpSource(Url, LongStall, handler);
+        source.StateChanged += s =>
+        {
+            lock (states) states.Add(s);
+        };
+
+        var received = new MemoryStream();
+        var reader = Task.Run(() => ReadUntilThrows(source, received));
+        WaitUntil(() => handler.RequestCount == 1);
+        Thread.Sleep(100);
+
+        source.InterruptRead();
+        Assert.True(reader.Wait(OneSecond), "the read waited for the headers");
+        Assert.IsType<ReadInterruptedException>(reader.Result);
+
+        Assert.Null(ReadUntilThrows(source, received));
+        Assert.Equal(data, received.ToArray());
+        lock (states) Assert.Empty(states);
+    }
 }

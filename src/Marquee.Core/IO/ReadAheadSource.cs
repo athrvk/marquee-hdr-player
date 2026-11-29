@@ -4,14 +4,30 @@ namespace Marquee.Core.IO;
 
 /// <summary>
 /// Wraps an <see cref="IByteSource"/> with a bounded read-ahead buffer. A dedicated producer thread is the only
-/// code that ever touches the inner source (reads, seeks, Length, CanSeek), so the inner single-caller contract
-/// holds. Buffered data is a forward window <c>[Position, Position + buffered]</c>; seeks inside it reuse the
-/// buffer, seeks outside it drop the buffer and the producer performs the inner seek.
-/// Threading: a single consumer calls Read/Seek/Length/Position; Dispose may come from another thread.
+/// code that ever reads, seeks or queries the inner source (reads, seeks, Length, CanSeek), so the inner
+/// single-caller contract holds; other threads only ever call the inner <see cref="IByteSource.InterruptRead"/>
+/// and Dispose, which that contract allows. Buffered data is a forward window <c>[Position, Position + buffered]</c>;
+/// seeks inside it reuse the buffer, seeks outside it drop the buffer and the producer performs the inner seek.
+/// <para>
+/// Interrupts come in two layers:
+/// <list type="bullet">
+/// <item><see cref="InterruptRead"/> wakes this source's own consumer <see cref="Read"/> (blocked waiting for the
+/// producer), which throws <see cref="ReadInterruptedException"/>. The producer is left alone and keeps filling.</item>
+/// <item>An out-of-window <see cref="Seek"/> (and <see cref="Dispose"/>) interrupts the producer's inner read when it is
+/// for a position the consumer has left, so a stalled read is abandoned and the pending seek runs at once.</item>
+/// </list>
+/// </para>
+/// Threading: a single consumer calls Read/Seek/Length/Position; InterruptRead and Dispose may come from any thread.
 /// </summary>
 public sealed class ReadAheadSource : IByteSource
 {
     private const int ChunkSize = 64 * 1024;
+
+    /// <summary>
+    /// How often a consumer waiting on a stale inner read re-issues the inner interrupt. The first one can land
+    /// before the inner read is interruptible (the inner only interrupts a read in progress) and be dropped.
+    /// </summary>
+    private static readonly TimeSpan RearmInterval = TimeSpan.FromMilliseconds(50);
 
     private readonly IByteSource _inner;
     private readonly long _capacity;
@@ -31,6 +47,14 @@ public sealed class ReadAheadSource : IByteSource
     private bool _metaReady;
     private long _length = -1;
     private bool _canSeek;
+
+    // Consumer side: a Read call is in progress / InterruptRead asked it to end.
+    private bool _readInProgress;
+    private bool _interruptRequested;
+
+    // Producer side: it is inside an inner Seek/Read, for this generation.
+    private bool _producerInInner;
+    private int _innerGeneration;
 
     public ReadAheadSource(IByteSource inner, long capacityBytes)
     {
@@ -71,52 +95,74 @@ public sealed class ReadAheadSource : IByteSource
         }
     }
 
+    /// <summary>True while a consumer <see cref="Read"/> is in progress (for tests: it is then blocked waiting).</summary>
+    internal bool IsReadInProgress
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _readInProgress;
+            }
+        }
+    }
+
+    /// <summary>The producer is inside an inner call for a position the consumer has seeked away from.</summary>
+    private bool ProducerOnStaleRead => _producerInInner && _innerGeneration != _generation;
+
     public int Read(Span<byte> buffer)
     {
         lock (_gate)
         {
-            while (true)
+            ThrowIfDisposed();
+            if (buffer.IsEmpty)
             {
-                ThrowIfDisposed();
-                if (buffer.IsEmpty)
-                {
-                    return 0;
-                }
+                return 0;
+            }
 
-                if (_buffered > 0)
+            _readInProgress = true;
+            _interruptRequested = false;
+            try
+            {
+                while (true)
                 {
-                    int copied = 0;
-                    while (copied < buffer.Length && _chunks.Count > 0)
+                    ThrowIfDisposed();
+                    if (_buffered > 0)
                     {
-                        byte[] head = _chunks.Peek();
-                        int take = Math.Min(buffer.Length - copied, head.Length - _headOffset);
-                        head.AsSpan(_headOffset, take).CopyTo(buffer[copied..]);
-                        copied += take;
-                        _headOffset += take;
-                        if (_headOffset == head.Length)
-                        {
-                            _chunks.Dequeue();
-                            _headOffset = 0;
-                        }
+                        return CopyOut(buffer);
                     }
 
-                    _buffered -= copied;
-                    _pos += copied;
-                    Monitor.PulseAll(_gate);
-                    return copied;
-                }
+                    if (_error is { } error)
+                    {
+                        ExceptionDispatchInfo.Capture(error).Throw();
+                    }
 
-                if (_error is { } error)
-                {
-                    ExceptionDispatchInfo.Capture(error).Throw();
-                }
+                    if (_eof)
+                    {
+                        return 0;
+                    }
 
-                if (_eof)
-                {
-                    return 0;
-                }
+                    if (ProducerOnStaleRead)
+                    {
+                        // Our data waits behind an inner read we already abandoned; keep interrupting it until it ends.
+                        _inner.InterruptRead();
+                        Monitor.Wait(_gate, RearmInterval);
+                    }
+                    else
+                    {
+                        Monitor.Wait(_gate);
+                    }
 
-                Monitor.Wait(_gate);
+                    if (_interruptRequested)
+                    {
+                        throw new ReadInterruptedException();
+                    }
+                }
+            }
+            finally
+            {
+                _readInProgress = false;
+                _interruptRequested = false;
             }
         }
     }
@@ -152,8 +198,32 @@ public sealed class ReadAheadSource : IByteSource
             _pendingSeek = offset;
             _eof = false;
             _error = null;
+
+            // Abandon the producer's inner read for the old position (it may be stalled), so the seek runs now.
+            // Under the gate, so this can only ever reach that stale read, never one for the new position.
+            if (ProducerOnStaleRead)
+            {
+                _inner.InterruptRead();
+            }
+
             Monitor.PulseAll(_gate);
             return offset;
+        }
+    }
+
+    /// <summary>
+    /// Makes a consumer <see cref="Read"/> in progress right now throw <see cref="ReadInterruptedException"/>. With no
+    /// Read in progress it does nothing. The producer and its inner read are not touched (no data is lost).
+    /// </summary>
+    public void InterruptRead()
+    {
+        lock (_gate)
+        {
+            if (_readInProgress)
+            {
+                _interruptRequested = true;
+                Monitor.PulseAll(_gate);
+            }
         }
     }
 
@@ -167,15 +237,53 @@ public sealed class ReadAheadSource : IByteSource
             }
 
             _disposed = true;
+            if (_producerInInner)
+            {
+                _inner.InterruptRead();
+            }
+
             Monitor.PulseAll(_gate);
         }
 
-        // Disposing the inner source aborts a producer that is blocked in inner.Read.
+        // Disposing the inner source also aborts a producer blocked in an inner read that ignores interrupts.
         _inner.Dispose();
         if (Thread.CurrentThread != _producer)
         {
-            _producer.Join();
+            // An interrupt can land just before the inner read becomes interruptible; re-issue it until the producer ends.
+            while (!_producer.Join(RearmInterval))
+            {
+                lock (_gate)
+                {
+                    if (_producerInInner)
+                    {
+                        _inner.InterruptRead();
+                    }
+                }
+            }
         }
+    }
+
+    private int CopyOut(Span<byte> buffer)
+    {
+        int copied = 0;
+        while (copied < buffer.Length && _chunks.Count > 0)
+        {
+            byte[] head = _chunks.Peek();
+            int take = Math.Min(buffer.Length - copied, head.Length - _headOffset);
+            head.AsSpan(_headOffset, take).CopyTo(buffer[copied..]);
+            copied += take;
+            _headOffset += take;
+            if (_headOffset == head.Length)
+            {
+                _chunks.Dequeue();
+                _headOffset = 0;
+            }
+        }
+
+        _buffered -= copied;
+        _pos += copied;
+        Monitor.PulseAll(_gate);
+        return copied;
     }
 
     private void DiscardBuffered(long count)
@@ -260,8 +368,13 @@ public sealed class ReadAheadSource : IByteSource
                 _pendingSeek = null;
                 generation = _generation;
                 want = (int)Math.Min(ChunkSize, _capacity - _buffered);
+                _producerInInner = true;
+                _innerGeneration = generation;
             }
 
+            byte[] chunk = new byte[want];
+            int n = 0;
+            Exception? failure = null;
             try
             {
                 if (seek is { } target)
@@ -269,49 +382,52 @@ public sealed class ReadAheadSource : IByteSource
                     _inner.Seek(target);
                 }
 
-                byte[] chunk = new byte[want];
-                int n = _inner.Read(chunk);
-                lock (_gate)
-                {
-                    if (_generation != generation)
-                    {
-                        continue; // the consumer seeked away while we were reading; discard
-                    }
-
-                    if (n <= 0)
-                    {
-                        _eof = true;
-                    }
-                    else
-                    {
-                        if (n < chunk.Length)
-                        {
-                            Array.Resize(ref chunk, n);
-                        }
-
-                        _chunks.Enqueue(chunk);
-                        _buffered += n;
-                        _writePos += n;
-                    }
-
-                    Monitor.PulseAll(_gate);
-                }
+                n = _inner.Read(chunk);
             }
             catch (Exception e)
             {
-                lock (_gate)
+                failure = e;
+            }
+
+            lock (_gate)
+            {
+                _producerInInner = false;
+                if (_disposed)
                 {
-                    if (_disposed)
+                    return;
+                }
+
+                if (_generation != generation)
+                {
+                    continue; // the consumer seeked away while we were reading; discard (the pending seek runs next)
+                }
+
+                if (failure is ReadInterruptedException)
+                {
+                    continue; // not a failure and nothing was read: read the same position again
+                }
+
+                if (failure is not null)
+                {
+                    _error = failure;
+                }
+                else if (n <= 0)
+                {
+                    _eof = true;
+                }
+                else
+                {
+                    if (n < chunk.Length)
                     {
-                        return;
+                        Array.Resize(ref chunk, n);
                     }
 
-                    if (_generation == generation)
-                    {
-                        _error = e;
-                        Monitor.PulseAll(_gate);
-                    }
+                    _chunks.Enqueue(chunk);
+                    _buffered += n;
+                    _writePos += n;
                 }
+
+                Monitor.PulseAll(_gate);
             }
         }
     }

@@ -19,6 +19,8 @@ public sealed class ResilientHttpSource : IByteSource
     private readonly ResilienceOptions _options;
     private readonly HttpClient _http;
     private readonly CancellationTokenSource _disposeCts = new();
+    private readonly object _interruptGate = new();
+    private CancellationTokenSource? _readCts; // the Read in progress, if any (guarded by _interruptGate)
 
     private HttpResponseMessage? _response;
     private Stream? _body;
@@ -73,16 +75,48 @@ public sealed class ResilientHttpSource : IByteSource
 
         int count = buffer.Length;
         byte[] rented = ArrayPool<byte>.Shared.Rent(count);
+
+        // This read's own token: InterruptRead cancels it, and only while this read is in progress.
+        var readCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        lock (_interruptGate)
+        {
+            _readCts = readCts;
+        }
+
         try
         {
+            CancellationToken token = readCts.Token;
+
             // Task.Run keeps us off any caller SynchronizationContext, so blocking cannot deadlock.
-            int n = Task.Run(() => WithRetryAsync(() => ReadOnceAsync(rented, count))).GetAwaiter().GetResult();
+            int n = Task.Run(() => WithRetryAsync(() => ReadOnceAsync(rented, count, token), token)).GetAwaiter().GetResult();
             rented.AsSpan(0, n).CopyTo(buffer);
             return n;
         }
         finally
         {
+            // Under the gate, so a late InterruptRead finds no read and cannot touch a disposed token source.
+            lock (_interruptGate)
+            {
+                _readCts = null;
+            }
+
+            readCts.Dispose();
             ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
+    /// Ends the <see cref="Read"/> in progress (connecting, waiting for headers or body bytes, or waiting out a backoff)
+    /// with <see cref="ReadInterruptedException"/>. The half-read response is dropped, so the next Read reissues the
+    /// range from the unchanged <see cref="Position"/>. It is not a failure: no Retrying or Failed state, no retry
+    /// attempt, and the give-up clock is neither started nor advanced by it (a clock already running because of real
+    /// failures keeps running: the server is still down). With no Read in progress it does nothing. Safe from any thread.
+    /// </summary>
+    public void InterruptRead()
+    {
+        lock (_interruptGate)
+        {
+            _readCts?.Cancel();
         }
     }
 
@@ -129,14 +163,16 @@ public sealed class ResilientHttpSource : IByteSource
             return;
         }
 
+        // Not interruptible: only a Read is (the token is just the dispose token).
+        CancellationToken token = _disposeCts.Token;
         Task.Run(() => WithRetryAsync(async () =>
         {
-            await EnsureOpenAsync().ConfigureAwait(false);
+            await EnsureOpenAsync(token).ConfigureAwait(false);
             return 0;
-        })).GetAwaiter().GetResult();
+        }, token)).GetAwaiter().GetResult();
     }
 
-    private async Task<int> ReadOnceAsync(byte[] buffer, int count)
+    private async Task<int> ReadOnceAsync(byte[] buffer, int count, CancellationToken token)
     {
         if (_eof || (_length >= 0 && _position >= _length))
         {
@@ -145,9 +181,9 @@ public sealed class ResilientHttpSource : IByteSource
 
         while (true)
         {
-            await EnsureOpenAsync().ConfigureAwait(false);
+            await EnsureOpenAsync(token).ConfigureAwait(false);
 
-            using var cts = StallToken();
+            using var cts = StallToken(token);
             int n = await _body!.ReadAsync(buffer.AsMemory(0, count), cts.Token).ConfigureAwait(false);
             if (n > 0)
             {
@@ -174,7 +210,7 @@ public sealed class ResilientHttpSource : IByteSource
         }
     }
 
-    private async Task EnsureOpenAsync()
+    private async Task EnsureOpenAsync(CancellationToken token)
     {
         if (_body is not null)
         {
@@ -186,7 +222,7 @@ public sealed class ResilientHttpSource : IByteSource
 
         // The stall token covers connect + headers: a server that accepts but never answers is a stall.
         HttpResponseMessage response;
-        using (var cts = StallToken())
+        using (var cts = StallToken(token))
         {
             response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token)
                 .ConfigureAwait(false);
@@ -229,7 +265,7 @@ public sealed class ResilientHttpSource : IByteSource
                 throw Fail($"HTTP {(int)status}");
             }
 
-            _body = await response.Content.ReadAsStreamAsync(_disposeCts.Token).ConfigureAwait(false);
+            _body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
             _response = response;
             _probed = true;
         }
@@ -240,7 +276,8 @@ public sealed class ResilientHttpSource : IByteSource
         }
     }
 
-    private async Task<T> WithRetryAsync<T>(Func<Task<T>> operation)
+    /// <param name="token">Cancelled by Dispose, and for a Read also by <see cref="InterruptRead"/>.</param>
+    private async Task<T> WithRetryAsync<T>(Func<Task<T>> operation, CancellationToken token)
     {
         while (true)
         {
@@ -255,13 +292,20 @@ public sealed class ResilientHttpSource : IByteSource
 
                 return result;
             }
-            catch (RetryableException e)
-            {
-                reason = e.Message;
-            }
             catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
             {
                 throw new ObjectDisposedException(nameof(ResilientHttpSource));
+            }
+            catch (Exception e) when (IsInterrupt(e, token))
+            {
+                // Before the stall and I/O cases: a cancelled read can surface as either, and it is neither.
+                // The cancelled response is unusable; the next Read reissues the range from the unchanged position.
+                CloseConnection();
+                throw new ReadInterruptedException();
+            }
+            catch (RetryableException e)
+            {
+                reason = e.Message;
             }
             catch (OperationCanceledException)
             {
@@ -272,11 +316,16 @@ public sealed class ResilientHttpSource : IByteSource
                 reason = e.Message;
             }
 
-            await BackOffAsync(reason).ConfigureAwait(false);
+            await BackOffAsync(reason, token).ConfigureAwait(false);
         }
     }
 
-    private async Task BackOffAsync(string reason)
+    private bool IsInterrupt(Exception e, CancellationToken token) =>
+        token.IsCancellationRequested
+        && !_disposeCts.IsCancellationRequested
+        && e is OperationCanceledException or HttpRequestException or IOException or RetryableException;
+
+    private async Task BackOffAsync(string reason, CancellationToken token)
     {
         CloseConnection();
 
@@ -298,11 +347,15 @@ public sealed class ResilientHttpSource : IByteSource
 
         try
         {
-            await Task.Delay(delay, _disposeCts.Token).ConfigureAwait(false);
+            await Task.Delay(delay, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(ResilientHttpSource));
         }
         catch (OperationCanceledException)
         {
-            throw new ObjectDisposedException(nameof(ResilientHttpSource));
+            throw new ReadInterruptedException(); // interrupted while waiting to retry (the connection is already closed)
         }
     }
 
@@ -351,7 +404,7 @@ public sealed class ResilientHttpSource : IByteSource
     /// clock runs, the wait is cut to what is left of <see cref="ResilienceOptions.GiveUpAfter"/>, so giving up is not
     /// delayed by up to a whole stall timeout.
     /// </summary>
-    private CancellationTokenSource StallToken()
+    private CancellationTokenSource StallToken(CancellationToken token)
     {
         TimeSpan timeout = _options.StallTimeout;
         if (_failureClock is { } clock)
@@ -364,7 +417,7 @@ public sealed class ResilientHttpSource : IByteSource
             }
         }
 
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
         cts.CancelAfter(timeout);
         return cts;
     }

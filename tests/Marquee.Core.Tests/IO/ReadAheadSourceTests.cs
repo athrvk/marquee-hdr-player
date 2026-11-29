@@ -5,6 +5,7 @@ namespace Marquee.Core.Tests.IO;
 public class ReadAheadSourceTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan OneSecond = TimeSpan.FromSeconds(1);
 
     private static byte[] MakeData(int n)
     {
@@ -140,26 +141,197 @@ public class ReadAheadSourceTests
         Assert.Throws<ObjectDisposedException>(() => ra.Read(new byte[1]));
     }
 
+    [Fact]
+    public void Seek_outside_window_during_a_stalled_inner_read_completes_promptly()
+    {
+        byte[] data = MakeData(100_000);
+        var inner = new MemorySource(data) { BlockAfterBytes = 100, BlockUntilBytes = 200, Interruptible = true };
+        using var ra = new ReadAheadSource(inner, 10_000);
+        ReadExactly(ra, 100);
+        WaitUntil(() => inner.IsBlocked);
+
+        var read = Task.Run(() =>
+        {
+            ra.Seek(60_000);
+            return ReadExactly(ra, 500);
+        });
+
+        Assert.True(read.Wait(OneSecond), "the seek waited behind the stalled inner read");
+        Assert.Equal(data.AsSpan(60_000, 500).ToArray(), read.Result);
+        Assert.True(inner.InterruptCalls >= 1, "the inner read was never interrupted");
+        Assert.False(inner.ConcurrentAccessDetected);
+    }
+
+    [Fact]
+    public void Seek_interrupt_that_lands_before_the_inner_read_blocks_is_reissued()
+    {
+        // The producer has left the lock but its inner read is not interruptible yet, so the seek's interrupt is
+        // dropped ("only a read in progress"). The consumer, waiting for the new position, must re-issue it.
+        byte[] data = MakeData(100_000);
+        var inner = new MemorySource(data)
+        {
+            BlockAfterBytes = 100, BlockUntilBytes = 200, Interruptible = true, HoldBeforeBlocking = true,
+        };
+        using var ra = new ReadAheadSource(inner, 10_000);
+        ReadExactly(ra, 100);
+        WaitUntil(() => inner.IsHeld);
+
+        Assert.Equal(60_000, ra.Seek(60_000));
+        Assert.True(inner.IgnoredInterrupts >= 1, "the seek's interrupt should have been dropped in this window");
+        inner.ReleaseHold();
+
+        var read = Task.Run(() => ReadExactly(ra, 500));
+        Assert.True(read.Wait(OneSecond), "the dropped interrupt was never re-issued");
+        Assert.Equal(data.AsSpan(60_000, 500).ToArray(), read.Result);
+        Assert.False(inner.ConcurrentAccessDetected);
+    }
+
+    [Fact]
+    public void ReadAhead_InterruptRead_wakes_a_blocked_consumer_Read()
+    {
+        byte[] data = MakeData(100_000);
+        var inner = new MemorySource(data) { BlockAfterBytes = 100, Interruptible = true };
+        using var ra = new ReadAheadSource(inner, 10_000);
+        ReadExactly(ra, 100);
+        WaitUntil(() => inner.IsBlocked);
+
+        var read = Task.Run(() => ra.Read(new byte[10]));
+        WaitUntil(() => ra.IsReadInProgress);
+        ra.InterruptRead();
+
+        Assert.True(Task.WaitAny([read], OneSecond) == 0, "the blocked Read was not woken");
+        Assert.IsType<ReadInterruptedException>(read.Exception?.InnerException);
+
+        // Nothing was consumed or failed; the producer's inner read was left alone and the stream carries on.
+        Assert.Equal(100, ra.Position);
+        Assert.Equal(0, inner.InterruptCalls);
+        inner.Lift();
+        Assert.Equal(data.AsSpan(100, 500).ToArray(), ReadExactly(ra, 500));
+    }
+
+    [Fact]
+    public void Interrupt_with_no_read_in_progress_is_harmless()
+    {
+        byte[] data = MakeData(300_000);
+        var inner = new MemorySource(data);
+        using var ra = new ReadAheadSource(inner, 10_000);
+
+        ra.InterruptRead();
+        byte[] head = ReadExactly(ra, 1_000);
+        ra.InterruptRead();
+        ra.InterruptRead();
+
+        var all = new List<byte>(head);
+        var buf = new byte[7_777];
+        int n;
+        while ((n = ra.Read(buf)) > 0)
+        {
+            all.AddRange(buf.AsSpan(0, n).ToArray());
+        }
+
+        Assert.Equal(data, all.ToArray());
+        Assert.Equal(0, inner.InterruptCalls);
+    }
+
+    [Fact]
+    public void Dispose_during_a_stalled_inner_read_returns_promptly()
+    {
+        // This inner read ends only on InterruptRead (not on Dispose), so Dispose must interrupt it.
+        var inner = new MemorySource(MakeData(1_000)) { BlockAfterBytes = 100, Interruptible = true, DisposeUnblocks = false };
+        var ra = new ReadAheadSource(inner, 10_000);
+        ReadExactly(ra, 100);
+        WaitUntil(() => inner.IsBlocked);
+
+        var dispose = Task.Run(ra.Dispose);
+        Assert.True(dispose.Wait(OneSecond), "Dispose waited behind the stalled inner read");
+        Assert.True(inner.InterruptCalls >= 1);
+        Assert.Throws<ObjectDisposedException>(() => ra.Read(new byte[1]));
+    }
+
+    [Fact]
+    public void Seek_during_a_stalled_http_read_reissues_at_the_new_offset_promptly()
+    {
+        // A long stall timeout: only the interrupt can end the stalled read within the test's 1 s.
+        var options = new ResilienceOptions(
+            TimeSpan.FromSeconds(10), [TimeSpan.FromMilliseconds(20)], TimeSpan.FromSeconds(30), 1024 * 1024);
+        byte[] data = MakeData(1_000_000);
+        var handler = new FakeHttpHandler(data, FakeStep.StallAfter(200_000));
+        var states = new List<SourceState>();
+        var http = new ResilientHttpSource(new Uri("http://example.test/media"), options, handler);
+        http.StateChanged += s =>
+        {
+            lock (states) states.Add(s);
+        };
+        using var ra = new ReadAheadSource(http, 1024 * 1024);
+        ReadExactly(ra, 1_000);
+        WaitUntil(() => http.Position == 200_000);
+        Thread.Sleep(100); // the producer is now blocked in the stalled body read
+
+        var read = Task.Run(() =>
+        {
+            ra.Seek(700_000);
+            return ReadExactly(ra, 5_000);
+        });
+
+        Assert.True(read.Wait(OneSecond), "the seek waited behind the stalled HTTP read");
+        Assert.Equal(data.AsSpan(700_000, 5_000).ToArray(), read.Result);
+        Assert.Equal([0L, 700_000L], handler.RangeStarts);
+        lock (states) Assert.Empty(states);
+    }
+
+    /// <summary>
+    /// In-memory inner source. It can fail at an offset, or block reads in <c>[BlockAfterBytes, BlockUntilBytes)</c>.
+    /// A blocked read ends on Dispose (throws ObjectDisposedException, unless <see cref="DisposeUnblocks"/> is false),
+    /// on <see cref="Lift"/> (the block is gone; it reads on), or, when <see cref="Interruptible"/>, on InterruptRead
+    /// (throws ReadInterruptedException). InterruptRead only interrupts a read that is blocked right now; any other call
+    /// is counted in <see cref="IgnoredInterrupts"/>. With <see cref="HoldBeforeBlocking"/>, the first blocking read
+    /// waits, not yet interruptible, until <see cref="ReleaseHold"/>.
+    /// </summary>
     private sealed class MemorySource(byte[] data) : IByteSource
     {
-        private readonly ManualResetEventSlim _unblock = new(false);
+        private readonly object _sync = new();
         private long _pos;
         private long _served;
         private int _seekCalls;
         private int _inCall;
+        private int _interruptCalls;
+        private int _ignoredInterrupts;
         private volatile bool _concurrent;
         private volatile bool _blocked;
+        private volatile bool _held;
+        private bool _holdReleased;
+        private bool _interruptPending;
+        private bool _lifted;
+        private bool _disposed;
 
         public long FailAfterBytes { get; init; } = -1;
         public long BlockAfterBytes { get; init; } = -1;
+        public long BlockUntilBytes { get; init; } = long.MaxValue;
+        public bool Interruptible { get; init; }
+        public bool DisposeUnblocks { get; init; } = true;
+        public bool HoldBeforeBlocking { get; init; }
         public long BytesServed => Interlocked.Read(ref _served);
         public int SeekCalls => Volatile.Read(ref _seekCalls);
+        public int InterruptCalls => Volatile.Read(ref _interruptCalls);
+        public int IgnoredInterrupts => Volatile.Read(ref _ignoredInterrupts);
         public bool ConcurrentAccessDetected => _concurrent;
         public bool IsBlocked => _blocked;
+        public bool IsHeld => _held;
 
         public long Length => data.Length;
         public bool CanSeek => true;
         public long Position => _pos;
+
+        private bool IsLifted
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _lifted;
+                }
+            }
+        }
 
         public int Read(Span<byte> buffer)
         {
@@ -171,16 +343,14 @@ public class ReadAheadSourceTests
                     throw new SourceFailedException("boom");
                 }
 
-                if (BlockAfterBytes >= 0 && _pos >= BlockAfterBytes)
+                if (BlocksAt(_pos))
                 {
-                    _blocked = true;
-                    _unblock.Wait();
-                    throw new ObjectDisposedException(nameof(MemorySource));
+                    Block();
                 }
 
                 long limit = data.Length;
                 if (FailAfterBytes >= 0) limit = Math.Min(limit, FailAfterBytes);
-                if (BlockAfterBytes >= 0) limit = Math.Min(limit, BlockAfterBytes);
+                if (!IsLifted && BlockAfterBytes >= 0 && _pos < BlockAfterBytes) limit = Math.Min(limit, BlockAfterBytes);
                 int n = (int)Math.Min(buffer.Length, limit - _pos);
                 if (n <= 0) return 0;
                 data.AsSpan((int)_pos, n).CopyTo(buffer);
@@ -209,7 +379,86 @@ public class ReadAheadSourceTests
             }
         }
 
-        public void Dispose() => _unblock.Set();
+        public void InterruptRead()
+        {
+            lock (_sync)
+            {
+                Interlocked.Increment(ref _interruptCalls);
+                if (Interruptible && _blocked)
+                {
+                    _interruptPending = true;
+                    Monitor.PulseAll(_sync);
+                }
+                else
+                {
+                    Interlocked.Increment(ref _ignoredInterrupts);
+                }
+            }
+        }
+
+        public void ReleaseHold()
+        {
+            lock (_sync)
+            {
+                _holdReleased = true;
+                Monitor.PulseAll(_sync);
+            }
+        }
+
+        public void Lift()
+        {
+            lock (_sync)
+            {
+                _lifted = true;
+                Monitor.PulseAll(_sync);
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_sync)
+            {
+                _disposed = true;
+                Monitor.PulseAll(_sync);
+            }
+        }
+
+        private bool BlocksAt(long pos) =>
+            !IsLifted && BlockAfterBytes >= 0 && pos >= BlockAfterBytes && pos < BlockUntilBytes;
+
+        private void Block()
+        {
+            lock (_sync)
+            {
+                if (HoldBeforeBlocking && !_holdReleased)
+                {
+                    _held = true;
+                    while (!_holdReleased && !_disposed) Monitor.Wait(_sync);
+                    _held = false;
+                }
+
+                _blocked = true;
+                try
+                {
+                    while (true)
+                    {
+                        if (_disposed && DisposeUnblocks) throw new ObjectDisposedException(nameof(MemorySource));
+                        if (_interruptPending)
+                        {
+                            _interruptPending = false;
+                            throw new ReadInterruptedException();
+                        }
+
+                        if (_lifted) return;
+                        Monitor.Wait(_sync);
+                    }
+                }
+                finally
+                {
+                    _blocked = false;
+                }
+            }
+        }
 
         private void Enter()
         {

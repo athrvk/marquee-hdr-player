@@ -11,7 +11,9 @@ namespace Marquee.Core.Demux;
 /// <para>
 /// Ownership: the caller owns the source and must keep it alive until this demuxer is disposed.
 /// Threading: one thread (the demux thread) calls every member, including <see cref="Dispose"/>.
-/// To abort a blocked read from elsewhere, dispose the source; the blocked call then throws, and the
+/// To wake a blocked read from elsewhere without ending playback (e.g. for a seek), call the source's
+/// <see cref="IByteSource.InterruptRead"/>: the blocked call throws <see cref="ReadInterruptedException"/> and the
+/// demuxer stays usable. To abort for good, dispose the source; the blocked call then throws, and the
 /// demux thread disposes the demuxer afterwards.
 /// </para>
 /// <para>
@@ -102,6 +104,7 @@ public sealed unsafe class MediaDemuxer : IDisposable
 
             // On failure avformat_open_input frees the format context and nulls the pointer (not our pb).
             int ret = ffmpeg.avformat_open_input(&format, null, null, null);
+            bridge.ThrowIfInterrupted();
             if (ret < 0)
             {
                 bridge.ThrowIfFailed();
@@ -109,6 +112,7 @@ public sealed unsafe class MediaDemuxer : IDisposable
             }
 
             ret = ffmpeg.avformat_find_stream_info(format, null);
+            bridge.ThrowIfInterrupted();
             bridge.ThrowIfReadFailed();
             if (ret < 0)
             {
@@ -148,6 +152,11 @@ public sealed unsafe class MediaDemuxer : IDisposable
     /// Reads the next packet that has a timestamp (packets with neither PTS nor DTS are skipped, and so are packets
     /// of streams turned off by <see cref="SetActiveStreams"/>).
     /// Returns false at the end of the stream, and keeps returning false afterwards.
+    /// <para>
+    /// Throws <see cref="ReadInterruptedException"/> when the source's <see cref="IByteSource.InterruptRead"/> ended a
+    /// read during this call. That is not a failure and not the end of the stream: the demuxer stays usable, but it was
+    /// stopped mid-packet, so <see cref="Seek"/> before reading on.
+    /// </para>
     /// </summary>
     public bool TryReadPacket(out DemuxPacket packet)
     {
@@ -159,6 +168,14 @@ public sealed unsafe class MediaDemuxer : IDisposable
         {
             _bridge.ClearSeekError();
             int ret = ffmpeg.av_read_frame(_format, _packet);
+
+            // First, whatever ret is: an interrupted read can surface as any error, as EOF, or even with a packet.
+            if (_bridge.TakeInterrupt())
+            {
+                if (ret >= 0) ffmpeg.av_packet_unref(_packet);
+                throw new ReadInterruptedException();
+            }
+
             if (ret == ffmpeg.AVERROR(EAGAIN)) continue;
             if (ret < 0)
             {
@@ -199,7 +216,10 @@ public sealed unsafe class MediaDemuxer : IDisposable
         }
     }
 
-    /// <summary>Seeks backward to the keyframe at or before <paramref name="target"/>.</summary>
+    /// <summary>
+    /// Seeks backward to the keyframe at or before <paramref name="target"/>. A seek may read (e.g. a container's index);
+    /// if such a read is interrupted it throws <see cref="ReadInterruptedException"/>, and the seek can simply be retried.
+    /// </summary>
     public void Seek(TimeSpan target)
     {
         ObjectDisposedException.ThrowIf(_format == null, this);
@@ -210,6 +230,7 @@ public sealed unsafe class MediaDemuxer : IDisposable
         long ts = target.Ticks / (TicksPerSecond / ffmpeg.AV_TIME_BASE);
 
         int ret = ffmpeg.av_seek_frame(_format, -1, ts, ffmpeg.AVSEEK_FLAG_BACKWARD);
+        _bridge.ThrowIfInterrupted();
         if (ret < 0)
         {
             _bridge.ThrowIfFailed();
@@ -218,6 +239,16 @@ public sealed unsafe class MediaDemuxer : IDisposable
 
         _bridge.ClearSeekError();
         _eof = false;
+    }
+
+    /// <summary>For tests: the AVIO context is flagged at end of file or failed (would stop or fail later reads).</summary>
+    internal bool IoAtEndOrFailed
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_format == null, this);
+            return _format->pb->eof_reached != 0 || _format->pb->error != 0;
+        }
     }
 
     /// <summary>The PTS, else the DTS, as a time; null when both are <c>AV_NOPTS_VALUE</c>.</summary>

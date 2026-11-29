@@ -12,6 +12,8 @@ namespace Marquee.Core.Demux;
 /// <item>A failed <c>Read</c> is permanent: the exception is kept and every later read fails at once.</item>
 /// <item>A failed <c>Seek</c> or <c>Length</c> is not permanent (FFmpeg may probe seeks on a non-seekable
 /// stream and carry on); it is kept as <see cref="LastSeekError"/> until <see cref="ClearSeekError"/>.</item>
+/// <item>An interrupted <c>Read</c> (<see cref="ReadInterruptedException"/>) is neither: it is not recorded as an error,
+/// is not reported as EOF, and is latched as <see cref="Interrupted"/> until <see cref="TakeInterrupt"/>.</item>
 /// </list>
 /// Threading: all callbacks run on the thread that calls into FFmpeg (the demux thread).
 /// </summary>
@@ -35,6 +37,7 @@ internal sealed unsafe class AvioBridge : IDisposable
     private AVIOContext* _context;
     private ExceptionDispatchInfo? _readError;
     private ExceptionDispatchInfo? _seekError;
+    private bool _interrupted;
 
     public AvioBridge(IByteSource source)
     {
@@ -75,13 +78,50 @@ internal sealed unsafe class AvioBridge : IDisposable
         _seekError?.Throw();
     }
 
+    /// <summary>
+    /// A read was interrupted (<see cref="ReadInterruptedException"/>) during the current FFmpeg call. Not a failure
+    /// and not EOF: until <see cref="TakeInterrupt"/>, every callback fails fast with <c>AVERROR_EXIT</c> without touching
+    /// the source, so the call unwinds at once (a demuxer may resync, i.e. seek and read again, after a failed read).
+    /// </summary>
+    public bool Interrupted => _interrupted;
+
+    /// <summary>
+    /// After an FFmpeg call returns: if a read was interrupted during it, clears the latch and the end-of-file/error
+    /// state the failed read left on the AVIO context (FFmpeg sets both after the callback returns, and a set
+    /// <c>eof_reached</c> would stop every later read), and returns true. Otherwise returns false.
+    /// </summary>
+    public bool TakeInterrupt()
+    {
+        if (!_interrupted) return false;
+        _interrupted = false;
+        if (_context != null)
+        {
+            _context->eof_reached = 0;
+            if (_context->error == ffmpeg.AVERROR_EXIT) _context->error = 0;
+        }
+
+        return true;
+    }
+
+    /// <summary>Throws <see cref="ReadInterruptedException"/> if a read was interrupted (see <see cref="TakeInterrupt"/>).</summary>
+    public void ThrowIfInterrupted()
+    {
+        if (TakeInterrupt()) throw new ReadInterruptedException();
+    }
+
     private int ReadPacket(void* opaque, byte* buf, int bufSize)
     {
+        if (_interrupted) return ffmpeg.AVERROR_EXIT;
         if (_readError != null) return ffmpeg.AVERROR(EIO);
         try
         {
             int n = _source.Read(new Span<byte>(buf, bufSize));
             return n > 0 ? n : ffmpeg.AVERROR_EOF;
+        }
+        catch (ReadInterruptedException)
+        {
+            _interrupted = true;
+            return ffmpeg.AVERROR_EXIT;
         }
         catch (Exception ex)
         {
@@ -92,6 +132,7 @@ internal sealed unsafe class AvioBridge : IDisposable
 
     private long SeekPacket(void* opaque, long offset, int whence)
     {
+        if (_interrupted) return ffmpeg.AVERROR_EXIT;
         if (_readError != null) return ffmpeg.AVERROR(EIO);
         try
         {
