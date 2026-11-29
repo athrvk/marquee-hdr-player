@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 
@@ -9,7 +8,8 @@ namespace Marquee.Core.IO;
 /// HTTP byte source that never hangs: every connect, header wait and body read is bounded by
 /// <see cref="ResilienceOptions.StallTimeout"/>; on a stall or transient error the request is
 /// reissued from the current position with a Range header, with backoff, until
-/// <see cref="ResilienceOptions.GiveUpAfter"/> of continuous failure has elapsed.
+/// <see cref="ResilienceOptions.GiveUpAfter"/> of continuous failure has elapsed. All of that time (stall timeouts,
+/// backoff delays, the give-up clock) is measured on the injected <see cref="TimeProvider"/>.
 /// </summary>
 public sealed class ResilientHttpSource : IByteSource, ISourceHealth
 {
@@ -18,6 +18,7 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
     private readonly Uri _uri;
     private readonly ResilienceOptions _options;
     private readonly HttpClient _http;
+    private readonly TimeProvider _time;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly object _interruptGate = new();
     private CancellationTokenSource? _readCts; // the Read in progress, if any (guarded by _interruptGate)
@@ -34,13 +35,16 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
     private bool _disposed;
     private SourceState _state = new SourceState.Streaming();
     private SourceFailedException? _failure;
-    private Stopwatch? _failureClock;
+    private long? _failureStart; // _time timestamp of the first failure in the current run of failures, if any
     private int _attempt;
 
-    public ResilientHttpSource(Uri uri, ResilienceOptions options, HttpMessageHandler? handler = null)
+    /// <param name="timeProvider">The clock for stall timeouts, backoff and giving up; <see cref="TimeProvider.System"/> by default.</param>
+    public ResilientHttpSource(
+        Uri uri, ResilienceOptions options, HttpMessageHandler? handler = null, TimeProvider? timeProvider = null)
     {
         _uri = uri;
         _options = options;
+        _time = timeProvider ?? TimeProvider.System;
         _http = handler is null
             ? new HttpClient { Timeout = Timeout.InfiniteTimeSpan }
             : new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
@@ -329,8 +333,8 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
     {
         CloseConnection();
 
-        _failureClock ??= Stopwatch.StartNew();
-        TimeSpan remaining = _options.GiveUpAfter - _failureClock.Elapsed;
+        _failureStart ??= _time.GetTimestamp();
+        TimeSpan remaining = _options.GiveUpAfter - _time.GetElapsedTime(_failureStart.Value);
         if (remaining <= TimeSpan.Zero)
         {
             throw Fail($"gave up after {_options.GiveUpAfter.TotalSeconds:0.###} s: {reason}");
@@ -347,7 +351,7 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
 
         try
         {
-            await Task.Delay(delay, token).ConfigureAwait(false);
+            await Task.Delay(delay, _time, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
         {
@@ -361,7 +365,7 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
 
     private void OnBytesReceived()
     {
-        _failureClock = null;
+        _failureStart = null;
         _attempt = 0;
         if (_state is SourceState.Retrying)
         {
@@ -404,22 +408,49 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
     /// clock runs, the wait is cut to what is left of <see cref="ResilienceOptions.GiveUpAfter"/>, so giving up is not
     /// delayed by up to a whole stall timeout.
     /// </summary>
-    private CancellationTokenSource StallToken(CancellationToken token)
+    private StallScope StallToken(CancellationToken token)
     {
         TimeSpan timeout = _options.StallTimeout;
-        if (_failureClock is { } clock)
+        if (_failureStart is { } start)
         {
-            TimeSpan left = _options.GiveUpAfter - clock.Elapsed;
+            TimeSpan left = _options.GiveUpAfter - _time.GetElapsedTime(start);
             if (left < timeout)
             {
-                // Never negative: CancelAfter treats -1 ms as "never" and throws for other negative values.
+                // Never negative: a negative delay means "never" (-1 ms) or is rejected.
                 timeout = left > TimeSpan.Zero ? left : TimeSpan.Zero;
             }
         }
 
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
-        cts.CancelAfter(timeout);
-        return cts;
+        return new StallScope(token, timeout, _time);
+    }
+
+    /// <summary>
+    /// A token cancelled by <c>token</c> or when <c>timeout</c> elapses on the given clock (a linked token source alone
+    /// cannot take a <see cref="TimeProvider"/>, so the timeout has its own source). A zero timeout is cancelled at once.
+    /// </summary>
+    private sealed class StallScope : IDisposable
+    {
+        private readonly CancellationTokenSource _timeout;
+        private readonly CancellationTokenSource _linked;
+
+        public StallScope(CancellationToken token, TimeSpan timeout, TimeProvider time)
+        {
+            _timeout = timeout > TimeSpan.Zero ? new CancellationTokenSource(timeout, time) : new CancellationTokenSource();
+            if (timeout <= TimeSpan.Zero)
+            {
+                _timeout.Cancel();
+            }
+
+            _linked = CancellationTokenSource.CreateLinkedTokenSource(token, _timeout.Token);
+        }
+
+        public CancellationToken Token => _linked.Token;
+
+        public void Dispose()
+        {
+            _linked.Dispose();
+            _timeout.Dispose();
+        }
     }
 
     private void CloseConnection()

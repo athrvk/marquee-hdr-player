@@ -4,9 +4,6 @@ namespace Marquee.Core.Tests.IO;
 
 public class ReadAheadSourceTests
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
-    private static readonly TimeSpan OneSecond = TimeSpan.FromSeconds(1);
-
     private static byte[] MakeData(int n)
     {
         var data = new byte[n];
@@ -14,10 +11,8 @@ public class ReadAheadSourceTests
         return data;
     }
 
-    private static void WaitUntil(Func<bool> condition)
-    {
-        Assert.True(SpinWait.SpinUntil(condition, Timeout), "condition not reached in time");
-    }
+    /// <summary>A condition wait with only a hang guard (see <see cref="Guard"/>).</summary>
+    private static void WaitUntil(Func<bool> condition, string what = "condition") => Guard.WaitUntil(condition, what);
 
     private static byte[] ReadExactly(IByteSource source, int count)
     {
@@ -63,15 +58,15 @@ public class ReadAheadSourceTests
         var inner = new MemorySource(data);
         using var ra = new ReadAheadSource(inner, capacity);
 
-        // Nothing consumed: producer fills exactly to capacity and stops.
-        WaitUntil(() => inner.BytesServed >= capacity);
-        Thread.Sleep(100);
+        // Nothing consumed: producer fills exactly to capacity and parks. Parked means it has nothing left to do, so
+        // the count is final: it will not read again until the consumer makes room.
+        WaitUntil(() => ra.IsProducerParked && inner.BytesServed >= capacity, "the producer filling the buffer");
         Assert.Equal(capacity, inner.BytesServed);
 
-        // Consuming opens room for exactly that much more.
+        // Consuming opens room for exactly that much more. (A stale "parked" from before cannot satisfy the wait: the
+        // producer must have woken to serve past `capacity`, and then parked again.)
         ReadExactly(ra, 100);
-        WaitUntil(() => inner.BytesServed >= 100 + capacity);
-        Thread.Sleep(100);
+        WaitUntil(() => ra.IsProducerParked && inner.BytesServed >= 100 + capacity, "the producer refilling");
         Assert.Equal(100 + capacity, inner.BytesServed);
     }
 
@@ -129,21 +124,23 @@ public class ReadAheadSourceTests
     }
 
     [Fact]
-    public void Dispose_aborts_blocked_producer_promptly()
+    public void Dispose_aborts_blocked_producer()
     {
+        // The inner read blocks until it is disposed (it is never lifted), so only Dispose can end it.
         var inner = new MemorySource(MakeData(1_000)) { BlockAfterBytes = 100 };
         var ra = new ReadAheadSource(inner, 10_000);
         ReadExactly(ra, 100);
         WaitUntil(() => inner.IsBlocked);
 
         var disposeTask = Task.Run(ra.Dispose);
-        Assert.True(disposeTask.Wait(Timeout), "Dispose did not return");
+        Guard.Completed(disposeTask, "Dispose");
         Assert.Throws<ObjectDisposedException>(() => ra.Read(new byte[1]));
     }
 
     [Fact]
-    public void Seek_outside_window_during_a_stalled_inner_read_completes_promptly()
+    public void Seek_outside_window_during_a_stalled_inner_read_completes_while_the_stall_holds()
     {
+        // The stall is never lifted: the seek can only complete by abandoning (interrupting) the stalled inner read.
         byte[] data = MakeData(100_000);
         var inner = new MemorySource(data) { BlockAfterBytes = 100, BlockUntilBytes = 200, Interruptible = true };
         using var ra = new ReadAheadSource(inner, 10_000);
@@ -156,8 +153,7 @@ public class ReadAheadSourceTests
             return ReadExactly(ra, 500);
         });
 
-        Assert.True(read.Wait(OneSecond), "the seek waited behind the stalled inner read");
-        Assert.Equal(data.AsSpan(60_000, 500).ToArray(), read.Result);
+        Assert.Equal(data.AsSpan(60_000, 500).ToArray(), Guard.Result(read, "the seek behind the stalled inner read"));
         Assert.True(inner.InterruptCalls >= 1, "the inner read was never interrupted");
         Assert.False(inner.ConcurrentAccessDetected);
     }
@@ -180,9 +176,9 @@ public class ReadAheadSourceTests
         Assert.True(inner.IgnoredInterrupts >= 1, "the seek's interrupt should have been dropped in this window");
         inner.ReleaseHold();
 
+        // The block is never lifted: the read completes only if the dropped interrupt is re-issued.
         var read = Task.Run(() => ReadExactly(ra, 500));
-        Assert.True(read.Wait(OneSecond), "the dropped interrupt was never re-issued");
-        Assert.Equal(data.AsSpan(60_000, 500).ToArray(), read.Result);
+        Assert.Equal(data.AsSpan(60_000, 500).ToArray(), Guard.Result(read, "re-issuing the dropped interrupt"));
         Assert.False(inner.ConcurrentAccessDetected);
     }
 
@@ -196,10 +192,11 @@ public class ReadAheadSourceTests
         WaitUntil(() => inner.IsBlocked);
 
         var read = Task.Run(() => ra.Read(new byte[10]));
-        WaitUntil(() => ra.IsReadInProgress);
+        WaitUntil(() => ra.IsReadInProgress, "the consumer Read blocking");
         ra.InterruptRead();
 
-        Assert.True(Task.WaitAny([read], OneSecond) == 0, "the blocked Read was not woken");
+        // The inner block is not lifted until later, so only the interrupt can end this Read.
+        Guard.Completed(read, "waking the blocked Read");
         Assert.IsType<ReadInterruptedException>(read.Exception?.InnerException);
 
         // Nothing was consumed or failed; the producer's inner read was left alone and the stream carries on.
@@ -274,37 +271,38 @@ public class ReadAheadSourceTests
     }
 
     [Fact]
-    public void Dispose_during_a_stalled_inner_read_returns_promptly()
+    public void Dispose_during_a_stalled_inner_read_interrupts_it()
     {
-        // This inner read ends only on InterruptRead (not on Dispose), so Dispose must interrupt it.
+        // This inner read ends only on InterruptRead (not on Dispose, and it is never lifted), so Dispose must interrupt it.
         var inner = new MemorySource(MakeData(1_000)) { BlockAfterBytes = 100, Interruptible = true, DisposeUnblocks = false };
         var ra = new ReadAheadSource(inner, 10_000);
         ReadExactly(ra, 100);
         WaitUntil(() => inner.IsBlocked);
 
         var dispose = Task.Run(ra.Dispose);
-        Assert.True(dispose.Wait(OneSecond), "Dispose waited behind the stalled inner read");
+        Guard.Completed(dispose, "Dispose behind the stalled inner read");
         Assert.True(inner.InterruptCalls >= 1);
         Assert.Throws<ObjectDisposedException>(() => ra.Read(new byte[1]));
     }
 
     [Fact]
-    public void Seek_during_a_stalled_http_read_reissues_at_the_new_offset_promptly()
+    public void Seek_during_a_stalled_http_read_reissues_at_the_new_offset_while_the_stall_holds()
     {
-        // A long stall timeout: only the interrupt can end the stalled read within the test's 1 s.
-        var options = new ResilienceOptions(
-            TimeSpan.FromSeconds(10), [TimeSpan.FromMilliseconds(20)], TimeSpan.FromSeconds(30), 1024 * 1024);
+        // The HTTP source runs on a clock that never moves, so its stall timeout never fires, and the server's stall is
+        // never released: the seek can only complete, and the new range request start, by interrupting the stalled read.
         byte[] data = MakeData(1_000_000);
         var handler = new FakeHttpHandler(data, FakeStep.StallAfter(200_000));
         var states = new List<SourceState>();
-        var http = new ResilientHttpSource(new Uri("http://example.test/media"), options, handler);
+        var clock = new TestClock();
+        var http = new ResilientHttpSource(new Uri("http://example.test/media"), ResilienceOptions.Default, handler, clock);
         http.StateChanged += s =>
         {
             lock (states) states.Add(s);
         };
         using var ra = new ReadAheadSource(http, 1024 * 1024);
         ReadExactly(ra, 1_000);
-        WaitUntil(() => handler.HangsEntered == 1); // the producer is now blocked in the stalled body read
+        WaitUntil(() => handler.HangsEntered == 1, "the stalled body read"); // the producer is now blocked in it
+        var stall = clock.LastTimer;
 
         var read = Task.Run(() =>
         {
@@ -312,9 +310,10 @@ public class ReadAheadSourceTests
             return ReadExactly(ra, 5_000);
         });
 
-        Assert.True(read.Wait(OneSecond), "the seek waited behind the stalled HTTP read");
-        Assert.Equal(data.AsSpan(700_000, 5_000).ToArray(), read.Result);
+        Assert.Equal(data.AsSpan(700_000, 5_000).ToArray(), Guard.Result(read, "the seek behind the stalled HTTP read"));
         Assert.Equal([0L, 700_000L], handler.RangeStarts);
+        Assert.Equal(1, handler.HangsEntered);
+        Assert.False(stall.Fired, "the stall timeout fired: the seek did not interrupt the stalled read");
         lock (states) Assert.Empty(states);
     }
 
