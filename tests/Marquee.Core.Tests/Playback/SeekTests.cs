@@ -210,6 +210,53 @@ public class SeekTests
     }
 
     [FfmpegFact]
+    public async Task Rapid_back_to_back_seeks_settle_without_a_stale_sample()
+    {
+        // Held-down ← / →: position changes ~100 ms apart, each before the last one finished.
+        foreach (var env in new[] { await PlaybackEnvironment.DetectAsync(), new PlaybackEnvironment(false, false) })
+        {
+            using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
+            var served = new ConcurrentQueue<(int Epoch, MarqueeSource.ServedSample Sample)>();
+            var starts = new ConcurrentQueue<TimeSpan>();
+            int epoch = 0;
+            source.StartReported = t =>
+            {
+                starts.Enqueue(t);
+                Interlocked.Increment(ref epoch);
+            };
+            source.SampleServed = s => served.Enqueue((Volatile.Read(ref epoch), s));
+            using var session = new Session(source);
+            await session.PlayAsync();
+            await Task.Delay(1000);
+
+            foreach (var seconds in new[] { 40, 30, 20, 30, 40 })
+            {
+                session.PlaybackSession.Position = TimeSpan.FromSeconds(seconds);
+                await Task.Delay(100);
+            }
+            Assert.True(await session.WaitUntilAsync(() => !starts.IsEmpty, Wait), $"no seek reached the source ({env}): {session}");
+            await Task.Delay(500); // let the last seek settle
+            int frames = session.Frames, audio = source.AudioSamplesServed;
+
+            Assert.True(await session.WaitUntilAsync(() => session.Frames >= frames + 10 && source.AudioSamplesServed > audio + 10, Wait),
+                $"frames did not resume after the last seek ({env}): {session}");
+            Assert.InRange(session.Position, TimeSpan.FromSeconds(37), TimeSpan.FromSeconds(48));
+            Assert.Equal(0, session.EndedCount);
+            Assert.True(session.Failure is null, $"({env}) {session}");
+
+            // No sample from before a seek once its start was reported: in each epoch video starts at that epoch's start.
+            var reported = starts.ToArray();
+            var video = served.Where(s => s.Sample.Stream == source.Video!.Index).ToArray();
+            foreach (var (e, sample) in video.Where(s => s.Epoch >= 1 && s.Epoch <= reported.Length))
+                Assert.True(sample.Timestamp >= reported[e - 1],
+                    $"epoch {e}: video sample at {sample.Timestamp} before the reported start {reported[e - 1]} ({env})");
+            var last = video.Where(s => s.Epoch == reported.Length).Select(s => s.Sample).First();
+            Assert.True(last.IsKeyframe && last.Timestamp == reported[^1],
+                $"first video sample after the last seek is at {last.Timestamp} (key={last.IsKeyframe}), start {reported[^1]} ({env})");
+        }
+    }
+
+    [FfmpegFact]
     public async Task Audio_only_seek_lands_within_1s()
     {
         // Both routes: compressed to Windows (when the Dolby decoder is present) and decoded to PCM by FFmpeg.
