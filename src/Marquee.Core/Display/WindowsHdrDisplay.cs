@@ -144,6 +144,14 @@ public sealed class WindowsHdrDisplay(Action<string>? log = null) : IHdrDisplay
 
     private readonly record struct ColorState(bool V2, bool Supported, bool Enabled);
 
+    /// <summary>
+    /// Decodes GET_ADVANCED_COLOR_INFO_2. Supported is bit 4 (highDynamicRangeSupported). Enabled means the display is actually in
+    /// HDR, i.e. activeColorMode == HDR: bit 5 (highDynamicRangeUserEnabled) alone can stay set while the active mode is SDR, for
+    /// example after a SET_HDR_STATE that Windows refused with ERROR_ACCESS_DENIED on a locked session.
+    /// </summary>
+    internal static (bool Supported, bool Enabled) DecodeInfo2(uint value, int activeColorMode) =>
+        ((value & (1u << 4)) != 0, activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR);
+
     private ColorState? Query(DisplayTarget t)
     {
         try
@@ -157,10 +165,9 @@ public sealed class WindowsHdrDisplay(Action<string>? log = null) : IHdrDisplay
             if (rc == ERROR_SUCCESS)
             {
                 var v = info2.value;
-                // bit 4 highDynamicRangeSupported, bit 5 highDynamicRangeUserEnabled.
-                var state = new ColorState(true, (v & (1u << 4)) != 0,
-                    (v & (1u << 5)) != 0 || info2.activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR);
-                log?.Invoke($"hdr: {t} GET_ADVANCED_COLOR_INFO_2 value=0x{v:X} activeColorMode={info2.activeColorMode} -> supported={state.Supported} enabled={state.Enabled}");
+                var (supported, enabled) = DecodeInfo2(v, info2.activeColorMode);
+                var state = new ColorState(true, supported, enabled);
+                log?.Invoke($"hdr: {t} GET_ADVANCED_COLOR_INFO_2 value=0x{v:X} userEnabled={(v & (1u << 5)) != 0} activeColorMode={info2.activeColorMode} -> supported={state.Supported} enabled={state.Enabled}");
                 return state;
             }
 
