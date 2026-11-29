@@ -1,3 +1,4 @@
+using System.Globalization;
 using Marquee.Core.Demux;
 
 namespace Marquee.Core.Playback;
@@ -164,25 +165,59 @@ internal sealed class PacketPump : IDisposable
         }
     }
 
-    /// <summary>Adds a sample, waiting while its queue is full unless the anti-deadlock rule allows overflow. False once disposed.</summary>
+    /// <summary>
+    /// Adds a sample, waiting while its queue is full unless the anti-deadlock rule allows overflow. False once disposed.
+    /// Waiting while another lane starves means the overflow budget is spent: the one way playback can hang here, so
+    /// it is logged, once per stall (one call of this method), outside the gate.
+    /// </summary>
     private bool Push(Lane lane, PumpSample sample)
     {
-        TaskCompletionSource? waiter;
-        lock (_gate)
+        bool stallReported = false;
+        while (true)
         {
-            while (true)
+            TaskCompletionSource? waiter = null;
+            string? stall = null;
+            lock (_gate)
             {
-                if (_stopping) return false;
-                if (lane.HasRoom) break;
-                if (OtherLaneStarving(lane) && _overflowBytes + sample.Data.Length <= _overflowLimit) break;
-                Monitor.Wait(_gate);
+                while (true)
+                {
+                    if (_stopping) return false;
+                    bool starving = OtherLaneStarving(lane);
+                    if (lane.HasRoom || (starving && _overflowBytes + sample.Data.Length <= _overflowLimit))
+                    {
+                        lane.Enqueue(sample, ref _overflowBytes);
+                        waiter = lane.Waiter;
+                        lane.Waiter = null;
+                        break;
+                    }
+                    if (starving && !stallReported)
+                    {
+                        stallReported = true;
+                        stall = DescribeStall(lane, sample);
+                        break;
+                    }
+                    Monitor.Wait(_gate);
+                }
             }
-            lane.Enqueue(sample, ref _overflowBytes);
-            waiter = lane.Waiter;
-            lane.Waiter = null;
+
+            if (stall is null)
+            {
+                waiter?.TrySetResult();
+                return true;
+            }
+            Log(stall);
         }
-        waiter?.TrySetResult();
-        return true;
+    }
+
+    /// <summary>Lane states for the stall log. Called under the gate.</summary>
+    private string DescribeStall(Lane lane, PumpSample sample)
+    {
+        var lanes = string.Join(", ", _lanes.Values.Select(l =>
+            $"stream {l.Stream.Index}: {l.Count}/{l.Stream.Capacity}{(l.Waiter is null ? "" : " (consumer waiting)")}"));
+        return string.Create(CultureInfo.InvariantCulture,
+            $"read-ahead stalled: stream {lane.Stream.Index} is full and another stream is empty, but the overflow " +
+            $"budget is spent ({_overflowBytes:N0} of {_overflowLimit:N0} bytes, next sample {sample.Data.Length:N0} bytes); " +
+            $"queues: {lanes}");
     }
 
     private bool OtherLaneStarving(Lane lane)

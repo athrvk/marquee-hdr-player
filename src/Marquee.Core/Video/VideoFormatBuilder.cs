@@ -65,7 +65,7 @@ public static class VideoFormatBuilder
             props.Properties[DvRpuNalType] = 62u;
         }
 
-        return new VideoPlan(props, p => HevcBitstream.ToAnnexB(p.Data, lengthSize, drop), dvCodec);
+        return new VideoPlan(props, p => WithParameterSets(p, header, HevcBitstream.ToAnnexB(p.Data, lengthSize, drop)), dvCodec);
     }
 
     private static VideoPlan BuildH264(StreamInfo video)
@@ -73,7 +73,21 @@ public static class VideoFormatBuilder
         var (lengthSize, header) = HevcBitstream.ParseAvcC(video.ExtraData);
         var props = Create(VideoEncodingProperties.CreateH264(), "H264", video);
         props.Properties[SequenceHeader] = header;
-        return new VideoPlan(props, p => HevcBitstream.ToAnnexB(p.Data, lengthSize), null);
+        return new VideoPlan(props, p => WithParameterSets(p, header, HevcBitstream.ToAnnexB(p.Data, lengthSize)), null);
+    }
+
+    /// <summary>
+    /// Prefixes keyframes with the Annex-B parameter sets (VPS/SPS/PPS, from hvcC/avcC). Media Foundation's decoder
+    /// behind a MediaStreamSource does not use MF_MT_MPEG_SEQUENCE_HEADER, and MP4/MKV keyframes usually carry no
+    /// in-band parameter sets, so without this it never decodes a frame. Repeating them is legal and harmless.
+    /// </summary>
+    private static byte[] WithParameterSets(DemuxPacket packet, byte[] header, byte[] annexB)
+    {
+        if (!packet.IsKeyframe || header.Length == 0) return annexB;
+        var sample = new byte[header.Length + annexB.Length];
+        header.CopyTo(sample, 0);
+        annexB.CopyTo(sample, header.Length);
+        return sample;
     }
 
     private static VideoPlan BuildAv1(StreamInfo video)

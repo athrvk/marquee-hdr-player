@@ -85,10 +85,41 @@ public class VideoFormatBuilderTests
         byte[] rpu = [62 << 1, 1, 0x55];
         byte[] el = [63 << 1, 1, 0x66];
         byte[] data = [0, 0, 0, 3, .. slice, 0, 0, 0, 3, .. rpu, 0, 0, 0, 3, .. el];
-        var sample = plan.ToSample(new DemuxPacket(0, data, TimeSpan.Zero, null, TimeSpan.Zero, true));
+        var sample = plan.ToSample(new DemuxPacket(0, data, TimeSpan.Zero, null, TimeSpan.Zero, false));
 
         byte[] expected = [0, 0, 0, 1, .. slice];
         Assert.Equal(expected, sample);
+    }
+
+    [Fact]
+    public void Hevc_keyframes_carry_the_parameter_sets_in_band()
+    {
+        // Media Foundation's decoder behind a MediaStreamSource ignores MF_MT_MPEG_SEQUENCE_HEADER; MP4/MKV keyframes
+        // usually lack in-band VPS/SPS/PPS, so without this prefix nothing is ever decoded.
+        var plan = VideoFormatBuilder.Build(Video("hevc", 0, null), false);
+        var header = (byte[])plan.Properties.Properties[SeqHeader];
+        byte[] slice = [0x26, 0x01, 0xAA];
+
+        var key = plan.ToSample(new DemuxPacket(0, [0, 0, 0, 3, .. slice], TimeSpan.Zero, null, TimeSpan.Zero, true));
+        var delta = plan.ToSample(new DemuxPacket(0, [0, 0, 0, 3, .. slice], TimeSpan.Zero, null, TimeSpan.Zero, false));
+
+        Assert.Equal([.. header, 0, 0, 0, 1, .. slice], key);
+        Assert.Equal([0, 0, 0, 1, .. slice], delta);
+    }
+
+    [Fact]
+    public void H264_keyframes_carry_the_parameter_sets_in_band()
+    {
+        // avcC: version 1, profile/compat/level, length size 4, one SPS, one PPS.
+        byte[] sps = [0x67, 0x42, 0xC0, 0x0D];
+        byte[] pps = [0x68, 0xCE, 0x0F];
+        byte[] avcc = [1, 0x42, 0xC0, 0x0D, 0xFF, 0xE1, 0, (byte)sps.Length, .. sps, 1, 0, (byte)pps.Length, .. pps];
+        var plan = VideoFormatBuilder.Build(Video("h264", 0, null, avcc), false);
+        byte[] idr = [0x65, 0x88, 0x84];
+
+        var key = plan.ToSample(new DemuxPacket(0, [0, 0, 0, 3, .. idr], TimeSpan.Zero, null, TimeSpan.Zero, true));
+
+        Assert.Equal([0, 0, 0, 1, .. sps, 0, 0, 0, 1, .. pps, 0, 0, 0, 1, .. idr], key);
     }
 
     [Fact]
@@ -96,7 +127,7 @@ public class VideoFormatBuilderTests
     {
         var plan = VideoFormatBuilder.Build(Video("hevc", Pq, P81), true);
         byte[] rpu = [62 << 1, 1, 0x55];
-        var sample = plan.ToSample(new DemuxPacket(0, [0, 0, 0, 3, .. rpu], TimeSpan.Zero, null, TimeSpan.Zero, true));
+        var sample = plan.ToSample(new DemuxPacket(0, [0, 0, 0, 3, .. rpu], TimeSpan.Zero, null, TimeSpan.Zero, false));
 
         byte[] expected = [0, 0, 0, 1, .. rpu];
         Assert.Equal(expected, sample);

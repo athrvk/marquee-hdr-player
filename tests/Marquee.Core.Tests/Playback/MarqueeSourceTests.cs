@@ -15,14 +15,19 @@ public class MarqueeSourceTests
 
     private sealed record PlayResult(
         bool Opened, bool Ended, string? Failure, TimeSpan EndPosition, TimeSpan Elapsed,
-        int VideoSamples, int AudioSamples, IReadOnlyList<string> Logs)
+        int VideoSamples, int AudioSamples, int VideoFrames, IReadOnlyList<string> Logs)
     {
         public override string ToString() =>
             $"opened={Opened} ended={Ended} failure={Failure ?? "none"} position={EndPosition} elapsed={Elapsed} " +
-            $"video samples={VideoSamples} audio samples={AudioSamples} log=[{string.Join(" | ", Logs)}]";
+            $"video samples={VideoSamples} audio samples={AudioSamples} frames presented={VideoFrames} " +
+            $"log=[{string.Join(" | ", Logs)}]";
     }
 
-    /// <summary>Plays the source muted in a headless MediaPlayer until it ends, fails, or the timeout passes.</summary>
+    /// <summary>
+    /// Plays the source muted in a headless MediaPlayer until it ends, fails, or the timeout passes. With video, the
+    /// player runs in frame-server mode and counts presented frames: Media Foundation pulls and silently discards
+    /// samples it cannot decode, so served samples alone don't prove the video plays.
+    /// </summary>
     private static async Task<PlayResult> PlayAsync(MarqueeSource source, TimeSpan timeout)
     {
         var logs = new ConcurrentQueue<string>();
@@ -32,9 +37,11 @@ public class MarqueeSourceTests
         var ended = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
         var failed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        var player = new MediaPlayer { IsMuted = true, AutoPlay = false };
+        var player = new MediaPlayer { IsMuted = true, AutoPlay = false, IsVideoFrameServerEnabled = source.Video is not null };
+        int frames = 0;
         try
         {
+            player.VideoFrameAvailable += (_, _) => Interlocked.Increment(ref frames);
             player.MediaOpened += (_, _) => opened.TrySetResult();
             player.MediaEnded += (p, _) => ended.TrySetResult(p.PlaybackSession.Position);
             player.MediaFailed += (_, e) =>
@@ -53,6 +60,7 @@ public class MarqueeSourceTests
                 watch.Elapsed,
                 source.VideoSamplesServed,
                 source.AudioSamplesServed,
+                Volatile.Read(ref frames),
                 logs.ToArray());
         }
         finally
@@ -82,7 +90,11 @@ public class MarqueeSourceTests
         Assert.True(result.Elapsed >= TimeSpan.FromSeconds(6), $"playback was not paced in real time: {result}");
         Assert.True(result.EndPosition >= TimeSpan.FromSeconds(7.5), $"ended early: {result}");
         if (source.Video is not null)
+        {
             Assert.True(result.VideoSamples >= 180, $"video was not consumed (192 frames): {result}");
+            // Frame-server events follow the display refresh, not the 24 fps content; a native source gives ~480 here.
+            Assert.True(result.VideoFrames >= 100, $"video was not decoded and presented: {result}");
+        }
         else
             Assert.Equal(0, result.VideoSamples);
         if (source.Audio is not null)
@@ -123,6 +135,18 @@ public class MarqueeSourceTests
     }
 
     [FfmpegFact]
+    public async Task Plays_video_only_mkv()
+    {
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcOnlyMkv()), env);
+
+        Assert.Null(source.Audio);
+        Assert.Equal("hevc", source.Video?.CodecName);
+
+        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+    }
+
+    [FfmpegFact]
     public void Unsupported_video_codec_throws_before_playing()
     {
         var path = SyntheticClips.Vp9Mkv();
@@ -130,6 +154,34 @@ public class MarqueeSourceTests
 
         Assert.Throws<UnsupportedMediaException>(() => MarqueeSource.Open(source, new PlaybackEnvironment(false, false)));
         Assert.True(source.Disposed, "Open must dispose the source it was given when it throws");
+    }
+
+    [FfmpegFact]
+    public async Task Undecodable_audio_is_dropped_and_the_video_plays()
+    {
+        // E-AC-3 without the Dolby MFT goes to FFmpeg; a decoder factory that fails stands in for a codec FFmpeg lacks.
+        using var source = MarqueeSource.Open(
+            new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, false),
+            _ => throw new NotSupportedException("no decoder in this test"));
+
+        Assert.Equal("hevc", source.Video?.CodecName);
+        Assert.Null(source.Audio);
+
+        var result = await PlayAsync(source, EndTimeout);
+        AssertPlayedToEnd(source, result);
+        Assert.Equal(0, result.AudioSamples);
+        // Noted during Open and replayed to the subscriber that PlayAsync attached afterwards.
+        Assert.Contains(result.Logs, l => l.Contains("audio stream 1 (eac3) can't be decoded", StringComparison.Ordinal));
+    }
+
+    [FfmpegFact]
+    public void Undecodable_audio_without_video_is_unsupported()
+    {
+        var source = new TrackingSource(new FileByteSource(SyntheticClips.Eac3OnlyMkv()));
+
+        Assert.Throws<UnsupportedMediaException>(() => MarqueeSource.Open(
+            source, new PlaybackEnvironment(false, false), _ => throw new NotSupportedException("no decoder in this test")));
+        Assert.True(source.Disposed);
     }
 
     [FfmpegFact]

@@ -78,6 +78,9 @@ public static class SyntheticClips
         "-f lavfi -i testsrc2=size=320x240:rate=24:duration=1 " +
         "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -t 1"));
 
+    private static readonly Lazy<string> HevcOnly = new(() => Generate("hevc-only.mkv", _ =>
+        $"{Video} -map 0:v {HevcEncoder} -an -t 8"));
+
     private static readonly Lazy<string> CoverPng = new(() => Generate("cover.png", _ =>
         "-f lavfi -i color=red:size=64x64 -frames:v 1"));
 
@@ -110,6 +113,9 @@ public static class SyntheticClips
 
     /// <summary>VP9 320x240 24 fps in MKV, 1 s (a video codec Windows playback does not get from Marquee).</summary>
     public static string Vp9Mkv() => Vp9.Value;
+
+    /// <summary>HEVC 320x240 24 fps only (no audio), in MKV, 8 s.</summary>
+    public static string HevcOnlyMkv() => HevcOnly.Value;
 
     /// <summary>E-AC-3 stereo plus a PNG cover attachment (FFmpeg shows it as an attached-picture video stream), 8 s.</summary>
     public static string AudioWithCoverMkv() => AudioWithCover.Value;

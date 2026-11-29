@@ -132,6 +132,28 @@ public class PacketPumpTests
     }
 
     [Fact]
+    public async Task Spent_overflow_budget_is_logged_once_per_stall()
+    {
+        var logs = new ConcurrentQueue<string>();
+        var packets = Enumerable.Range(0, 100).Select(i => Packet(Video, i, size: 100)).Append(Packet(Audio, 1000));
+        var reader = new FakeReader(packets);
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
+        pump.Start();
+
+        Assert.True(WaitUntil(() => logs.Any(l => l.Contains("stalled", StringComparison.Ordinal)), Wait));
+        Thread.Sleep(200);
+        var stall = Assert.Single(logs, l => l.Contains("stalled", StringComparison.Ordinal));
+        Assert.Contains("stream 0: 12/2", stall);  // the full lane, 10 over capacity
+        Assert.Contains("stream 1: 0/2", stall);   // the starving lane
+        Assert.Contains("1,000 of 1,000", stall);  // the budget
+
+        // One dequeue frees 100 bytes: the held sample goes in, the next one stalls again, a new episode.
+        await pump.ReadAsync(Video).WaitAsync(Wait);
+        Assert.True(WaitUntil(() => logs.Count(l => l.Contains("stalled", StringComparison.Ordinal)) == 2, Wait));
+    }
+
+    [Fact]
     public async Task Starving_consumer_that_arrives_later_unblocks_the_pump()
     {
         // Audio has a packet, so video blocks at capacity. Once audio is drained (now empty), the rule applies.

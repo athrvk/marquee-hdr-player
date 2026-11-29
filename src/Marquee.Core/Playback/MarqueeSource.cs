@@ -35,12 +35,16 @@ public sealed class MarqueeSource : IDisposable
     private int _disposed;
     private int _videoSamplesServed;
     private int _audioSamplesServed;
+    private readonly IReadOnlyList<string> _openNotes;
+    private readonly object _logGate = new();
+    private Action<string>? _log;
 
     private MarqueeSource(
         IByteSource source, MediaDemuxer demuxer, StreamInfo? video, VideoPlan? plan,
-        StreamInfo? audio, AudioEncodingProperties? audioProperties, PcmDecoder? pcm)
+        StreamInfo? audio, AudioEncodingProperties? audioProperties, PcmDecoder? pcm, IReadOnlyList<string> openNotes)
     {
         _source = source;
+        _openNotes = openNotes;
         Video = video;
         Audio = audio;
 
@@ -94,8 +98,24 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>The audio stream being played, or null for a video-only file.</summary>
     public StreamInfo? Audio { get; }
 
-    /// <summary>Diagnostics: skipped packets, source failures, end of stream. Raised on the pump or a Media Foundation thread.</summary>
-    public event Action<string>? Log;
+    /// <summary>
+    /// Diagnostics: skipped packets, source failures, stalls, end of stream. Raised on the pump or a Media Foundation
+    /// thread. What <see cref="Open"/> noted (e.g. an audio stream dropped as undecodable) is replayed to each new
+    /// subscriber when it subscribes, since nobody can subscribe before <see cref="Open"/> returns.
+    /// </summary>
+    public event Action<string>? Log
+    {
+        add
+        {
+            if (value is null) return;
+            lock (_logGate) _log += value;
+            foreach (var note in _openNotes) Invoke(value, note);
+        }
+        remove
+        {
+            lock (_logGate) _log -= value;
+        }
+    }
 
     /// <summary>Completes when the pump thread has stopped and freed the demuxer and decoder.</summary>
     internal Task PumpExited => _pump.Exited;
@@ -109,12 +129,18 @@ public sealed class MarqueeSource : IDisposable
     /// Opens the container, picks the streams and starts reading ahead. Takes ownership of <paramref name="source"/>:
     /// it is disposed with this object, or before <see cref="Open"/> throws.
     /// Throws <see cref="UnsupportedMediaException"/> for a video codec Windows can't be handed, or a file with
-    /// neither video nor audio; source and container errors propagate as they are.
+    /// nothing playable (no video or audio, or only audio FFmpeg can't decode); source and container errors propagate
+    /// as they are. Audio FFmpeg can't decode next to playable video is dropped (logged): the video plays alone.
     /// </summary>
-    public static MarqueeSource Open(IByteSource source, PlaybackEnvironment env)
+    public static MarqueeSource Open(IByteSource source, PlaybackEnvironment env) =>
+        Open(source, env, audio => new PcmDecoder(audio));
+
+    /// <summary><see cref="Open(IByteSource, PlaybackEnvironment)"/> with the PCM decoder factory replaceable, for tests.</summary>
+    internal static MarqueeSource Open(IByteSource source, PlaybackEnvironment env, Func<StreamInfo, PcmDecoder> createPcmDecoder)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(env);
+        ArgumentNullException.ThrowIfNull(createPcmDecoder);
 
         MediaDemuxer? demuxer = null;
         PcmDecoder? pcm = null;
@@ -130,6 +156,7 @@ public sealed class MarqueeSource : IDisposable
 
             var plan = video is null ? null : VideoFormatBuilder.Build(video, env.DolbyVisionInstalled);
 
+            var notes = new List<string>();
             AudioEncodingProperties? audioProperties = null;
             if (audio is not null)
             {
@@ -139,13 +166,24 @@ public sealed class MarqueeSource : IDisposable
                         audioProperties = compressed.Properties;
                         break;
                     default:
-                        pcm = new PcmDecoder(audio);
-                        audioProperties = pcm.OutputProperties;
+                        try
+                        {
+                            pcm = createPcmDecoder(audio);
+                            audioProperties = pcm.OutputProperties;
+                        }
+                        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+                        {
+                            if (video is null)
+                                throw new UnsupportedMediaException(
+                                    $"Audio codec '{audio.CodecName}' can't be decoded and there is no video: {ex.Message}");
+                            notes.Add($"audio stream {audio.Index} ({audio.CodecName}) can't be decoded, playing video only: {ex.Message}");
+                            audio = null; // not a lane, so SetActiveStreams discards it
+                        }
                         break;
                 }
             }
 
-            return new MarqueeSource(source, demuxer, video, plan, audio, audioProperties, pcm);
+            return new MarqueeSource(source, demuxer, video, plan, audio, audioProperties, pcm, notes);
         }
         catch
         {
@@ -255,11 +293,13 @@ public sealed class MarqueeSource : IDisposable
         return sample;
     }
 
-    private void RaiseLog(string message)
+    private void RaiseLog(string message) => Invoke(Volatile.Read(ref _log), message);
+
+    private static void Invoke(Action<string>? handler, string message)
     {
         try
         {
-            Log?.Invoke(message);
+            handler?.Invoke(message);
         }
         catch
         {
