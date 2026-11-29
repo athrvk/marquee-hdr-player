@@ -597,12 +597,30 @@ public class SeekTests
         // OnStarting must never leave the Starting deferral, or the new generation's wait for its reported start, hanging.
         var env = await PlaybackEnvironment.DetectAsync();
         using var source = MarqueeSource.Open(new ThrowingInterruptSource(SyntheticClips.HevcEac3LongMkv()), env);
+        // ← / → wired as MainWindow does: a failed start releases the coalescer, so the keys don't wait out its timeout.
+        var skips = new SkipCoalescer(TimeProvider.System);
+        var failed = new ConcurrentQueue<TimeSpan>();
+        int landed = 0;
+        source.SeekFailed += t =>
+        {
+            failed.Enqueue(t);
+            skips.Release("the seek's start request failed");
+        };
+        source.SeekFailed += _ => throw new InvalidOperationException("a faulty subscriber must not break the start request");
+        source.SeekLanded += (_, _) => Interlocked.Increment(ref landed);
         using var session = new Session(source);
         await session.PlayAsync();
         await Task.Delay(500);
 
-        await session.SeekAsync(TimeSpan.FromSeconds(20)); // throws (times out) if the deferral is never completed
+        var target = skips.Press(TimeSpan.FromSeconds(10), session.Position, session.PlaybackSession.NaturalDuration);
+        Assert.NotNull(target);
+        await session.SeekAsync(target.Value); // throws (times out) if the deferral is never completed
         Assert.Contains(session.Logs, l => l.Contains("start request failed", StringComparison.Ordinal));
+        Assert.True(await session.WaitUntilAsync(() => !failed.IsEmpty, TimeSpan.FromSeconds(2)), $"no SeekFailed: {session}");
+        Assert.Equal(target.Value, Assert.Single(failed));
+        Assert.Equal(0, Volatile.Read(ref landed));
+        Assert.Null(skips.InFlight); // released: the next press seeks at once
+        Assert.NotNull(skips.Press(TimeSpan.FromSeconds(10), session.Position, session.PlaybackSession.NaturalDuration));
         int frames = session.Frames;
         Assert.True(await session.WaitUntilAsync(() => session.Frames >= frames + 10, Wait), $"no frames after the failed start request: {session}");
         Assert.True(await session.WaitUntilAsync(() => !source.IsStarved, TimeSpan.FromSeconds(2)), $"still starved: {session}");

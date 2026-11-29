@@ -49,6 +49,7 @@ public sealed class MarqueeSource : IDisposable
     private readonly object _starveGate = new();
     private int _waiting; // requests waiting on the pump; guarded by _starveGate
     private Action<TimeSpan, TimeSpan>? _seekLanded;
+    private Action<TimeSpan>? _seekFailed;
     private int _started;
     private int _videoSamplesServed;
     private int _audioSamplesServed;
@@ -226,6 +227,18 @@ public sealed class MarqueeSource : IDisposable
     }
 
     /// <summary>
+    /// Raised instead of <see cref="SeekLanded"/> when a seek's Starting request failed: its start was never reported (the
+    /// deferral is completed anyway, so Media Foundation goes on from the requested position). Raised at most once per seek,
+    /// with the requested position on Media Foundation's timeline, on a Media Foundation or background thread; handlers must
+    /// be quick, and exceptions they throw are swallowed. Every real seek raises exactly one of SeekLanded and SeekFailed.
+    /// </summary>
+    public event Action<TimeSpan>? SeekFailed
+    {
+        add { lock (_logGate) _seekFailed += value; }
+        remove { lock (_logGate) _seekFailed -= value; }
+    }
+
+    /// <summary>
     /// Raised with true when a sample request starts waiting on the pump (Media Foundation is asking and nothing is queued: the
     /// picture or sound would run dry) and with false when none is waiting any more. Only transitions are raised, on a background
     /// thread, in order; every short wait counts, so the consumer applies its own threshold (PlaybackStatus: 1 s). Handlers must
@@ -399,6 +412,18 @@ public sealed class MarqueeSource : IDisposable
         }
     }
 
+    private void RaiseSeekFailed(TimeSpan requested)
+    {
+        Action<TimeSpan>? handlers;
+        lock (_logGate) handlers = _seekFailed;
+        if (handlers is null) return;
+        foreach (Action<TimeSpan> handler in handlers.GetInvocationList())
+        {
+            try { handler(requested); }
+            catch { /* a subscriber must not break the start request */ }
+        }
+    }
+
     private void RaiseSeekLanded(TimeSpan target, TimeSpan actual)
     {
         Action<TimeSpan, TimeSpan>? handlers;
@@ -544,6 +569,7 @@ public sealed class MarqueeSource : IDisposable
     {
         MediaStreamSourceStartingRequestDeferral? deferral = null;
         TaskCompletionSource? reported = null;
+        TimeSpan requestedSeek = default;
         bool waiting = false, handedOff = false;
         try
         {
@@ -558,6 +584,7 @@ public sealed class MarqueeSource : IDisposable
             if (requested is not { } position) return; // a resume
             if (!_canSeek) return;
 
+            requestedSeek = position;
             deferral = request.GetDeferral();
             var target = ClampSeekTarget(position) + StartPosition; // in the streams' timestamps
             reported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -583,6 +610,7 @@ public sealed class MarqueeSource : IDisposable
                 reported?.TrySetResult();
                 if (waiting) AdjustWaiting(-1);
                 try { deferral?.Complete(); } catch { /* the source was closed meanwhile */ }
+                if (deferral is not null) RaiseSeekFailed(requestedSeek); // a seek: its start will never be reported
             }
         }
     }
@@ -600,6 +628,7 @@ public sealed class MarqueeSource : IDisposable
         MediaStreamSourceStartingRequest request, MediaStreamSourceStartingRequestDeferral deferral, TimeSpan target,
         Task<TimeSpan> seek, TaskCompletionSource reported)
     {
+        bool landed = false;
         try
         {
             var actual = await seek.ConfigureAwait(false); // never faults (PacketPump.SeekAsync)
@@ -607,6 +636,7 @@ public sealed class MarqueeSource : IDisposable
             request.SetActualStartPosition(onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
             RaiseLog($"seek to {target}: starting at {actual}");
             Volatile.Read(ref _startReported)?.Invoke(actual);
+            landed = true;
             RaiseSeekLanded(target - StartPosition, onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
         }
         catch (Exception ex)
@@ -618,6 +648,7 @@ public sealed class MarqueeSource : IDisposable
             reported.TrySetResult();
             AdjustWaiting(-1);
             try { deferral.Complete(); } catch { /* the source was closed meanwhile */ }
+            if (!landed) RaiseSeekFailed(target - StartPosition);
         }
     }
 

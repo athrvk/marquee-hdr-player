@@ -113,6 +113,9 @@ public sealed partial class MainWindow : Window
         if (!queued) _skips.Release("the window is closing");
     }
 
+    /// <summary>A seek's start request failed (no landing will come): ← / → start afresh instead of waiting out the timeout.</summary>
+    void OnSeekFailed(TimeSpan requested) => _skips.Release($"the start request for {Fmt(requested)} failed");
+
     static string Fmt(TimeSpan t) => t.ToString(@"hh\:mm\:ss\.f");
 
     /// <summary>Logs from a thread that must not do file I/O (it holds a lock): queued to the UI thread, stamped now.</summary>
@@ -154,6 +157,7 @@ public sealed partial class MainWindow : Window
                 LogLater($"starvation: {(s ? "on" : "off")}");
             }; // a sample request waiting on the pump or a seek in progress; the 1 s rule is in the model
             source.SeekLanded += OnSeekLanded;
+            source.SeekFailed += OnSeekFailed;
             _status.OnStarvation(source.IsStarved);
             source.Ended += (reason, detail) =>
             {
@@ -343,7 +347,11 @@ public sealed partial class MainWindow : Window
         Teardown("seek test stop", () => _seekTest?.Stop());
         Teardown("skips release", () =>
         {
-            if (_source is not null) _source.SeekLanded -= OnSeekLanded;
+            if (_source is not null)
+            {
+                _source.SeekLanded -= OnSeekLanded;
+                _source.SeekFailed -= OnSeekFailed;
+            }
             _skips.Release("window closed");
         });
         Teardown("status overlay close", () => _statusOverlay?.Close());

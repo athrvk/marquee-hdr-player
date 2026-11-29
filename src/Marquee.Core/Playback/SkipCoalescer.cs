@@ -10,7 +10,7 @@ namespace Marquee.Core.Playback;
 /// held key can't pile up seeks.</item>
 /// <item><see cref="OnLanded"/> (the in-flight seek's start was reported): the queued target, if any and not the one that
 /// just landed, is the one seek to set next (it is now in flight); otherwise the coalescer is idle again.</item>
-/// <item><see cref="Release"/> (playback failed, the window closed) and a landing overdue by <see cref="LandingTimeout"/>
+/// <item><see cref="Release"/> (playback or the seek's start request failed, the window closed) and a landing overdue by <see cref="LandingTimeout"/>
 /// (checked at the next press) drop both, so ← / → never die for the session.</item>
 /// </list>
 /// Thread-safe. It never touches the player: the caller sets the returned position (on the UI thread).
@@ -20,10 +20,10 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
     public static readonly TimeSpan Step = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// How long a seek may stay in flight before ← / → stop waiting for it. A real stall can last longer (the source gives
-    /// up after 90 s of retries); then the next press seeks again and Media Foundation queues it behind the stuck one.
+    /// How long a seek may stay in flight before ← / → stop waiting for it: just above the longest real stall (8 s with no
+    /// bytes, then 90 s of retries before the source gives up, which releases the coalescer anyway). A safety net only.
     /// </summary>
-    public static readonly TimeSpan LandingTimeout = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan LandingTimeout = TimeSpan.FromSeconds(100);
 
     private static readonly TimeSpan EndMargin = TimeSpan.FromSeconds(0.5);
 

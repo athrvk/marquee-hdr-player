@@ -106,11 +106,11 @@ public class SkipAndErrorTests
     }
 
     [Fact]
-    public void With_no_landing_within_30s_the_in_flight_state_is_cleared_and_logged()
+    public void With_no_landing_within_100s_the_in_flight_state_is_cleared_and_logged()
     {
         var (skips, clock, log) = Create();
         Assert.Equal(S(110), skips.Press(Ten, S(100), S(6000)));
-        clock.Advance(S(29.9));
+        clock.Advance(S(99.9)); // a real stall can last ~98 s before the source gives up
         Assert.Null(skips.Press(Ten, S(100), S(6000))); // still in flight: queued
         Assert.Empty(log);
         clock.Advance(S(0.2));
