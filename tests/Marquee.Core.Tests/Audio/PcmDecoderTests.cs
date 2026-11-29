@@ -69,33 +69,25 @@ public class PcmDecoderTests
         using var source = new FileByteSource(SyntheticClips.Eac3OnlyMkv());
         using var demuxer = MediaDemuxer.Open(source);
         var audio = demuxer.Streams.Single(s => s.Kind == StreamKind.Audio);
-        using var decoder = new PcmDecoder(audio);
+        var packets = new List<DemuxPacket>();
+        while (demuxer.TryReadPacket(out var p)) if (p.StreamIndex == audio.Index) packets.Add(p);
+        Assert.True(packets.Count > 60);
 
-        // Decode the first ~1 s so the decoder holds state.
-        while (demuxer.TryReadPacket(out var packet))
-        {
-            if (packet.StreamIndex != audio.Index) continue;
-            _ = decoder.Decode(packet).ToList();
-            if (packet.Timestamp > TimeSpan.FromSeconds(1)) break;
-        }
+        static List<byte[]> DecodeAll(PcmDecoder d, IEnumerable<DemuxPacket> ps) =>
+            ps.SelectMany(p => d.Decode(p)).Select(c => c.Samples).ToList();
 
-        demuxer.Seek(TimeSpan.FromSeconds(4));
-        decoder.Flush();
+        var replay = packets.Take(40).ToList();
+        using var fresh = new PcmDecoder(audio);
+        var expected = DecodeAll(fresh, replay);
 
-        // The demuxer may land well before the target (keyframe/cluster granularity), so the reference
-        // is the first packet it actually delivers after the seek, not the requested time.
-        var stamps = new List<TimeSpan>();
-        TimeSpan? firstPacket = null;
-        while (demuxer.TryReadPacket(out var packet))
-        {
-            if (packet.StreamIndex != audio.Index) continue;
-            firstPacket ??= packet.Timestamp;
-            foreach (var chunk in decoder.Decode(packet)) stamps.Add(chunk.Timestamp);
-        }
+        // Dirty the decoder mid-stream (E-AC-3 keeps overlap-add state), flush as a seek would, then replay from the start.
+        using var reused = new PcmDecoder(audio);
+        _ = DecodeAll(reused, packets.Skip(20).Take(10));
+        reused.Flush();
+        var actual = DecodeAll(reused, replay);
 
-        Assert.NotEmpty(stamps);
-        Assert.All(stamps, t => Assert.True(t >= firstPacket!.Value - TimeSpan.FromMilliseconds(1), $"stale chunk at {t}"));
-        Assert.InRange((stamps[0] - firstPacket!.Value).TotalMilliseconds, -1, 40);
-        Assert.Equal(stamps.OrderBy(t => t), stamps);
+        Assert.Equal(expected.Count, actual.Count);
+        for (int i = 0; i < expected.Count; i++)
+            Assert.True(expected[i].AsSpan().SequenceEqual(actual[i]), $"chunk {i} differs from a fresh decoder");
     }
 }
