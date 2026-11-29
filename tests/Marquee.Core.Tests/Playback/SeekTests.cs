@@ -29,11 +29,13 @@ public class SeekTests
         private int _ended;
         private string? _failure;
         private long _servedEndTicks;
+        private readonly ConcurrentQueue<TimeSpan> _landings = new();
 
         public Session(MarqueeSource source)
         {
             Source = source;
             source.Log += _logs.Enqueue;
+            source.SeekLanded += (_, actual) => _landings.Enqueue(actual);
             var prior = source.SampleServed;
             source.SampleServed = s =>
             {
@@ -89,15 +91,36 @@ public class SeekTests
             await UntilAsync(() => PlaybackSession.PlaybackState == MediaPlaybackState.Paused, "the player pausing");
         }
 
-        /// <summary>Sets the position and returns the position Media Foundation reports when the seek completes.</summary>
+        /// <summary>
+        /// The position Media Foundation reported at the latest SeekCompleted. A live read: while playing it may already
+        /// have moved on, so only a test that seeks while paused compares it exactly.
+        /// </summary>
+        public TimeSpan SeekCompletedPosition { get; private set; }
+
+        /// <summary>The actual starts of the seeks that landed so far, in order.</summary>
+        public IReadOnlyCollection<TimeSpan> Landings => _landings;
+
+        /// <summary>
+        /// Sets the position, waits until Media Foundation completes the seek, and returns where it landed: the actual
+        /// start the source reported for it (SeekLanded, raised before the seek completes). That is fixed by the content
+        /// (the keyframe), unlike the player's position, which runs on in real time.
+        /// </summary>
         public async Task<TimeSpan> SeekAsync(TimeSpan target)
+        {
+            int landings = _landings.Count;
+            await SeekToAsync(target);
+            Assert.True(_landings.Count > landings, $"the seek to {target} completed without landing: {this}");
+            return _landings.Last();
+        }
+
+        /// <summary>Sets the position and waits until Media Foundation completes the seek (it need not land).</summary>
+        public async Task SeekToAsync(TimeSpan target)
         {
             var completed = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
             Volatile.Write(ref _seekCompleted, completed);
             _player.PlaybackSession.Position = target;
-            var position = await Guard.ResultAsync(completed.Task, $"the seek to {target} completing: {this}");
+            SeekCompletedPosition = await Guard.ResultAsync(completed.Task, $"the seek to {target} completing: {this}");
             Volatile.Write(ref _seekCompleted, null);
-            return position;
         }
 
         /// <summary>A condition wait under the hang guard; the failure message shows the session as it was then.</summary>
@@ -145,7 +168,7 @@ public class SeekTests
 
             var landed = await session.SeekAsync(target);
 
-            Assert.True(landed >= target - Gop && landed <= target + TimeSpan.FromSeconds(0.5),
+            Assert.True(landed >= target - Gop && landed <= target,
                 $"seek {i} to {target} landed at {landed}: {session}");
             await session.UntilAsync(
                 () => session.Frames >= frames + 10 && source.AudioSamplesServed > audio,
@@ -165,19 +188,22 @@ public class SeekTests
         var duration = source.Mss.Duration;
 
         // To the end: clamped to a second before it, so there is something to show, then it ends.
-        await session.SeekAsync(duration);
+        await session.SeekToAsync(duration);
         await session.UntilAsync(() => session.EndedCount == 1, "ending after seeking to the end");
 
         // Past the end, after the end: the pump parked at the end, and the seek still runs and ends again.
-        await session.SeekAsync(duration + TimeSpan.FromSeconds(10));
+        await session.SeekToAsync(duration + TimeSpan.FromSeconds(10)); // after the end it need not reach the source
         session.Play();
         await session.UntilAsync(() => session.EndedCount == 2, "ending after seeking past the end");
 
         // And back into the file: it plays again.
+        // Paused at the end, Media Foundation asks the source for the new start only once playback resumes.
         int frames = session.Frames;
-        var landed = await session.SeekAsync(TimeSpan.FromSeconds(2));
+        int landings = session.Landings.Count;
+        await session.SeekToAsync(TimeSpan.FromSeconds(2));
         session.Play();
-        Assert.InRange(landed, TimeSpan.Zero, TimeSpan.FromSeconds(2.5));
+        await session.UntilAsync(() => session.Landings.Count > landings, "the seek back landing");
+        Assert.InRange(session.Landings.Last(), TimeSpan.Zero, TimeSpan.FromSeconds(2));
         await session.UntilAsync(() => session.Frames >= frames + 10 && session.Position > TimeSpan.FromSeconds(2.2),
             "playing after seeking back");
         Assert.True(session.Failure is null, session.ToString());
@@ -262,7 +288,7 @@ public class SeekTests
             await session.UntilAsync(
                 () => session.Frames >= frames + 10 && source.AudioSamplesServed > audio + 10 && session.Position > landed + TimeSpan.FromSeconds(0.5),
                 $"playing on after a seek while paused ({env})");
-            Assert.InRange(landed, TimeSpan.FromSeconds(28.5), TimeSpan.FromSeconds(31));
+            Assert.InRange(landed, TimeSpan.FromSeconds(28.5), TimeSpan.FromSeconds(30.5));
             Assert.True(session.Position >= landed, $"({env}) {session}");
             Assert.Equal(0, session.EndedCount);
             Assert.True(session.Failure is null, session.ToString());
@@ -341,7 +367,7 @@ public class SeekTests
             var start = await Guard.ResultAsync(reported.Task, "the start report");
 
             Assert.True((start - target).Duration() <= TimeSpan.FromSeconds(1), $"reported start {start} for {target} ({env}): {session}");
-            Assert.True((landed - target).Duration() <= TimeSpan.FromSeconds(1), $"landed at {landed} for {target} ({env}): {session}");
+            Assert.Equal(start - source.StartPosition, landed); // the landing is the reported start, on the 0-based timeline
             int audio = source.AudioSamplesServed;
             await session.UntilAsync(() => source.AudioSamplesServed > audio + 5, "audio after the seek");
             Assert.True(session.Failure is null, session.ToString());
@@ -405,15 +431,20 @@ public class SeekTests
         var position = session.Position;
         Assert.True(position <= session.ServedEnd + TimeSpan.FromSeconds(0.1), $"the timeline does not start at 0: {session}");
 
+        // Seeking while paused, so the position Media Foundation reports at SeekCompleted is not moving on.
+        await session.PauseAsync();
         var target = TimeSpan.FromSeconds(4);
         var landed = await session.SeekAsync(target);
         var start = await Guard.ResultAsync(reported.Task, "the start report"); // the keyframe's own timestamp
 
         // MPEG-TS seeks by timestamp search, not an index, so it may land on the keyframe after the target.
         Assert.InRange(landed, target - Gop, target + Gop);
-        Assert.True((start - source.StartPosition - landed).Duration() < TimeSpan.FromMilliseconds(100),
-            $"reported {start} (stream time) but landed at {landed}: {session}");
+        Assert.Equal(start - source.StartPosition, landed);
+        // Media Foundation took the reported start as it is: its position is the stream time minus the start.
+        Assert.True((start - source.StartPosition - session.SeekCompletedPosition).Duration() < TimeSpan.FromMilliseconds(100),
+            $"reported {start} (stream time) but the player is at {session.SeekCompletedPosition}: {session}");
         int frames = session.Frames;
+        session.Play();
         await session.UntilAsync(() => session.Frames >= frames + 10, "frames after the seek");
         Assert.True(session.Failure is null, session.ToString());
     }
@@ -472,7 +503,7 @@ public class SeekTests
 
         handler.Release();
         var landed = await seek;
-        Assert.InRange(landed, target - Gop, target + TimeSpan.FromSeconds(0.5));
+        Assert.InRange(landed, target - Gop, target);
         Assert.All(starts, released => Assert.True(released));
         Assert.All(landings, released => Assert.True(released));
         if (pausedFirst) session.Play();
@@ -605,7 +636,7 @@ public class SeekTests
 
         var target = skips.Press(TimeSpan.FromSeconds(10), session.Position, session.PlaybackSession.NaturalDuration);
         Assert.NotNull(target);
-        await session.SeekAsync(target.Value); // hangs (and fails the guard) if the deferral is never completed
+        await session.SeekToAsync(target.Value); // hangs (and fails the guard) if the deferral is never completed
         Assert.Contains(session.Logs, l => l.Contains("start request failed", StringComparison.Ordinal));
         await session.UntilAsync(() => !failed.IsEmpty, "SeekFailed");
         Assert.Equal(target.Value, Assert.Single(failed));
@@ -643,7 +674,7 @@ public class SeekTests
 
         file.Release(); // the server is back
         var landed = await seek;
-        Assert.InRange(landed, TimeSpan.FromSeconds(38), TimeSpan.FromSeconds(40.5));
+        Assert.InRange(landed, TimeSpan.FromSeconds(38), TimeSpan.FromSeconds(40));
         await session.PlayingOnAsync("frames after the stall");
         await session.UntilAsync(() => !source.IsStarved, "starvation clearing after playback resumed");
         Assert.False(events.Last(), $"events: {string.Join(", ", events)}");

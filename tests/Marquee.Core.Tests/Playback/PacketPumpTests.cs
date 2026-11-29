@@ -890,18 +890,23 @@ public class PacketPumpTests
     {
         var exited = 0;
         var packets = Enumerable.Range(0, 50).Select(i => Packet(Video, i));
-        var reader = new FakeReader(packets);
+        // No end of stream: once the audio consumer waits, the soft budget lets the pump overflow all the video, and an
+        // end would then end the audio lane too. Blocked at the end instead, only Dispose can answer the audio read.
+        using var release = new ManualResetEventSlim();
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
         var pump = new PacketPump(reader.TryRead, [Passthrough(Video, 5), Passthrough(Audio, 5)],
             overflowLimitBytes: 0, onExit: () => Interlocked.Increment(ref exited));
         pump.Start();
         Guard.WaitUntil(() => pump.IsIdle, "the pump waiting for room");
 
         var pendingAudio = pump.ReadAsync(Audio);
+        Guard.WaitUntil(() => reader.BlockedAtEnd || pump.IsIdle, "the pump settling with the audio read waiting");
         Assert.False(pendingAudio.IsCompleted);
 
         pump.Dispose();
 
         Assert.Null(await pendingAudio.WaitAsync(Wait));
+        release.Set(); // what disposing the byte source does to a blocked read
         Guard.Completed(pump.Exited, "the pump thread exiting");
         Assert.Equal(1, Volatile.Read(ref exited));
         Assert.Null(await pump.ReadAsync(Video).WaitAsync(Wait));
