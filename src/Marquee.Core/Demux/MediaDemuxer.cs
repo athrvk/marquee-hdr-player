@@ -22,7 +22,21 @@ namespace Marquee.Core.Demux;
 public sealed unsafe class MediaDemuxer : IDisposable
 {
     private const int EAGAIN = 11;
+    private const int EPERM = 1;
     private const long TicksPerSecond = TimeSpan.TicksPerSecond;
+
+    /// <summary>
+    /// Demuxers allowed to open a Marquee source: single-file containers and raw audio that read only from
+    /// their own I/O context. Playlist or reference formats (concat, hls, dash, ...) are refused.
+    /// </summary>
+    internal const string FormatWhitelist =
+        "matroska,webm,mov,mp4,m4a,mpegts,avi,flv,ogg,wav,flac,mp3,aac,ac3,eac3,truehd,dts";
+
+    /// <summary>Matches no FFmpeg protocol, so any protocol open (in this or a nested context) is refused.</summary>
+    private const string NoProtocols = "none";
+
+    // Rooted for the process lifetime: every format context points at it.
+    private static readonly AVFormatContext_io_open DenyIoOpen = RefuseNestedOpen;
 
     private readonly AvioBridge _bridge;
     private AVFormatContext* _format;
@@ -64,6 +78,18 @@ public sealed unsafe class MediaDemuxer : IDisposable
             format->pb = bridge.Context;
             format->flags |= ffmpeg.AVFMT_FLAG_CUSTOM_IO;
 
+            // FFmpeg reads only through the source. Three layers:
+            // - io_open refuses nested opens a demuxer makes through this context (hls/dash segments, mov drefs);
+            // - the protocol whitelist matches nothing; it is copied into nested format contexts (e.g. concat's,
+            //   which use their own default io_open), so no protocol handler can open there either;
+            // - only self-contained demuxers are accepted at all.
+            // avformat_free_context frees the whitelist strings.
+            format->io_open = DenyIoOpen;
+            format->protocol_whitelist = ffmpeg.av_strdup(NoProtocols);
+            format->format_whitelist = ffmpeg.av_strdup(FormatWhitelist);
+            if (format->protocol_whitelist == null || format->format_whitelist == null)
+                throw new OutOfMemoryException("av_strdup failed");
+
             // On failure avformat_open_input frees the format context and nulls the pointer (not our pb).
             int ret = ffmpeg.avformat_open_input(&format, null, null, null);
             if (ret < 0)
@@ -103,17 +129,22 @@ public sealed unsafe class MediaDemuxer : IDisposable
 
         while (true)
         {
+            _bridge.ClearSeekError();
             int ret = ffmpeg.av_read_frame(_format, _packet);
             if (ret == ffmpeg.AVERROR(EAGAIN)) continue;
             if (ret < 0)
             {
-                // An I/O failure can surface as AVERROR_EOF, so check the source first.
+                // An I/O failure can surface as AVERROR_EOF, so check the source first. Only a read failure
+                // turns EOF into an exception: a failed probe seek must not break a normal end of stream.
                 _bridge.ThrowIfReadFailed();
                 if (ret == ffmpeg.AVERROR_EOF)
                 {
                     _eof = true;
                     return false;
                 }
+
+                // Other errors may come from a failed seek inside the demuxer (mov seeks to each sample).
+                _bridge.ThrowIfFailed();
                 throw new InvalidDataException($"FFmpeg could not read a packet: {ErrorText(ret)}");
             }
 
@@ -274,13 +305,22 @@ public sealed unsafe class MediaDemuxer : IDisposable
     {
         var side = ffmpeg.av_packet_side_data_get(
             par->coded_side_data, par->nb_coded_side_data, AVPacketSideDataType.AV_PKT_DATA_DOVI_CONF);
-        if (side == null || side->data == null || side->size < 8) return null;
+        if (side == null || side->data == null) return null;
         return ParseDovi(new ReadOnlySpan<byte>(side->data, (int)side->size));
     }
 
-    internal static DoviConfig ParseDovi(ReadOnlySpan<byte> record) =>
-        new(Profile: record[2], Level: record[3], BlCompatibilityId: record[7],
-            RpuPresent: record[4] != 0, ElPresent: record[5] != 0);
+    /// <summary>Parses the record bytes; null when shorter than the 8 bytes it needs.</summary>
+    internal static DoviConfig? ParseDovi(ReadOnlySpan<byte> record) =>
+        record.Length < 8
+            ? null
+            : new(Profile: record[2], Level: record[3], BlCompatibilityId: record[7],
+                RpuPresent: record[4] != 0, ElPresent: record[5] != 0);
+
+    private static int RefuseNestedOpen(AVFormatContext* s, AVIOContext** pb, string url, int flags, AVDictionary** options)
+    {
+        if (pb != null) *pb = null;
+        return ffmpeg.AVERROR(EPERM);
+    }
 
     private static string? Tag(AVDictionary* metadata, string key)
     {

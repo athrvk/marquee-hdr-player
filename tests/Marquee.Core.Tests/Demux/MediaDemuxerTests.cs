@@ -180,10 +180,61 @@ public class MediaDemuxerTests
         Assert.NotEmpty(ReadAll(demuxer));
     }
 
-    /// <summary>Wraps a source; can hide its length or fail every Read with SourceFailedException.</summary>
+    [FfmpegFact]
+    public void Seek_failure_while_reading_surfaces_as_SourceFailedException()
+    {
+        // The mov demuxer's seek only moves its sample cursor; the next av_read_frame then seeks the I/O
+        // back to that sample's byte offset, through the AVIO seek callback, which fails here.
+        using var source = new FlakySource(new FileByteSource(SyntheticClips.H264AacMp4()));
+        using var demuxer = MediaDemuxer.Open(source);
+        Assert.NotEmpty(ReadAll(demuxer));
+
+        source.FailSeek = true;
+        demuxer.Seek(TimeSpan.FromSeconds(1));
+
+        Assert.Throws<SourceFailedException>(() => ReadAll(demuxer));
+        Assert.True(source.SeekAttempts > 0, "the read never reached the source's Seek");
+    }
+
+    [FfmpegFact]
+    public void Nested_opens_never_reach_ffmpeg_protocols()
+    {
+        // A concat playlist pointing at a real clip, by a relative name next to the working directory.
+        // If FFmpeg could open files itself, this would demux the clip; it must fail instead.
+        var name = $"marquee-nested-{Guid.NewGuid():N}.mkv";
+        var nested = Path.Combine(Environment.CurrentDirectory, name);
+        File.Copy(SyntheticClips.HevcEac3Mkv(), nested);
+        try
+        {
+            using var source = new MemoryByteSource(System.Text.Encoding.ASCII.GetBytes($"ffconcat version 1.0\nfile {name}\n"));
+            var opened = Record.Exception(() =>
+            {
+                using var demuxer = MediaDemuxer.Open(source);
+                Assert.Empty(ReadAll(demuxer));
+            });
+            Assert.IsType<InvalidDataException>(opened);
+        }
+        finally
+        {
+            File.Delete(nested);
+        }
+    }
+
+    [Fact]
+    public void Parses_dovi_configuration_record()
+    {
+        // AVDOVIDecoderConfigurationRecord: version major, minor, profile, level, rpu, el, bl, bl_compat_id.
+        byte[] record = [1, 0, 8, 6, 1, 0, 1, 1];
+        Assert.Equal(new DoviConfig(8, 6, 1, RpuPresent: true, ElPresent: false), MediaDemuxer.ParseDovi(record));
+
+        Assert.Null(MediaDemuxer.ParseDovi([1, 0, 8, 6, 1, 0, 1]));
+    }
+
+    /// <summary>Wraps a source; can hide its length or fail every Read or Seek with SourceFailedException.</summary>
     private sealed class FlakySource(IByteSource inner) : IByteSource
     {
         public bool Fail { get; set; }
+        public bool FailSeek { get; set; }
         public bool HideLength { get; init; }
 
         public long Length => HideLength ? -1 : inner.Length;
@@ -193,8 +244,36 @@ public class MediaDemuxerTests
         public int Read(Span<byte> buffer) =>
             Fail ? throw new SourceFailedException("simulated permanent failure") : inner.Read(buffer);
 
-        public long Seek(long offset) => inner.Seek(offset);
+        public int SeekAttempts { get; private set; }
+
+        public long Seek(long offset)
+        {
+            if (!FailSeek) return inner.Seek(offset);
+            SeekAttempts++;
+            throw new SourceFailedException("simulated seek failure");
+        }
 
         public void Dispose() => inner.Dispose();
+    }
+
+    private sealed class MemoryByteSource(byte[] data) : IByteSource
+    {
+        private long _position;
+
+        public long Length => data.Length;
+        public bool CanSeek => true;
+        public long Position => _position;
+
+        public int Read(Span<byte> buffer)
+        {
+            int n = (int)Math.Min(buffer.Length, data.Length - _position);
+            data.AsSpan((int)_position, n).CopyTo(buffer);
+            _position += n;
+            return n;
+        }
+
+        public long Seek(long offset) => _position = Math.Clamp(offset, 0, data.Length);
+
+        public void Dispose() { }
     }
 }
