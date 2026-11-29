@@ -23,6 +23,11 @@ public sealed partial class MainWindow : Window
     readonly IntPtr _hwnd;
     MarqueeSource? _source;
     OverlayCheck? _overlayCheck;
+    readonly PlaybackStatus _status = new(TimeProvider.System);
+    StatusOverlay? _statusOverlay;
+    readonly Stopwatch _seekClock = Stopwatch.StartNew();
+    TimeSpan _lastSeekTarget;
+    long _lastSeekMs = long.MinValue;
     DisplayTarget? _hdrTarget;
     bool? _contentIsHdr;
     bool _closed;
@@ -37,6 +42,7 @@ public sealed partial class MainWindow : Window
         Title = "Marquee";
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1600, 900));
         Player.SetMediaPlayer(_player);
+        _statusOverlay = new StatusOverlay(Root, _status, DispatcherQueue, ShowError);
         Player.DoubleTapped += (_, _) => ToggleFullscreen();
         Closed += OnClosed;
         AppWindow.Changed += OnAppWindowChanged;
@@ -50,6 +56,41 @@ public sealed partial class MainWindow : Window
     {
         e.Handled = true;
         ToggleFullscreen();
+    }
+
+    void OnSkipBack(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(-SkipStep, e);
+
+    void OnSkipForward(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(SkipStep, e);
+
+    static readonly TimeSpan SkipStep = TimeSpan.FromSeconds(10);
+
+    // A key repeat arrives before Media Foundation reports the new position: build on the pending target, not a stale position.
+    const long PendingSeekMs = 500;
+
+    /// <summary>← / →: skip by 10 s, clamped to [0, duration]. Only when the source can seek.</summary>
+    void Skip(TimeSpan delta, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        e.Handled = true;
+        if (_closed || _source is not { Mss.CanSeek: true }) return;
+        try
+        {
+            var session = _player.PlaybackSession;
+            var duration = session.NaturalDuration;
+            var now = _seekClock.ElapsedMilliseconds;
+            var from = now - _lastSeekMs < PendingSeekMs ? _lastSeekTarget : session.Position;
+            var target = from + delta;
+            if (target > duration) target = duration;
+            if (target < TimeSpan.Zero) target = TimeSpan.Zero;
+            _lastSeekTarget = target;
+            _lastSeekMs = now;
+            _status.OnSeek();
+            session.Position = target;
+            AppLog.Info($"skip {delta.TotalSeconds:+0;-0} s -> {target:hh\\:mm\\:ss\\.f}");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"skip failed: {ex.Message}");
+        }
     }
 
     void ToggleFullscreen() =>
@@ -75,6 +116,11 @@ public sealed partial class MainWindow : Window
             }
             _source = source;
             source.Log += msg => AppLog.Info($"core: {msg}");
+            source.SourceStateChanged += _status.OnSourceState;
+            source.Ended += _status.OnEnded;
+            // Both can have happened before we subscribed: they are not replayed.
+            _status.OnSourceState(source.SourceState);
+            if (source.EndedWith is { } ended) _status.OnEnded(ended, source.EndDetail);
             AppLog.Info($"streams: video={Describe(source.Video)} audio={Describe(source.Audio)}");
 
             // Auto-HDR: the display must be in HDR before the video opens, or Dolby Vision never engages.
@@ -195,8 +241,16 @@ public sealed partial class MainWindow : Window
         _player.MediaEnded += (_, _) => AppLog.Info("MediaEnded");
         var session = _player.PlaybackSession;
         session.PlaybackStateChanged += (s, _) => AppLog.Info($"state={s.PlaybackState} pos={s.Position:hh\\:mm\\:ss\\.f}");
-        session.BufferingStarted += (s, _) => AppLog.Warn($"buffering started pos={s.Position:hh\\:mm\\:ss\\.f}");
-        session.BufferingEnded += (s, _) => AppLog.Info($"buffering ended pos={s.Position:hh\\:mm\\:ss\\.f}");
+        session.BufferingStarted += (s, _) =>
+        {
+            AppLog.Warn($"buffering started pos={s.Position:hh\\:mm\\:ss\\.f}");
+            _status.OnBufferingStarted();
+        };
+        session.BufferingEnded += (s, _) =>
+        {
+            AppLog.Info($"buffering ended pos={s.Position:hh\\:mm\\:ss\\.f}");
+            _status.OnBufferingEnded();
+        };
     }
 
     void ShowError(string message)
@@ -214,6 +268,8 @@ public sealed partial class MainWindow : Window
         // Dispose also blocks any later switch. Each step is guarded so one failure can't skip the rest.
         Teardown("hdr session dispose", _hdr.Dispose);
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
+        Teardown("status overlay close", () => _statusOverlay?.Close());
+        Teardown("status dispose", _status.Dispose);
         // Unbind the player from the MediaPlayerElement before disposing it. Disposing a MediaPlayer the element still
         // holds leaves the window undestroyed (still visible, Closed already raised), so the process never exits.
         Teardown("player unbind", () => Player.SetMediaPlayer(null));

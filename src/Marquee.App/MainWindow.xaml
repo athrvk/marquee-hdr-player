@@ -7,6 +7,8 @@
     <Grid x:Name="Root" Background="Black">
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="Escape" Invoked="OnEscape" />
+            <KeyboardAccelerator Key="Left" Invoked="OnSkipBack" />
+            <KeyboardAccelerator Key="Right" Invoked="OnSkipForward" />
         </Grid.KeyboardAccelerators>
         <MediaPlayerElement x:Name="Player" AreTransportControlsEnabled="False" Stretch="Uniform" />
         <TextBlock x:Name="ErrorText" Visibility="Collapsed" Foreground="White" FontSize="20"
