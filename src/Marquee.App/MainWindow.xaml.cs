@@ -16,6 +16,7 @@ public sealed partial class MainWindow : Window
     readonly LaunchArgs? _launch;
     readonly MediaPlayer _player = new();
     MarqueeSource? _source;
+    OverlayCheck? _overlayCheck;
     bool _closed;
 
     internal MainWindow(LaunchArgs? launch, string? error)
@@ -68,6 +69,11 @@ public sealed partial class MainWindow : Window
             _player.AudioCategory = MediaPlayerAudioCategory.Movie;
             _player.Source = MediaSource.CreateFromMediaStreamSource(source.Mss);
             _player.Play();
+            if (launch.OverlayCheck)
+            {
+                _overlayCheck = new OverlayCheck(this, Root, _player, DispatcherQueue);
+                _overlayCheck.Start();
+            }
         }
         catch (Exception ex)
         {
@@ -117,6 +123,7 @@ public sealed partial class MainWindow : Window
     void OnClosed(object sender, WindowEventArgs args)
     {
         _closed = true;
+        _overlayCheck?.Stop();
         AppLog.Info("window closed");
         _player.Dispose();
         _source?.Dispose();
