@@ -94,6 +94,34 @@ public static class Guard
     public static void WaitUntil(Func<bool> condition, string what) =>
         Assert.True(SpinWait.SpinUntil(condition, HangGuard), $"hung: {what}");
 
+    /// <summary>
+    /// <see cref="WaitUntil"/> without blocking the calling thread, for tests that wait on a MediaPlayer. It polls (the
+    /// conditions are counters and states with no event of their own); the poll interval is never what a test measures.
+    /// </summary>
+    public static async Task WaitUntilAsync(Func<bool> condition, string what)
+    {
+        var deadline = DateTime.UtcNow + HangGuard;
+        while (!condition())
+        {
+            Assert.True(DateTime.UtcNow < deadline, $"hung: {what}");
+            await Task.Delay(10).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Awaits <paramref name="task"/> under the hang guard.</summary>
+    public static async Task<T> ResultAsync<T>(Task<T> task, string what)
+    {
+        Assert.True(await Task.WhenAny(task, Task.Delay(HangGuard)).ConfigureAwait(false) == task, $"hung: {what}");
+        return await task.ConfigureAwait(false);
+    }
+
+    /// <summary>Awaits <paramref name="task"/> under the hang guard.</summary>
+    public static async Task CompletedAsync(Task task, string what)
+    {
+        Assert.True(await Task.WhenAny(task, Task.Delay(HangGuard)).ConfigureAwait(false) == task, $"hung: {what}");
+        await task.ConfigureAwait(false);
+    }
+
     public static T Result<T>(Task<T> task, string what)
     {
         Assert.True(task.Wait(HangGuard), $"hung: {what}");

@@ -273,6 +273,12 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>Completes when the pump thread has stopped and freed the demuxer and decoder.</summary>
     internal Task PumpExited => _pump.Exited;
 
+    /// <summary>Test hook: see <see cref="PacketPump.IsIdle"/>.</summary>
+    internal bool IsPumpIdle => _pump.IsIdle;
+
+    /// <summary>Test hook: the samples the pump has queued for a played stream and not yet handed out.</summary>
+    internal int QueuedSamples(int streamIndex) => _pump.QueuedCount(streamIndex);
+
     /// <summary>Samples handed to Media Foundation so far (diagnostics and tests).</summary>
     internal int VideoSamplesServed => Volatile.Read(ref _videoSamplesServed);
 

@@ -130,6 +130,9 @@ internal sealed class PacketPump : IDisposable
     private int _started;
     private int _endReason = -1; // an EndReason, or -1; set before the streams end; -1 if Dispose cut the pump short or a seek reopened it
     private string? _endDetail;
+    private long _wakes;       // guarded by _gate: every pulse of the gate (see IsIdle)
+    private long _waitingFrom; // guarded by _gate: _wakes when the pump thread began its current wait
+    private bool _inWait;      // guarded by _gate: the pump thread is inside Monitor.Wait
 
     /// <summary>A seek for the pump thread to run. A phantom recovery keeps the generation (see the class notes).</summary>
     private sealed record PendingSeek(TimeSpan Target, bool Phantom);
@@ -189,6 +192,25 @@ internal sealed class PacketPump : IDisposable
     /// <summary>The current generation: bumped by every <see cref="SeekAsync"/>. See <see cref="PumpSample.Generation"/>.</summary>
     public int Generation => Volatile.Read(ref _generation);
 
+    /// <summary>
+    /// Test hook: the pump thread is waiting (for room in a queue, or parked at the end) and nothing has woken it since
+    /// it began. It then reads, queues and seeks nothing until a consumer, a seek or <see cref="Dispose"/> wakes it, so a
+    /// test can assert exact counts without waiting for "long enough". Not true while the pump is inside the reader.
+    /// </summary>
+    internal bool IsIdle
+    {
+        get
+        {
+            lock (_gate) return _inWait && _waitingFrom == _wakes;
+        }
+    }
+
+    /// <summary>Test hook: the samples queued for a selected stream (regular and overflow).</summary>
+    internal int QueuedCount(int streamIndex)
+    {
+        lock (_gate) return _lanes[streamIndex].Count;
+    }
+
     public void Start()
     {
         lock (_gate) ObjectDisposedException.ThrowIf(_stopping, this);
@@ -228,7 +250,7 @@ internal sealed class PacketPump : IDisposable
             _startWaiters.Add(start);
             // With the pending seek, under the pump's lock (protocol (a)): the pump takes both, or neither, in one step.
             _interrupt?.Invoke();
-            Monitor.PulseAll(_gate); // wakes the pump waiting for room or parked at the end
+            Wake(); // wakes the pump waiting for room or parked at the end
             waiters = TakeWaiters(); // so consumers of the old position find out (the rest wait again)
         }
         foreach (var w in waiters) w.TrySetResult();
@@ -258,14 +280,14 @@ internal sealed class PacketPump : IDisposable
                 if (lane.TryDequeue(ref _overflowBytes, out var sample))
                 {
                     if (_overflowBytes <= _overflowLimit) _softBudgetExceeded = false; // the episode is over
-                    Monitor.PulseAll(_gate); // room in this queue, budget back, or this queue now empty
+                    Wake(); // room in this queue, budget back, or this queue now empty
                     return new PumpRead(sample, Stale: false);
                 }
                 if (_ended || _stopping || lane.Ended) return default;
 
                 lane.Waiter ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 signal = lane.Waiter.Task;
-                Monitor.PulseAll(_gate); // this queue is empty with a consumer waiting: the pump may overflow another
+                Wake(); // this queue is empty with a consumer waiting: the pump may overflow another
             }
             await signal.ConfigureAwait(false);
         }
@@ -290,7 +312,7 @@ internal sealed class PacketPump : IDisposable
             waiters = TakeWaiters();
             starts = TakeStartWaiters();
             target = _latestTarget;
-            Monitor.PulseAll(_gate);
+            Wake();
         }
         foreach (var w in waiters) w.TrySetResult();
         foreach (var s in starts) s.TrySetResult(target);
@@ -310,7 +332,7 @@ internal sealed class PacketPump : IDisposable
                 int generation;
                 lock (_gate)
                 {
-                    while (!_stopping && _pending is null && _parked) Monitor.Wait(_gate);
+                    while (!_stopping && _pending is null && _parked) WaitForWake();
                     if (_stopping) return;
                     seek = _pending;
                     if (seek is not null) _clearInterrupt?.Invoke();
@@ -463,7 +485,7 @@ internal sealed class PacketPump : IDisposable
             Volatile.Write(ref _endDetail, null);
             Volatile.Write(ref _endReason, (int)EndReason.EndOfMedia);
             waiters = TakeWaiters();
-            Monitor.PulseAll(_gate);
+            Wake();
         }
         Log("end of stream"); // before the waiters see null
         foreach (var w in waiters) w.TrySetResult();
@@ -595,7 +617,7 @@ internal sealed class PacketPump : IDisposable
                         stall = DescribeStall(lane, sample);
                         break;
                     }
-                    Monitor.Wait(_gate);
+                    WaitForWake();
                 }
             }
 
@@ -722,9 +744,31 @@ internal sealed class PacketPump : IDisposable
         {
             _ended = true;
             waiters = TakeWaiters();
-            Monitor.PulseAll(_gate);
+            Wake();
         }
         foreach (var w in waiters) w.TrySetResult();
+    }
+
+    /// <summary>Wakes the pump thread if it is waiting on the gate. Called under the gate.</summary>
+    private void Wake()
+    {
+        _wakes++;
+        Monitor.PulseAll(_gate);
+    }
+
+    /// <summary>The pump thread's only wait on the gate, until <see cref="Wake"/>. Called under the gate.</summary>
+    private void WaitForWake()
+    {
+        _waitingFrom = _wakes;
+        _inWait = true;
+        try
+        {
+            Monitor.Wait(_gate);
+        }
+        finally
+        {
+            _inWait = false;
+        }
     }
 
     private List<TaskCompletionSource> TakeWaiters()
