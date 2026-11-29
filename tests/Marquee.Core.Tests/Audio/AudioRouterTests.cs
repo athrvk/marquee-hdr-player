@@ -1,0 +1,63 @@
+using Marquee.Core.Audio;
+using Marquee.Core.Demux;
+using Xunit.Abstractions;
+
+namespace Marquee.Core.Tests.Audio;
+
+public class AudioRouterTests(ITestOutputHelper output)
+{
+    static StreamInfo Audio(string codec, int channels = 6, int rate = 48000, long bitrate = 640_000) => new(
+        Index: 1, Kind: StreamKind.Audio, CodecName: codec, Language: null, Title: null,
+        IsDefault: true, IsForced: false, IsCommentary: false, IsHearingImpaired: false, IsVisualImpaired: false,
+        Channels: channels, ChannelLayoutMask: 0, SampleRate: rate, BitRate: bitrate, Profile: 0,
+        Width: 0, Height: 0, FrameRate: 0, ColorTransfer: 0, ColorPrimaries: 0, ColorSpace: 0, ColorRange: 0,
+        ExtraData: [], Dovi: null);
+
+    [Theory]
+    [InlineData("eac3", true, "Compressed")]
+    [InlineData("eac3", false, "DecodeToPcm")]
+    [InlineData("ac3", true, "Compressed")]
+    [InlineData("ac3", false, "DecodeToPcm")]
+    [InlineData("aac", false, "Compressed")]
+    [InlineData("mp3", false, "Compressed")]
+    [InlineData("truehd", true, "DecodeToPcm")]
+    [InlineData("dts", true, "DecodeToPcm")]
+    [InlineData("flac", true, "DecodeToPcm")]
+    [InlineData("opus", true, "DecodeToPcm")]
+    public void Routes_per_codec_matrix(string codec, bool dolby, string expected)
+    {
+        var route = AudioRouter.Decide(Audio(codec), dolby);
+        Assert.Equal(expected, route.GetType().Name);
+    }
+
+    [Fact]
+    public void Compressed_eac3_has_subtype_channels_rate_bitrate_only()
+    {
+        var route = Assert.IsType<AudioRoute.Compressed>(AudioRouter.Decide(Audio("eac3", 6, 48000, 768_000), true));
+        Assert.Equal("EAC3", route.Properties.Subtype);
+        Assert.Equal(6u, route.Properties.ChannelCount);
+        Assert.Equal(48000u, route.Properties.SampleRate);
+        Assert.Equal(768_000u, route.Properties.Bitrate);
+        // Nothing beyond what the spike sets: the bag holds exactly the attributes those four fields produce.
+        var reference = new Windows.Media.MediaProperties.AudioEncodingProperties
+        {
+            Subtype = "EAC3", ChannelCount = 6, SampleRate = 48000, Bitrate = 768_000,
+        };
+        Assert.Equal(reference.Properties.Keys.Order(), route.Properties.Properties.Keys.Order());
+    }
+
+    [Fact]
+    public void Unknown_bitrate_falls_back_to_default()
+    {
+        var route = Assert.IsType<AudioRoute.Compressed>(AudioRouter.Decide(Audio("ac3", bitrate: 0), true));
+        Assert.Equal("AC3", route.Properties.Subtype);
+        Assert.Equal(640_000u, route.Properties.Bitrate);
+    }
+
+    [Fact]
+    public async Task Probe_runs_without_throwing()
+    {
+        bool present = await DolbyDecoderProbe.IsPresentAsync();
+        output.WriteLine($"Dolby Digital Plus Decoder present: {present}");
+    }
+}
