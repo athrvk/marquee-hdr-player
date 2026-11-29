@@ -55,9 +55,18 @@ public class AudioRouterTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task Probe_runs_without_throwing()
+    public async Task Probe_agrees_with_unfiltered_codec_query()
     {
-        bool present = await DolbyDecoderProbe.IsPresentAsync();
-        output.WriteLine($"Dolby Digital Plus Decoder present: {present}");
+        var all = await new Windows.Media.Core.CodecQuery().FindAllAsync(
+            Windows.Media.Core.CodecKind.Audio, Windows.Media.Core.CodecCategory.Decoder, "");
+        Assert.NotEmpty(all);
+        bool installed = all.Any(c => c.DisplayName.Contains("Dolby Digital Plus Decoder", StringComparison.OrdinalIgnoreCase));
+
+        var errors = new List<string>();
+        bool present = await DolbyDecoderProbe.IsPresentAsync(errors.Add);
+        output.WriteLine($"Dolby Digital Plus Decoder present: {present} (unfiltered query says {installed}); errors: {errors.Count}");
+
+        Assert.Empty(errors);
+        if (installed) Assert.True(present);
     }
 }
