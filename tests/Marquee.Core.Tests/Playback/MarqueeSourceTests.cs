@@ -137,7 +137,7 @@ public class MarqueeSourceTests
         Assert.Equal("hevc", source.Video?.CodecName);
         Assert.Equal("eac3", source.Audio?.CodecName);
         Assert.Equal(1, source.Audio?.Index); // the default audio track
-        Assert.False(source.Mss.CanSeek);
+        Assert.True(source.Mss.CanSeek); // a file, with a known duration
         Assert.Equal(TimeSpan.FromSeconds(1), source.Mss.BufferTime);
 
         AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
@@ -168,7 +168,7 @@ public class MarqueeSourceTests
         {
             using var source = MarqueeSource.Open(new FileByteSource(path), env);
             var served = new ConcurrentQueue<(int Stream, TimeSpan Pts, TimeSpan? Dts)>();
-            source.SampleServed = (stream, pts, dts) => served.Enqueue((stream, pts, dts));
+            source.SampleServed = s => served.Enqueue((s.Stream, s.Timestamp, s.DecodeTimestamp));
 
             AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
 
@@ -414,6 +414,50 @@ public class MarqueeSourceTests
         Assert.True(marquee.PumpExited.Wait(TimeSpan.FromSeconds(5)), "pump thread did not exit");
         Assert.True(source.Disposed);
         marquee.Dispose(); // idempotent
+    }
+
+    [Fact]
+    public void Dts_policy_seeds_from_the_first_dts_holds_backward_ones_and_restarts_after_a_seek()
+    {
+        var logs = new List<string>();
+        var dts = new MarqueeSource.DtsPolicy(logs.Add);
+        static TimeSpan Ms(int ms) => TimeSpan.FromMilliseconds(ms);
+
+        Assert.Equal(Ms(-80), dts.Resolve(Ms(-80), Ms(0)));  // a negative first DTS is kept, not clamped to 0
+        Assert.Equal(Ms(-40), dts.Resolve(Ms(-40), Ms(120)));
+        Assert.Equal(Ms(-40), dts.Resolve(Ms(-60), Ms(40)));  // backwards: held
+        Assert.Equal(Ms(-40), dts.Resolve(Ms(-50), Ms(40)));
+        Assert.Single(logs, l => l.Contains("backwards", StringComparison.Ordinal)); // logged once
+        Assert.Equal(Ms(-40), dts.Resolve(null, Ms(80)));     // missing: repeated
+
+        dts.Reset(); // a seek: the next DTS is taken as it is, even though it is far below the last one
+        Assert.Equal(Ms(10_000), dts.Resolve(Ms(10_000), Ms(10_080)));
+        dts.Reset();
+        Assert.Equal(Ms(20_080), dts.Resolve(null, Ms(20_080))); // nothing to repeat yet: the presentation time
+        Assert.Equal(Ms(20_080), dts.Resolve(Ms(20_000), Ms(20_120)));
+
+        var none = new MarqueeSource.DtsPolicy(logs.Add);
+        Assert.Null(none.Resolve(null, Ms(0)));
+        none.Reset(); // whether the stream has decode times does not change with a seek
+        Assert.Null(none.Resolve(Ms(40), Ms(40)));
+    }
+
+    [Fact]
+    public void Pcm_trim_drops_the_frames_before_the_start()
+    {
+        // 1024 stereo float frames at 48 kHz from 1.0 s; trimmed to 1.01 s: 480 frames go.
+        var data = new byte[1024 * 2 * sizeof(float)];
+        for (int i = 0; i < data.Length; i++) data[i] = (byte)(i / 8);
+        var sample = new PumpSample(data, TimeSpan.FromSeconds(1), null, TimeSpan.FromTicks(1024 * TimeSpan.TicksPerSecond / 48000), true);
+
+        var trimmed = MarqueeSource.TrimPcm(sample, TimeSpan.FromSeconds(1.01), channels: 2, sampleRate: 48000)!;
+
+        Assert.Equal(544 * 8, trimmed.Data.Length);
+        Assert.Equal(data[480 * 8], trimmed.Data[0]);
+        Assert.Equal(TimeSpan.FromSeconds(1.01), trimmed.Timestamp);
+        Assert.Equal(TimeSpan.FromTicks(544 * TimeSpan.TicksPerSecond / 48000), trimmed.Duration);
+        Assert.Same(sample, MarqueeSource.TrimPcm(sample, TimeSpan.FromSeconds(0.5), 2, 48000)); // nothing before
+        Assert.Null(MarqueeSource.TrimPcm(sample, TimeSpan.FromSeconds(2), 2, 48000));           // nothing left
     }
 
     /// <summary>Passes reads through and records disposal.</summary>

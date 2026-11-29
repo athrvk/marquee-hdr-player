@@ -38,12 +38,14 @@ public class MarqueeSourceHealthTests
         var result = await MarqueeSourceTests.PlayAsync(source, MarqueeSourceTests.EndTimeout);
 
         MarqueeSourceTests.AssertPlayedToEnd(source, result);
-        await source.PumpExited.WaitAsync(Wait);
+        // A seekable source parks at the end (the user may seek back), so the pump is still there until Dispose.
+        Assert.False(source.PumpExited.IsCompleted, "the pump exited at the end of a seekable source");
         var single = Assert.Single(ended);
         Assert.Equal(EndReason.EndOfMedia, single.Reason);
         Assert.Null(single.Detail);
         Assert.Equal(EndReason.EndOfMedia, source.EndedWith);
         source.Dispose();
+        await source.PumpExited.WaitAsync(Wait);
         Assert.Single(ended); // disposing afterwards adds nothing
     }
 
@@ -97,7 +99,7 @@ public class MarqueeSourceHealthTests
     }
 
     [Fact]
-    public async Task Ended_is_raised_exactly_once()
+    public async Task Ended_is_raised_exactly_once_without_seeking()
     {
         int raised = 0;
         EndReason? reason = null;

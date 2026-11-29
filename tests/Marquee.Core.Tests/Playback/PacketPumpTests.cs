@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Marquee.Core.Demux;
+using Marquee.Core.IO;
 using Marquee.Core.Playback;
 
 namespace Marquee.Core.Tests.Playback;
@@ -486,29 +487,375 @@ public class PacketPumpTests
     }
 
     [Fact]
-    public async Task Reset_for_seek_reopens_ended_lanes_and_drops_queued_samples()
+    public async Task Seek_reopens_ended_lanes_and_drops_queued_and_held_samples()
     {
         var logs = new ConcurrentQueue<string>();
-        using var release = new ManualResetEventSlim();
         var packets = new[] { At(Audio, 0) }
             .Concat(Enumerable.Range(0, 20).Select(i => At(Video, i * 1000)))
-            .Append(At(Audio, 20_000)).Append(At(Video, 20_000)).Append(At(Video, 21_000));
-        var reader = new FakeReader(packets) { BlockAtEnd = release };
-        using var pump = new PacketPump(
-            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
+            .Append(At(Video, 20_000)).Append(At(Audio, 20_000)).Append(At(Video, 21_000)).ToList();
+        var reader = new TimelineReader(packets, Video) { BlockAt = 24 }; // no end of stream: nulls are lane ends
+        using var pump = SeekablePump(reader, [Passthrough(Video, 2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
         pump.Start();
 
         Assert.NotNull(await pump.ReadAsync(Audio).WaitAsync(Wait));
         Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait)); // ended at the 12 s video packet
-        Assert.True(WaitUntil(() => reader.Reads == 14, Wait));
+        Assert.True(WaitUntil(() => reader.Reads == 14, Wait));    // the 12 s packet is held in Push
 
-        pump.ResetForSeek();
+        Assert.Equal(TimeSpan.FromSeconds(20), await pump.SeekAsync(TimeSpan.FromSeconds(20)).WaitAsync(Wait));
 
-        // The old queue (video 0-11 s) is gone; the pump goes on from the packet it held, with a fresh budget, and
-        // audio is open again: its 20 s packet is delivered, not dropped as late.
+        // The old queue (video 0-11 s) is gone, and so is the packet the pump held (12 s): after a seek it is stale.
+        // Audio is open again: its 20 s packet is delivered, not dropped as late.
         Assert.Equal(TimeSpan.FromSeconds(20), (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
-        Assert.Equal(TimeSpan.FromSeconds(12), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        Assert.Equal(TimeSpan.FromSeconds(20), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        Assert.Equal(TimeSpan.FromSeconds(21), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
         Assert.Equal(0, Count(logs, "late"));
+    }
+
+    // ---- Seeking ----
+
+    /// <summary>
+    /// A demuxer stand-in over a fixed packet list in file order. Seek goes back to the last keyframe of the video
+    /// stream at or before the target (or, with no video stream, to the last packet at a multiple of
+    /// <see cref="AudioCueEvery"/>, like sparse Matroska cues). Reads can be made to block at an index (a stall) until
+    /// <see cref="Release"/> or an interrupt; interrupts are sticky like <c>ReadAheadSource</c>'s, and after one the
+    /// reader throws until a Seek, like <c>MediaDemuxer</c>'s must-seek guard.
+    /// </summary>
+    internal sealed class TimelineReader(IReadOnlyList<DemuxPacket> packets, int? videoStream)
+    {
+        private readonly object _gate = new();
+        private int _next;
+        private int _reads;
+        private bool _interrupt;
+        private bool _mustSeek;
+        private bool _released;
+        private bool _blocked;
+        private readonly List<TimeSpan> _seeks = [];
+
+        public int? BlockAt { get; set; }
+        public int LandEarlyBy { get; init; }
+        public TimeSpan AudioCueEvery { get; init; } = TimeSpan.FromSeconds(5);
+        public int Reads { get { lock (_gate) return _reads; } }
+        public bool Blocked { get { lock (_gate) return _blocked; } }
+        public IReadOnlyList<TimeSpan> Seeks { get { lock (_gate) return [.. _seeks]; } }
+        public int Interrupts { get; private set; }
+
+        public bool TryRead(out DemuxPacket packet)
+        {
+            lock (_gate)
+            {
+                if (_mustSeek) throw new ReadInterruptedException();
+                while (true)
+                {
+                    if (_interrupt)
+                    {
+                        _interrupt = false;
+                        _mustSeek = true;
+                        _blocked = false;
+                        throw new ReadInterruptedException();
+                    }
+                    if (_next == BlockAt && !_released)
+                    {
+                        _blocked = true;
+                        Monitor.Wait(_gate);
+                        continue;
+                    }
+                    break;
+                }
+                _blocked = false;
+                if (_next >= packets.Count)
+                {
+                    packet = null!;
+                    return false;
+                }
+                packet = packets[_next++];
+                _reads++;
+                return true;
+            }
+        }
+
+        public void Seek(TimeSpan target)
+        {
+            lock (_gate)
+            {
+                _seeks.Add(target);
+                int index = 0;
+                for (int i = 0; i < packets.Count; i++)
+                {
+                    var p = packets[i];
+                    bool cue = videoStream is { } v
+                        ? p.StreamIndex == v && p.IsKeyframe
+                        : p.Timestamp.Ticks % AudioCueEvery.Ticks == 0;
+                    if (cue && p.Timestamp <= target) index = i;
+                }
+                _next = Math.Max(0, index - LandEarlyBy);
+                _mustSeek = false;
+            }
+        }
+
+        public void Interrupt()
+        {
+            lock (_gate)
+            {
+                Interrupts++;
+                _interrupt = true;
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        public void ClearInterrupt()
+        {
+            lock (_gate) _interrupt = false;
+        }
+
+        public void Release()
+        {
+            lock (_gate)
+            {
+                _released = true;
+                Monitor.PulseAll(_gate);
+            }
+        }
+    }
+
+    private static PacketPump SeekablePump(
+        TimelineReader reader, IReadOnlyList<PumpStream> streams, long overflowLimitBytes = PacketPump.DefaultOverflowLimitBytes,
+        Action<string>? log = null, Action<EndReason, string?>? onEnded = null) =>
+        new(reader.TryRead, streams, overflowLimitBytes, Math.Max(overflowLimitBytes, PacketPump.DefaultOverflowCeilingBytes),
+            log: log, onEnded: onEnded, seek: reader.Seek, interrupt: reader.Interrupt, clearInterrupt: reader.ClearInterrupt);
+
+    /// <summary>A packet at <paramref name="ms"/> with a duration and keyframe flag.</summary>
+    private static DemuxPacket Frame(int stream, int ms, int durationMs, bool keyframe, int size = 100) =>
+        new(stream, new byte[size], TimeSpan.FromMilliseconds(ms), null, TimeSpan.FromMilliseconds(durationMs), keyframe);
+
+    /// <summary>Video every 0.5 s (a keyframe every 2 s) interleaved with audio every 0.25 s, for <paramref name="seconds"/>.</summary>
+    private static List<DemuxPacket> Interleaved(int seconds)
+    {
+        var packets = new List<DemuxPacket>();
+        for (int ms = 0; ms < seconds * 1000; ms += 250)
+        {
+            if (ms % 500 == 0) packets.Add(Frame(Video, ms, 500, keyframe: ms % 2000 == 0));
+            packets.Add(Frame(Audio, ms, 250, keyframe: true));
+        }
+        return packets;
+    }
+
+    private static PumpStream VideoLane(int capacity) => Passthrough(Video, capacity) with { IsVideo = true };
+
+    [Fact]
+    public async Task Seek_while_pump_blocked_in_read_completes_promptly()
+    {
+        var logs = new ConcurrentQueue<string>();
+        var reader = new TimelineReader(Interleaved(60), Video) { BlockAt = 30 }; // stalls for good at 10 s
+        using var pump = SeekablePump(reader, [VideoLane(100), Passthrough(Audio, 100)], log: logs.Enqueue);
+        pump.Start();
+        Assert.True(WaitUntil(() => reader.Blocked, Wait), "the reader never blocked");
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var actual = await pump.SeekAsync(TimeSpan.FromSeconds(31)).WaitAsync(Wait);
+        watch.Stop();
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), $"the seek took {watch.Elapsed}");
+        Assert.Equal(TimeSpan.FromSeconds(30), actual); // the keyframe at or before 31 s
+        Assert.Equal([TimeSpan.FromSeconds(31)], reader.Seeks);
+        var first = await pump.ReadAsync(Video).WaitAsync(Wait);
+        Assert.True(first!.IsKeyframe);
+        Assert.Equal(TimeSpan.FromSeconds(30), first.Timestamp);
+        Assert.Null(pump.EndedWith); // the interrupt is not a failure
+        Assert.DoesNotContain(logs, l => l.Contains("failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Samples_from_before_a_seek_are_never_served()
+    {
+        // Audio converts each packet into 4 samples (as PCM does), so with small queues the pump blocks partway
+        // through one packet's samples: both the sample it holds and the rest of that packet's must be dropped.
+        var packets = Interleaved(60);
+        var reader = new TimelineReader(packets, Video);
+        var audio = new PumpStream(Audio, 10, p => Enumerable.Range(0, 4).Select(i => new PumpSample(
+            new byte[10], p.Timestamp + TimeSpan.FromMilliseconds(i * 62.5), null, TimeSpan.FromMilliseconds(62.5), true)));
+        using var pump = SeekablePump(reader, [VideoLane(3), audio], overflowLimitBytes: 0);
+        pump.Start();
+
+        var old = await pump.ReadAsync(Video).WaitAsync(Wait);
+        Assert.True(WaitUntil(() => reader.Reads >= 5, Wait));
+        Thread.Sleep(100); // the pump is now blocked in Push
+        Assert.Equal(pump.Generation, old!.Generation);
+
+        var actual = await pump.SeekAsync(TimeSpan.FromSeconds(41)).WaitAsync(Wait);
+        Assert.Equal(TimeSpan.FromSeconds(40), actual);
+        Assert.NotEqual(pump.Generation, old.Generation); // a consumer holding it can tell it is stale
+
+        var video = new List<PumpSample>();
+        var audioSamples = new List<PumpSample>();
+        for (int i = 0; i < 20; i++)
+        {
+            video.Add((await pump.ReadAsync(Video).WaitAsync(Wait))!);
+            audioSamples.Add((await pump.ReadAsync(Audio).WaitAsync(Wait))!);
+        }
+        Assert.True(video[0].IsKeyframe);
+        Assert.Equal(actual, video[0].Timestamp);
+        Assert.All(video, s => Assert.True(s.Timestamp >= actual, $"video sample at {s.Timestamp} from before the seek"));
+        Assert.All(audioSamples, s => Assert.True(s.Timestamp + s.Duration > actual, $"audio sample at {s.Timestamp} ends before the start"));
+        Assert.All(video.Concat(audioSamples), s => Assert.Equal(pump.Generation, s.Generation));
+        Assert.Equal(actual, audioSamples[0].Timestamp); // nothing lost after the start either
+    }
+
+    [Fact]
+    public async Task Seek_drops_video_before_the_first_keyframe_and_audio_that_ends_before_it()
+    {
+        // Audio is muxed 1 s behind the video in file order, and the reader lands 3 packets early (mid-GOP, as some
+        // demuxers do): after the seek come a non-keyframe, audio from before the keyframe, then the keyframe.
+        var packets = new List<DemuxPacket>();
+        for (int ms = 0; ms < 30_000; ms += 250)
+        {
+            if (ms % 500 == 0) packets.Add(Frame(Video, ms, 500, keyframe: ms % 2000 == 0));
+            if (ms >= 1000) packets.Add(Frame(Audio, ms - 1000, 250, keyframe: true));
+        }
+        var reader = new TimelineReader(packets, Video) { LandEarlyBy = 3 };
+        using var pump = SeekablePump(reader, [VideoLane(100), Passthrough(Audio, 200)]);
+        pump.Start();
+        Assert.True(WaitUntil(() => reader.Reads > 100, Wait));
+
+        var actual = await pump.SeekAsync(TimeSpan.FromSeconds(9)).WaitAsync(Wait);
+
+        Assert.Equal(TimeSpan.FromSeconds(8), actual);
+        var firstVideo = (await pump.ReadAsync(Video).WaitAsync(Wait))!;
+        Assert.True(firstVideo.IsKeyframe);
+        Assert.Equal(actual, firstVideo.Timestamp);
+        var firstAudio = (await pump.ReadAsync(Audio).WaitAsync(Wait))!;
+        Assert.Equal(actual, firstAudio.Timestamp); // 6.5-7.75 s, held until the start was known, then dropped
+    }
+
+    [Fact]
+    public async Task Straddling_audio_is_trimmed_to_the_start()
+    {
+        // Audio packets of 0.3 s: the one at 7.8 s straddles the 8 s start and is trimmed (as PCM is), not dropped.
+        var packets = new List<DemuxPacket>();
+        for (int ms = 0; ms < 30_000; ms += 100)
+        {
+            if (ms % 500 == 0) packets.Add(Frame(Video, ms, 500, keyframe: ms % 2000 == 0));
+            if (ms >= 1000 && (ms - 1000) % 300 == 0) packets.Add(Frame(Audio, ms - 1000, 300, keyframe: true)); // 1 s behind
+        }
+        var reader = new TimelineReader(packets, Video);
+        var audio = Passthrough(Audio, 200) with
+        {
+            TrimStart = (s, start) => s with { Timestamp = start, Duration = s.Timestamp + s.Duration - start, Data = new byte[1] },
+        };
+        using var pump = SeekablePump(reader, [VideoLane(100), audio]);
+        pump.Start();
+
+        var actual = await pump.SeekAsync(TimeSpan.FromSeconds(9)).WaitAsync(Wait);
+
+        Assert.Equal(TimeSpan.FromSeconds(8), actual);
+        var first = (await pump.ReadAsync(Audio).WaitAsync(Wait))!;
+        Assert.Equal(TimeSpan.FromSeconds(8), first.Timestamp);
+        Assert.Equal(TimeSpan.FromMilliseconds(100), first.Duration);
+        Assert.Equal(TimeSpan.FromMilliseconds(8100), (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
+    }
+
+    [Fact]
+    public async Task Audio_only_seek_starts_at_the_target_not_the_sparse_cue()
+    {
+        // Cues only every 5 s (as an audio-only Matroska file has): the reader goes back to 0 for a 4.1 s target.
+        var packets = Enumerable.Range(0, 32).Select(i => Frame(Audio, i * 250, 250, keyframe: true)).ToList();
+        var reader = new TimelineReader(packets, videoStream: null);
+        using var pump = SeekablePump(reader, [Passthrough(Audio, 100)]);
+        pump.Start();
+
+        var actual = await pump.SeekAsync(TimeSpan.FromSeconds(4.1)).WaitAsync(Wait);
+
+        Assert.Equal(TimeSpan.FromSeconds(4), actual); // the packet that straddles the target
+        Assert.Equal(TimeSpan.FromSeconds(4.1), Assert.Single(reader.Seeks));
+        Assert.Equal(actual, (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
+    }
+
+    [Fact]
+    public async Task End_of_media_parks_the_pump_and_a_later_seek_plays_on()
+    {
+        var ended = new ConcurrentQueue<EndReason>();
+        var reader = new TimelineReader(Interleaved(10), Video);
+        // Small queues: after the seek the pump can't reach the end again before the video is read.
+        using var pump = SeekablePump(reader, [VideoLane(2), Passthrough(Audio, 100)], onEnded: (r, _) => ended.Enqueue(r));
+        pump.Start();
+
+        int videoCount = 0;
+        while (await pump.ReadAsync(Video).WaitAsync(Wait) is not null) videoCount++;
+        Assert.Equal(20, videoCount);
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+        Assert.Single(ended);
+        Assert.False(pump.Exited.Wait(200), "a seekable pump must park at the end, not exit");
+
+        var seek = pump.SeekAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(pump.EndedWith); // the seek cleared it
+        Assert.Equal(TimeSpan.FromSeconds(4), await seek.WaitAsync(Wait));
+        Assert.Equal(TimeSpan.FromSeconds(4), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        while (await pump.ReadAsync(Video).WaitAsync(Wait) is not null) { }
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+        Assert.True(WaitUntil(() => ended.Count == 2, Wait), "Ended is raised once per run to the end");
+    }
+
+    [Fact]
+    public async Task Phantom_interrupt_reseeks_to_the_resume_point_without_duplicates()
+    {
+        // An interrupt with no seek behind it must not end playback or repeat samples: the pump seeks back to the
+        // last video packet it handed on and resumes right after it.
+        var logs = new ConcurrentQueue<string>();
+        var packets = Interleaved(20);
+        var reader = new TimelineReader(packets, Video) { BlockAt = 25 };
+        using var pump = SeekablePump(reader, [VideoLane(100), Passthrough(Audio, 100)], log: logs.Enqueue);
+        pump.Start();
+        Assert.True(WaitUntil(() => reader.Blocked, Wait));
+
+        reader.Interrupt(); // nobody asked for a seek
+        Assert.True(WaitUntil(() => reader.Seeks.Count == 1 && reader.Blocked, Wait), "the pump did not re-seek");
+        reader.Release();
+
+        var video = new List<TimeSpan>();
+        var audio = new List<TimeSpan>();
+        while (await pump.ReadAsync(Video).WaitAsync(Wait) is { } v) video.Add(v.Timestamp);
+        while (await pump.ReadAsync(Audio).WaitAsync(Wait) is { } a) audio.Add(a.Timestamp);
+
+        Assert.Equal(packets.Where(p => p.StreamIndex == Video).Select(p => p.Timestamp), video);
+        Assert.Equal(packets.Where(p => p.StreamIndex == Audio).Select(p => p.Timestamp), audio);
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+        Assert.Contains(logs, l => l.Contains("no seek pending", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_newer_seek_supersedes_one_still_waiting_for_its_start()
+    {
+        var reader = new TimelineReader(Interleaved(60), Video);
+        using var pump = SeekablePump(reader, [VideoLane(100), Passthrough(Audio, 100)]);
+        // Not started yet: both seeks are pending when the pump thread begins, and both callers get the newer start.
+        var first = pump.SeekAsync(TimeSpan.FromSeconds(11));
+        var second = pump.SeekAsync(TimeSpan.FromSeconds(23));
+        pump.Start();
+
+        Assert.Equal(TimeSpan.FromSeconds(22), await second.WaitAsync(Wait));
+        Assert.Equal(TimeSpan.FromSeconds(22), await first.WaitAsync(Wait));
+        Assert.Equal(TimeSpan.FromSeconds(22), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+    }
+
+    [Fact]
+    public async Task Seek_after_dispose_or_failure_completes_with_the_target()
+    {
+        var reader = new FakeReader([Packet(Video, 0)]) { FailAtEnd = new InvalidOperationException("boom") };
+        using var pump = new PacketPump(reader.TryRead, [Passthrough(Video, 10)], seek: _ => { });
+        pump.Start();
+        await pump.Exited.WaitAsync(Wait);
+        Assert.Equal(EndReason.SourceFailed, pump.EndedWith);
+
+        Assert.Equal(TimeSpan.FromSeconds(3), await pump.SeekAsync(TimeSpan.FromSeconds(3)).WaitAsync(Wait));
+        Assert.Equal(EndReason.SourceFailed, pump.EndedWith); // terminal: a seek does not revive it
+
+        var blocked = new TimelineReader(Interleaved(10), Video) { BlockAt = 3 };
+        var other = SeekablePump(blocked, [VideoLane(10)]);
+        other.Start();
+        Assert.True(WaitUntil(() => blocked.Blocked, Wait));
+        var pending = other.SeekAsync(TimeSpan.FromSeconds(100)); // completes whether or not the start was found first
+        other.Dispose();
+        blocked.Release();
+        await pending.WaitAsync(Wait); // never hangs
     }
 
     [Fact]

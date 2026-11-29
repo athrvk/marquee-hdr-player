@@ -78,6 +78,18 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
 
     public int RequestCount => RangeStarts.Count;
 
+    /// <summary>When the <see cref="PauseAt"/> pause ends (<see cref="Environment.TickCount64"/>), or null before it began.</summary>
+    public long? PauseEndsAt
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _pauseTriggered ? _pauseUntilMs : null;
+            }
+        }
+    }
+
     /// <summary>
     /// How many times a request has started hanging for good (headers never sent, or a body stalled), counted just
     /// before it waits: a deterministic "the client is now blocked on the server" signal.

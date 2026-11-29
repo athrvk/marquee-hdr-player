@@ -11,14 +11,33 @@ internal delegate bool PacketReader(out DemuxPacket packet);
 internal sealed record PumpSample(byte[] Data, TimeSpan Timestamp, TimeSpan? DecodeTimestamp, TimeSpan Duration, bool IsKeyframe)
 {
     public static PumpSample From(DemuxPacket p) => new(p.Data, p.Timestamp, p.DecodeTimestamp, p.Duration, p.IsKeyframe);
+
+    /// <summary>
+    /// The pump generation it was queued in (set by the pump). A consumer compares it with
+    /// <see cref="PacketPump.Generation"/> right before serving: a sample from before a seek must never be served.
+    /// </summary>
+    public int Generation { get; init; }
 }
+
+/// <summary>A read for a consumer of one generation: a sample, null at the end, or stale (a seek moved on).</summary>
+internal readonly record struct PumpRead(PumpSample? Sample, bool Stale);
 
 /// <summary>
 /// A selected stream: its queue capacity (in samples) and the conversion from a demuxed packet to the samples
 /// Windows gets. The conversion runs on the pump thread; an <see cref="InvalidDataException"/> from it skips
 /// that packet only.
 /// </summary>
-internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEnumerable<PumpSample>> Convert);
+internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEnumerable<PumpSample>> Convert)
+{
+    /// <summary>The video stream: its first keyframe after a seek is the actual start (see <see cref="SeekGate"/>).</summary>
+    public bool IsVideo { get; init; }
+
+    /// <summary>
+    /// Cuts a sample that straddles a seek's start so it begins there (PCM can be; null for compressed audio, which is
+    /// then kept whole). Returns null to drop it. Runs on the pump thread.
+    /// </summary>
+    public Func<PumpSample, TimeSpan, PumpSample?>? TrimStart { get; init; }
+}
 
 /// <summary>
 /// Runs the packet reader on a dedicated thread and fills one bounded queue per selected stream; consumers take
@@ -54,6 +73,19 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// null once the queued samples are taken (Dispose drops them at once). <c>onExit</c> runs on the pump thread when
 /// it stops, after the last reader call, so it is where the reader's native state is freed.
 /// </para>
+/// <para>
+/// Seeking (when a <c>seek</c> callback is given): <see cref="SeekAsync"/> starts a new generation at once (queues
+/// emptied, lanes and the end reopened), records the pending seek and calls <c>interrupt</c>, all under the pump's
+/// lock; a read blocked behind a stall then throws <see cref="ReadInterruptedException"/>, which the pump catches.
+/// The pump thread takes the pending seek and calls <c>clearInterrupt</c> under that same lock (lock order: the pump's,
+/// then the source's), runs the callback (demuxer seek, decoder flush) and keeps the seek pending until a callback
+/// succeeds. A held sample, a packet's remaining samples and a packet whose timestamps were recorded are all checked
+/// against the generation before they are queued, so nothing from before a seek is ever queued after it, and every
+/// queued sample carries its generation. <see cref="SeekGate"/> decides the actual start and keeps audio in sync. An
+/// interrupted read with no seek pending (a phantom) is recovered by re-seeking to the resume point, without a new
+/// generation. At the end of the media a seekable pump parks instead of exiting, so a later seek can play on:
+/// <c>onEnded</c>(EndOfMedia) is raised once per run to the end. A failure stays terminal: the pump exits.
+/// </para>
 /// </summary>
 internal sealed class PacketPump : IDisposable
 {
@@ -74,21 +106,43 @@ internal sealed class PacketPump : IDisposable
     private readonly Action<string>? _log;
     private readonly Action? _onExit;
     private readonly Action<EndReason, string?>? _onEnded;
+    private readonly Action<TimeSpan>? _seek;
+    private readonly Action? _interrupt;
+    private readonly Action? _clearInterrupt;
+    private readonly SeekGate _seekGate; // pump thread only
     private readonly Thread _thread;
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _gate = new();
 
     private long _overflowBytes; // guarded by _gate
-    private bool _ended;         // guarded by _gate: EOF or failure, no more samples will be added
+    private bool _ended;         // guarded by _gate: EOF or failure, no more samples will be added (until a seek)
     private bool _stopping;      // guarded by _gate: disposed
-    // Guarded by _gate; for the per-stream end, and (with each lane's Reset) what a seek must reset.
+    private bool _terminated;    // guarded by _gate: the pump thread has stopped for good
+    private bool _parked;        // guarded by _gate: at the end of the media, waiting for a seek
+    // Guarded by _gate; for the per-stream end, and (with each lane's Reset) what a seek resets.
     private TimeSpan? _firstTimestamp; // the first packet timestamp of any selected lane
     private TimeSpan? _demuxPosition;  // the newest packet timestamp of any selected lane
     private bool _softBudgetExceeded;  // in a soft-budget episode: overflow past the budget, logged once
+    private int _generation;           // written under _gate; bumped by each SeekAsync
+    private PendingSeek? _pending;     // guarded by _gate: kept until a demuxer seek for it succeeds
+    private TimeSpan _latestTarget;    // guarded by _gate: the newest SeekAsync target
+    private readonly List<TaskCompletionSource<TimeSpan>> _startWaiters = []; // guarded by _gate
     private int _started;
-    private int _endReason = -1; // an EndReason, or -1; set once, before the streams end; stays null if Dispose cut the pump short
+    private int _endReason = -1; // an EndReason, or -1; set before the streams end; -1 if Dispose cut the pump short or a seek reopened it
     private string? _endDetail;
 
+    /// <summary>A seek for the pump thread to run. A phantom recovery keeps the generation (see the class notes).</summary>
+    private sealed record PendingSeek(TimeSpan Target, bool Phantom);
+
+    private enum PushResult { Added, Stale, Stopped }
+
+    /// <param name="seek">
+    /// Runs on the pump thread for each seek: the demuxer seek (backward to a keyframe), then decoder flushes. A
+    /// <see cref="ReadInterruptedException"/> from it is retried; any other exception fails the pump. Without it the
+    /// pump can't seek and exits at the end of the stream.
+    /// </param>
+    /// <param name="interrupt">Wakes a blocked reader call (the byte source's <c>InterruptRead</c>); called under the pump's lock.</param>
+    /// <param name="clearInterrupt">Drops a kept interrupt (the source's <c>ClearInterrupt</c>); called on the pump thread under the pump's lock.</param>
     public PacketPump(
         PacketReader reader,
         IReadOnlyList<PumpStream> streams,
@@ -96,7 +150,10 @@ internal sealed class PacketPump : IDisposable
         long overflowCeilingBytes = DefaultOverflowCeilingBytes,
         Action<string>? log = null,
         Action? onExit = null,
-        Action<EndReason, string?>? onEnded = null)
+        Action<EndReason, string?>? onEnded = null,
+        Action<TimeSpan>? seek = null,
+        Action? interrupt = null,
+        Action? clearInterrupt = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(streams);
@@ -109,6 +166,10 @@ internal sealed class PacketPump : IDisposable
         _log = log;
         _onExit = onExit;
         _onEnded = onEnded;
+        _seek = seek;
+        _interrupt = interrupt;
+        _clearInterrupt = clearInterrupt;
+        _seekGate = new SeekGate(streams, Log);
         _thread = new Thread(Run) { IsBackground = true, Name = "Marquee packet pump" };
     }
 
@@ -116,32 +177,17 @@ internal sealed class PacketPump : IDisposable
     public Task Exited => _exited.Task;
 
     /// <summary>
-    /// How the pump ended on its own: end of stream or the reader failing. Null while running, and for good if
-    /// <see cref="Dispose"/> stopped it first. Set before the streams end, so a consumer that gets a null sample can read it.
+    /// How the pump ended on its own: end of stream or the reader failing. Null while running, after a seek reopened
+    /// it, and for good if <see cref="Dispose"/> stopped it first. Set before the streams end, so a consumer that gets a
+    /// null sample can read it.
     /// </summary>
     public EndReason? EndedWith => Volatile.Read(ref _endReason) is var r and >= 0 ? (EndReason)r : null;
 
     /// <summary>For <see cref="EndReason.SourceFailed"/>, why; else null.</summary>
     public string? EndDetail => Volatile.Read(ref _endDetail);
 
-    /// <summary>
-    /// Returns the queues and the per-stream end state to how they were at opening, for a seek: drops every queued
-    /// sample, zeroes the overflow, ends the soft-budget episode, forgets the timestamps and opens every ended lane
-    /// again. Waiting consumers stay waiting (for the samples after the seek). It does not touch a sample the pump
-    /// thread is holding in <see cref="Push"/>, nor the end of the whole pump: the seek itself must deal with those.
-    /// </summary>
-    internal void ResetForSeek()
-    {
-        lock (_gate)
-        {
-            foreach (var lane in _lanes.Values) lane.Reset();
-            _overflowBytes = 0;
-            _softBudgetExceeded = false;
-            _firstTimestamp = null;
-            _demuxPosition = null;
-            Monitor.PulseAll(_gate); // a pump waiting for room has it now
-        }
-    }
+    /// <summary>The current generation: bumped by every <see cref="SeekAsync"/>. See <see cref="PumpSample.Generation"/>.</summary>
+    public int Generation => Volatile.Read(ref _generation);
 
     public void Start()
     {
@@ -150,8 +196,55 @@ internal sealed class PacketPump : IDisposable
         _thread.Start();
     }
 
+    /// <summary>
+    /// Seeks to <paramref name="target"/> (in the stream's timestamps) and returns the actual start: the timestamp of
+    /// the first video keyframe after the demuxer's backward seek, or, without video, of the first audio sample that
+    /// does not end at or before the target. From the moment this is called nothing queued before it is handed out
+    /// (see the class notes); consumers reading for an older generation get <see cref="PumpRead.Stale"/>, the others
+    /// (also those already waiting) get the samples after the seek. A newer seek before the
+    /// start is known supersedes this one, and both tasks get the newer start. The task never faults: if the pump
+    /// stops first (Dispose, a failure) or the media ends before a start shows, it completes with the target.
+    /// </summary>
+    public Task<TimeSpan> SeekAsync(TimeSpan target)
+    {
+        if (_seek is null) throw new NotSupportedException("this pump has no seek callback");
+        var start = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+        List<TaskCompletionSource> waiters;
+        lock (_gate)
+        {
+            if (_stopping || _terminated) return Task.FromResult(target);
+            Volatile.Write(ref _generation, _generation + 1);
+            foreach (var lane in _lanes.Values) lane.Reset();
+            _overflowBytes = 0;
+            _softBudgetExceeded = false;
+            _firstTimestamp = null;
+            _demuxPosition = null;
+            _ended = false;
+            _parked = false;
+            Volatile.Write(ref _endReason, -1);
+            Volatile.Write(ref _endDetail, null);
+            _latestTarget = target;
+            _pending = new PendingSeek(target, Phantom: false);
+            _startWaiters.Add(start);
+            // With the pending seek, under the pump's lock (protocol (a)): the pump takes both, or neither, in one step.
+            _interrupt?.Invoke();
+            Monitor.PulseAll(_gate); // wakes the pump waiting for room or parked at the end
+            waiters = TakeWaiters(); // so consumers of the old position find out (the rest wait again)
+        }
+        foreach (var w in waiters) w.TrySetResult();
+        return start.Task;
+    }
+
     /// <summary>The next sample of a selected stream, or null when the stream has ended, failed or the pump is disposed.</summary>
-    public async Task<PumpSample?> ReadAsync(int streamIndex)
+    public async Task<PumpSample?> ReadAsync(int streamIndex) => (await ReadAsync(streamIndex, generation: null).ConfigureAwait(false)).Sample;
+
+    /// <summary>
+    /// The next sample of a selected stream for a consumer that belongs to <paramref name="generation"/>: once a seek
+    /// has moved the pump past it, the result is <see cref="PumpRead.Stale"/> without taking a sample (it is left for
+    /// the consumers of the new position), also for a consumer already waiting when the seek comes. Null generation:
+    /// any.
+    /// </summary>
+    public async Task<PumpRead> ReadAsync(int streamIndex, int? generation)
     {
         if (!_lanes.TryGetValue(streamIndex, out var lane))
             throw new ArgumentOutOfRangeException(nameof(streamIndex), streamIndex, "not a selected stream");
@@ -161,13 +254,14 @@ internal sealed class PacketPump : IDisposable
             Task signal;
             lock (_gate)
             {
+                if (generation is { } g && g != _generation) return new PumpRead(null, Stale: true);
                 if (lane.TryDequeue(ref _overflowBytes, out var sample))
                 {
                     if (_overflowBytes <= _overflowLimit) _softBudgetExceeded = false; // the episode is over
                     Monitor.PulseAll(_gate); // room in this queue, budget back, or this queue now empty
-                    return sample;
+                    return new PumpRead(sample, Stale: false);
                 }
-                if (_ended || _stopping || lane.Ended) return null;
+                if (_ended || _stopping || lane.Ended) return default;
 
                 lane.Waiter ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 signal = lane.Waiter.Task;
@@ -178,12 +272,15 @@ internal sealed class PacketPump : IDisposable
     }
 
     /// <summary>
-    /// Stops the pump: wakes it if it is waiting for room and ends every stream. A reader call in progress is not
-    /// interrupted (dispose the byte source for that); the thread exits when it returns.
+    /// Stops the pump: wakes it if it is waiting for room or parked, ends every stream and completes pending seeks with
+    /// their target. A reader call in progress is not interrupted (dispose the byte source for that); the thread exits
+    /// when it returns.
     /// </summary>
     public void Dispose()
     {
         List<TaskCompletionSource> waiters;
+        List<TaskCompletionSource<TimeSpan>> starts;
+        TimeSpan target;
         lock (_gate)
         {
             if (_stopping) return;
@@ -191,9 +288,12 @@ internal sealed class PacketPump : IDisposable
             foreach (var lane in _lanes.Values) lane.Clear();
             _overflowBytes = 0;
             waiters = TakeWaiters();
+            starts = TakeStartWaiters();
+            target = _latestTarget;
             Monitor.PulseAll(_gate);
         }
         foreach (var w in waiters) w.TrySetResult();
+        foreach (var s in starts) s.TrySetResult(target);
         if (Volatile.Read(ref _started) == 0) Exit();
     }
 
@@ -203,18 +303,47 @@ internal sealed class PacketPump : IDisposable
         string? detail = null;
         try
         {
-            while (!IsStopping())
+            while (true)
             {
-                if (!_reader(out var packet))
+                // Take a pending seek together with clearing its interrupt, or park at the end until one comes.
+                PendingSeek? seek;
+                int generation;
+                lock (_gate)
                 {
-                    Log("end of stream");
-                    reason = EndReason.EndOfMedia;
-                    break;
+                    while (!_stopping && _pending is null && _parked) Monitor.Wait(_gate);
+                    if (_stopping) return;
+                    seek = _pending;
+                    if (seek is not null) _clearInterrupt?.Invoke();
+                    generation = _generation;
                 }
-                if (!_lanes.TryGetValue(packet.StreamIndex, out var lane)) continue; // not selected
-                if (!Arrived(lane, packet)) continue; // a late packet for an ended lane: dropped
+                if (seek is not null && !RunSeek(seek, generation)) continue;
 
-                IEnumerable<PumpSample> samples;
+                DemuxPacket packet;
+                try
+                {
+                    if (!_reader(out packet))
+                    {
+                        if (_seek is null)
+                        {
+                            Log("end of stream");
+                            reason = EndReason.EndOfMedia;
+                            return;
+                        }
+                        if (ParkAtEnd(generation) == PushResult.Stopped) return;
+                        continue;
+                    }
+                }
+                catch (ReadInterruptedException)
+                {
+                    OnInterrupted();
+                    continue;
+                }
+
+                if (!_lanes.TryGetValue(packet.StreamIndex, out var lane)) continue; // not selected
+                if (!_seekGate.Admit(lane.Stream, packet)) continue;
+                if (!Arrived(lane, packet, generation)) continue; // stale, or a late packet for an ended lane: dropped
+
+                List<PumpSample> samples;
                 try
                 {
                     samples = lane.Stream.Convert(packet).ToList();
@@ -225,8 +354,10 @@ internal sealed class PacketPump : IDisposable
                     continue;
                 }
 
-                foreach (var sample in samples)
-                    if (!Push(lane, sample)) return;
+                var ready = _seekGate.Accept(lane.Stream, packet, samples, out var start);
+                _seekGate.Handed(lane.Stream, packet);
+                if (start is { } actual) CompleteStart(actual, generation);
+                if (PushAll(ready, generation) == PushResult.Stopped) return;
             }
         }
         catch (Exception ex)
@@ -241,8 +372,11 @@ internal sealed class PacketPump : IDisposable
         finally
         {
             bool announce = false;
+            List<TaskCompletionSource<TimeSpan>> starts;
+            TimeSpan target;
             lock (_gate)
             {
+                _terminated = true;
                 // Disposed first is not an ending: nobody is listening. Otherwise record it before the streams end.
                 if (reason is not null && !_stopping)
                 {
@@ -250,8 +384,11 @@ internal sealed class PacketPump : IDisposable
                     Volatile.Write(ref _endReason, (int)reason.Value);
                     announce = true;
                 }
+                starts = TakeStartWaiters();
+                target = _latestTarget;
             }
 
+            foreach (var s in starts) s.TrySetResult(target);
             EndAll();
             if (announce) RaiseEnded(reason!.Value, detail); // outside the gate, and before onExit so Exited implies it
             Exit();
@@ -259,15 +396,121 @@ internal sealed class PacketPump : IDisposable
     }
 
     /// <summary>
-    /// Records a packet of a selected lane as soon as it is read, before its conversion (which may yield no samples):
-    /// the lane's last timestamp and the demux position. False when the lane has been ended: the packet is dropped,
-    /// and the first such drop per lane is logged.
+    /// Runs a seek's callback on the pump thread. False to go round again: the callback was interrupted (the seek stays
+    /// pending and is retried) or a newer seek replaced it meanwhile. Any other exception fails the pump.
     /// </summary>
-    private bool Arrived(Lane lane, DemuxPacket packet)
+    private bool RunSeek(PendingSeek seek, int generation)
+    {
+        try
+        {
+            _seek!(seek.Target);
+        }
+        catch (ReadInterruptedException)
+        {
+            return false; // still pending (or replaced by a newer one): taken again, its interrupt cleared again
+        }
+
+        lock (_gate)
+        {
+            if (ReferenceEquals(_pending, seek)) _pending = null;
+            if (generation != _generation) return false;
+        }
+        if (seek.Phantom) _seekGate.Recover();
+        else _seekGate.Begin(seek.Target);
+        return true;
+    }
+
+    /// <summary>
+    /// A read was interrupted. With a seek pending that is expected (it runs next); with none it is a phantom, which
+    /// must not end playback: the pump re-seeks to the resume point, since reading on without a seek would only throw
+    /// again (the demuxer's must-seek guard).
+    /// </summary>
+    private void OnInterrupted()
+    {
+        var resume = _seekGate.ResumePoint();
+        bool phantom;
+        lock (_gate)
+        {
+            phantom = _pending is null && !_stopping;
+            if (phantom) _pending = new PendingSeek(resume, Phantom: true);
+        }
+        if (phantom) Log($"a read was interrupted with no seek pending; re-seeking to {resume} to resume");
+    }
+
+    /// <summary>
+    /// End of the media on a seekable pump: fixes a start still unknown (at the seek's target), ends the streams,
+    /// records and announces the end, and parks (the loop then waits for a seek). Nothing ends if a seek came in first.
+    /// </summary>
+    private PushResult ParkAtEnd(int generation)
+    {
+        if (_seekGate.Awaiting)
+        {
+            var held = _seekGate.FixAtEnd(out var start);
+            CompleteStart(start, generation);
+            var pushed = PushAll(held, generation);
+            if (pushed != PushResult.Added) return pushed;
+        }
+
+        List<TaskCompletionSource> waiters;
+        lock (_gate)
+        {
+            if (_stopping) return PushResult.Stopped;
+            if (generation != _generation || _pending is not null) return PushResult.Stale; // a seek: not an end
+            _ended = true;
+            _parked = true;
+            Volatile.Write(ref _endDetail, null);
+            Volatile.Write(ref _endReason, (int)EndReason.EndOfMedia);
+            waiters = TakeWaiters();
+            Monitor.PulseAll(_gate);
+        }
+        Log("end of stream"); // before the waiters see null
+        foreach (var w in waiters) w.TrySetResult();
+        RaiseEnded(EndReason.EndOfMedia, null);
+        return PushResult.Added;
+    }
+
+    /// <summary>Completes the seeks waiting for this generation's start. Waiters of a newer generation stay waiting.</summary>
+    private void CompleteStart(TimeSpan start, int generation)
+    {
+        List<TaskCompletionSource<TimeSpan>> starts;
+        lock (_gate)
+        {
+            if (generation != _generation) return;
+            starts = TakeStartWaiters();
+        }
+        foreach (var s in starts) s.TrySetResult(start);
+    }
+
+    /// <summary>Takes the seeks waiting for a start. Called under the gate.</summary>
+    private List<TaskCompletionSource<TimeSpan>> TakeStartWaiters()
+    {
+        var starts = new List<TaskCompletionSource<TimeSpan>>(_startWaiters);
+        _startWaiters.Clear();
+        return starts;
+    }
+
+    /// <summary>Queues samples in order; stops at the first that is stale (a seek came in), or when stopping.</summary>
+    private PushResult PushAll(List<(PumpStream Stream, PumpSample Sample)> ready, int generation)
+    {
+        foreach (var (stream, sample) in ready)
+        {
+            var result = Push(_lanes[stream.Index], sample, generation);
+            if (result != PushResult.Added) return result;
+        }
+        return PushResult.Added;
+    }
+
+    /// <summary>
+    /// Records a packet of a selected lane as soon as it is read, before its conversion (which may yield no samples):
+    /// the lane's last timestamp and the demux position. False when the packet is from before a seek (nothing is
+    /// recorded) or the lane has been ended: the packet is dropped, and the first such drop per lane is logged.
+    /// </summary>
+    private bool Arrived(Lane lane, DemuxPacket packet, int generation)
     {
         var t = packet.Timestamp;
         lock (_gate)
         {
+            if (generation != _generation) return false;
             _firstTimestamp ??= t;
             if (_demuxPosition is not { } position || t > position) _demuxPosition = t;
             if (!lane.Ended)
@@ -284,20 +527,23 @@ internal sealed class PacketPump : IDisposable
     }
 
     /// <summary>
-    /// Adds a sample, waiting while its queue is full unless the anti-deadlock rule allows overflow. False once disposed.
+    /// Adds a sample (stamped with its generation), waiting while its queue is full unless the anti-deadlock rule
+    /// allows overflow. Stale when a seek started a new generation (the sample is dropped), Stopped once disposed.
     /// Waiting while another lane starves means the overflow budget is spent: the one way playback can hang here. In
     /// that state, in order (see the class notes):
     /// <list type="number">
     /// <item>a starving lane more than <see cref="LaneEndAfter"/> stale is ended;</item>
     /// <item>else, if a starving lane's consumer is waiting, the sample goes past the budget (the soft budget, logged
     /// once per episode) up to the ceiling; at the ceiling, those waiting lanes are ended;</item>
-    /// <item>else the stall is logged, once per stall (one call of this method), and the pump waits.</item>
+    /// <item>else the stall is logged, once per stall (one call of this method) and not during a soft-budget episode,
+    /// and the pump waits.</item>
     /// </list>
-    /// Every wake-up (a consumer taking a sample or starting to wait) re-checks. Waiters are released and logs written
-    /// outside the gate.
+    /// Every wake-up (a consumer taking a sample or starting to wait, a seek) re-checks. Logs are written, then
+    /// waiters released, outside the gate.
     /// </summary>
-    private bool Push(Lane lane, PumpSample sample)
+    private PushResult Push(Lane lane, PumpSample sample, int generation)
     {
+        sample = sample with { Generation = generation };
         bool stallReported = false;
         while (true)
         {
@@ -309,7 +555,8 @@ internal sealed class PacketPump : IDisposable
             {
                 while (true)
                 {
-                    if (_stopping) return false;
+                    if (_stopping) return PushResult.Stopped;
+                    if (generation != _generation) return PushResult.Stale;
                     bool starving = OtherLaneStarving(lane);
                     if (lane.HasRoom || (starving && _overflowBytes + sample.Data.Length <= _overflowLimit))
                     {
@@ -340,7 +587,7 @@ internal sealed class PacketPump : IDisposable
                         endedLanes = EndWaitingStarvingLanesAtCeiling(lane); // terminal: only a seek could resolve it
                         break;
                     }
-                    if (starving && !stallReported)
+                    if (starving && !stallReported && !_softBudgetExceeded)
                     {
                         stallReported = true;
                         stall = DescribeStall(lane, sample);
@@ -352,11 +599,8 @@ internal sealed class PacketPump : IDisposable
 
             if (endedLanes is not null)
             {
-                foreach (var (w, message) in endedLanes)
-                {
-                    w?.TrySetResult();
-                    Log(message);
-                }
+                foreach (var (_, message) in endedLanes) Log(message); // before a consumer can see the null
+                foreach (var (w, _) in endedLanes) w?.TrySetResult();
                 continue;
             }
             if (stall is not null)
@@ -364,9 +608,9 @@ internal sealed class PacketPump : IDisposable
                 Log(stall);
                 continue;
             }
-            waiter?.TrySetResult();
             if (soft is not null) Log(soft);
-            return true;
+            waiter?.TrySetResult();
+            return PushResult.Added;
         }
     }
 

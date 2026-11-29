@@ -251,13 +251,20 @@ public sealed unsafe class MediaDemuxer : IDisposable
     /// Seeks backward to the keyframe at or before <paramref name="target"/>. A seek may read (e.g. a container's index);
     /// if such a read is interrupted it throws <see cref="ReadInterruptedException"/> (the demuxer then needs a Seek,
     /// as after an interrupted <see cref="TryReadPacket"/>), and the seek can simply be retried. Only a successful seek
-    /// lets <see cref="TryReadPacket"/> read again after an interrupt.
+    /// lets <see cref="TryReadPacket"/> read again after an interrupt. A negative target counts as 0.
+    /// <para>
+    /// The keyframe comes from the container's index, so how far before the target it is depends on the file: for
+    /// video, up to a GOP. Audio-only Matroska files index only their cluster starts (FFmpeg's muxer writes a cluster
+    /// about every 5 s, and with no video it adds a cue per cluster), so a seek can land up to a cluster early; trim to
+    /// the target after reading (the playback pump does).
+    /// </para>
     /// </summary>
     public void Seek(TimeSpan target)
     {
         ObjectDisposedException.ThrowIf(_format == null, this);
         _bridge.ThrowIfReadFailed();
         _bridge.ClearSeekError();
+        if (target < TimeSpan.Zero) target = TimeSpan.Zero;
 
         // Same time domain as DemuxPacket.Timestamp (raw stream timestamps), in AV_TIME_BASE units.
         long ts = target.Ticks / (TicksPerSecond / ffmpeg.AV_TIME_BASE);

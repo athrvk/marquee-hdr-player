@@ -119,6 +119,13 @@ public static class SyntheticClips
         "-map 0:v -map \"[a0]\" " +
         $"{HevcEncoder} -c:a aac -b:a 128k -t 8"));
 
+    private static readonly Lazy<string> HevcEac3Long = new(() => Generate("hevc-eac3-60s.mkv", _ =>
+        "-f lavfi -i testsrc2=size=320x240:rate=24:duration=60 " +
+        "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=60 " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        $"{HevcEncoder} -c:a eac3 -b:a 192k -disposition:a:0 default -t 60"));
+
     // The audio track stops at 15 s while the video runs on to 45 s.
     private static readonly Lazy<string> ShortAudio = new(() => Generate("short-audio.mkv", _ =>
         "-f lavfi -i testsrc2=size=320x240:rate=24:duration=45 " +
@@ -183,6 +190,9 @@ public static class SyntheticClips
 
     /// <summary>HEVC 320x240 24 fps + AAC (ADTS) stereo in MPEG-TS, 8 s, starting at about 1.4 s.</summary>
     public static string HevcAacTs() => HevcAacMpegTs.Value;
+
+    /// <summary>HEVC 320x240 24 fps (a keyframe every 2 s) + E-AC-3 stereo, both 60 s, in MKV: for seeking.</summary>
+    public static string HevcEac3LongMkv() => HevcEac3Long.Value;
 
     /// <summary>HEVC 320x240 24 fps for 45 s + E-AC-3 stereo that ends at 15 s, in MKV.</summary>
     public static string ShortAudioMkv() => ShortAudio.Value;

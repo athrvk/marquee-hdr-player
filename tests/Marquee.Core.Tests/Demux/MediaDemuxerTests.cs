@@ -136,6 +136,22 @@ public class MediaDemuxerTests
     }
 
     [FfmpegFact]
+    public void Seek_clamps_a_negative_target_to_zero()
+    {
+        foreach (var path in new[] { SyntheticClips.HevcEac3Mkv(), SyntheticClips.H264AacMp4(), SyntheticClips.HevcAacTs() })
+        {
+            using var source = new FileByteSource(path);
+            using var demuxer = MediaDemuxer.Open(source);
+            for (int i = 0; i < 30; i++) Assert.True(demuxer.TryReadPacket(out _));
+
+            demuxer.Seek(TimeSpan.FromSeconds(-5));
+
+            Assert.True(demuxer.TryReadPacket(out var packet), Path.GetFileName(path));
+            Assert.True(packet.Timestamp < TimeSpan.FromSeconds(2), $"{Path.GetFileName(path)}: first packet at {packet.Timestamp}");
+        }
+    }
+
+    [FfmpegFact]
     public void Reads_mp4_too()
     {
         using var source = new FileByteSource(SyntheticClips.H264AacMp4());

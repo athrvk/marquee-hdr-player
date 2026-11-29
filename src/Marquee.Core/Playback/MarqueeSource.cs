@@ -15,8 +15,16 @@ namespace Marquee.Core.Playback;
 /// per <see cref="AudioRouter"/>.
 /// <para>
 /// M1 plays the first video stream and the default audio stream (else the first); every other stream is turned
-/// off in the demuxer. No seeking (<c>CanSeek = false</c>). A source failure is logged and ends every stream, so
-/// playback ends (null samples) rather than hanging. A bad packet is logged and skipped.
+/// off in the demuxer. A source failure is logged and ends every stream, so playback ends (null samples) rather than
+/// hanging. A bad packet is logged and skipped.
+/// </para>
+/// <para>
+/// Seeking (<c>Mss.CanSeek</c> when the byte source can seek and the duration is known): a Starting request with a
+/// position seeks through the pump (<see cref="PacketPump.SeekAsync"/>: the demuxer seek and decoder flushes run on
+/// the pump thread, and a read stuck behind a network stall is interrupted) and reports the actual start, the
+/// keyframe the video starts from. A sample from before a seek is never served, also not to a request that was
+/// pending across it: samples carry their pump generation, checked under <c>_serveGate</c>, the lock the seek's
+/// generation bump is taken under.
 /// </para>
 /// <para>
 /// Threading: only the pump thread calls the demuxer and decoders. <see cref="Open"/> reads the container header
@@ -37,12 +45,21 @@ public sealed class MarqueeSource : IDisposable
     private SourceState _sourceState = new SourceState.Streaming();
     private Action<SourceState>? _sourceStateChanged;
     private Action<EndReason, string?>? _ended;
-    private int _endedRaised;
     private int _started;
     private int _videoSamplesServed;
     private int _audioSamplesServed;
     private long _lastAudioTimestampTicks = -1;
-    private Action<int, TimeSpan, TimeSpan?>? _sampleServed;
+    private Action<ServedSample>? _sampleServed;
+    private Action<TimeSpan>? _startReported;
+    private readonly bool _canSeek;
+    private readonly TimeSpan _duration;
+
+    // Pairs the pump generation check with serving a sample, and a seek's generation bump with it (see the class notes).
+    private readonly object _serveGate = new();
+
+    // Completes when the latest seek's start was reported: samples of the new generation wait for it, so none is
+    // served before Media Foundation has the start position. Guarded by _serveGate.
+    private Task _startReportedTask = Task.CompletedTask;
     private readonly IReadOnlyList<string> _openNotes;
     private readonly object _logGate = new();
     private Action<string>? _log;
@@ -65,10 +82,14 @@ public sealed class MarqueeSource : IDisposable
 
         var lanes = new List<PumpStream>();
         var descriptors = new List<IMediaStreamDescriptor>();
+        DtsPolicy? videoDts = null, audioDts = null;
         if (video is not null && plan is not null)
         {
-            var videoDts = new DtsPolicy(RaiseLog);
-            lanes.Add(new PumpStream(video.Index, VideoQueueCapacity, p => [Compressed(p, plan.ToSample(p), p.IsKeyframe, videoDts)]));
+            var dts = videoDts = new DtsPolicy(RaiseLog);
+            lanes.Add(new PumpStream(video.Index, VideoQueueCapacity, p => [Compressed(p, plan.ToSample(p), p.IsKeyframe, dts)])
+            {
+                IsVideo = true,
+            });
             descriptors.Add(new VideoStreamDescriptor(plan.Properties));
             var rate = plan.Properties.FrameRate;
             _frameDuration = rate.Numerator > 0 && rate.Denominator > 0
@@ -77,33 +98,54 @@ public sealed class MarqueeSource : IDisposable
         }
         if (audio is not null && audioProperties is not null)
         {
-            var audioDts = new DtsPolicy(RaiseLog);
+            var dts = audioDts = new DtsPolicy(RaiseLog);
             Func<DemuxPacket, IEnumerable<PumpSample>> convert = pcm is null
-                ? p => [Compressed(p, p.Data, isKeyframe: true, audioDts)]
+                ? p => [Compressed(p, p.Data, isKeyframe: true, dts)]
                 : p => pcm.Decode(p).Select(f => new PumpSample(f.Samples, f.Timestamp, null, f.Duration, true));
-            lanes.Add(new PumpStream(audio.Index, AudioQueueCapacity, convert));
+            int channels = (int)audioProperties.ChannelCount, rate = (int)audioProperties.SampleRate;
+            lanes.Add(new PumpStream(audio.Index, AudioQueueCapacity, convert)
+            {
+                TrimStart = pcm is null ? null : (s, start) => TrimPcm(s, start, channels, rate),
+            });
             descriptors.Add(new AudioStreamDescriptor(audioProperties));
         }
 
         demuxer.SetActiveStreams(lanes.Select(l => l.Index).ToHashSet());
 
+        _duration = demuxer.Duration;
+        _canSeek = source.CanSeek && _duration > TimeSpan.Zero;
         Mss = new MediaStreamSource(descriptors[0])
         {
-            CanSeek = false,
+            CanSeek = _canSeek,
             BufferTime = TimeSpan.FromSeconds(1),
         };
-        if (demuxer.Duration > TimeSpan.Zero) Mss.Duration = demuxer.Duration;
+        if (_duration > TimeSpan.Zero) Mss.Duration = _duration;
         for (int i = 1; i < descriptors.Count; i++) Mss.AddStreamDescriptor(descriptors[i]);
         Mss.Starting += OnStarting;
         Mss.SampleRequested += OnSampleRequested;
         Mss.Closed += OnClosed;
 
-        // The pump thread is the demuxer's (and decoder's) only user from here on, so it frees them when it stops.
-        _pump = new PacketPump(demuxer.TryReadPacket, lanes, overflowLimitBytes, overflowCeilingBytes, log: RaiseLog, onExit: () =>
-        {
-            pcm?.Dispose();
-            demuxer.Dispose();
-        }, onEnded: RaiseEnded);
+        // The pump thread is the demuxer's (and decoder's) only user from here on, so it frees them when it stops, and it
+        // runs the seek callback. A source that can't seek is never interrupted (it could never seek back after one).
+        _pump = new PacketPump(
+            demuxer.TryReadPacket, lanes, overflowLimitBytes, overflowCeilingBytes, log: RaiseLog,
+            onExit: () =>
+            {
+                pcm?.Dispose();
+                demuxer.Dispose();
+            },
+            onEnded: RaiseEnded,
+            seek: _canSeek
+                ? target =>
+                {
+                    demuxer.Seek(target);
+                    pcm?.Flush();
+                    videoDts?.Reset();
+                    audioDts?.Reset();
+                }
+                : null,
+            interrupt: _canSeek ? source.InterruptRead : null,
+            clearInterrupt: _canSeek ? source.ClearInterrupt : null);
         _pump.Start();
     }
 
@@ -150,10 +192,12 @@ public sealed class MarqueeSource : IDisposable
     public SourceState SourceState => Volatile.Read(ref _sourceState);
 
     /// <summary>
-    /// Raised exactly once, on the pump thread, when the demuxer stops delivering on its own: <see cref="EndReason.EndOfMedia"/>,
-    /// or <see cref="EndReason.SourceFailed"/> with the one-line cause. Not raised when <see cref="Dispose"/> stops
-    /// playback first (<see cref="EndedWith"/> then stays null), and not replayed to late subscribers: read
-    /// <see cref="EndedWith"/> after subscribing. Handlers must be quick; exceptions they throw are swallowed.
+    /// Raised on the pump thread when the demuxer stops delivering on its own: <see cref="EndReason.EndOfMedia"/> once
+    /// per run to the end (a seek after the end plays on, and a later end raises it again), or
+    /// <see cref="EndReason.SourceFailed"/> with the one-line cause (terminal: at most once, and nothing after it). Not
+    /// raised when <see cref="Dispose"/> stops playback first (<see cref="EndedWith"/> then stays null), and not
+    /// replayed to late subscribers: read <see cref="EndedWith"/> after subscribing. Handlers must be quick;
+    /// exceptions they throw are swallowed.
     /// <para>
     /// EndOfMedia means the demuxer finished, which can be seconds before the queued samples finish playing: "finished"
     /// UI must use the player's MediaEnded. SourceFailed is what drives the error line.
@@ -165,7 +209,7 @@ public sealed class MarqueeSource : IDisposable
         remove { lock (_logGate) _ended -= value; }
     }
 
-    /// <summary>How the source ended on its own, or null while running or if it was disposed first.</summary>
+    /// <summary>How the source ended on its own (the latest end), or null while running, after a seek, or if it was disposed first.</summary>
     public EndReason? EndedWith => _pump.EndedWith;
 
     /// <summary>For <see cref="EndReason.SourceFailed"/>, the one-line cause; else null.</summary>
@@ -173,9 +217,12 @@ public sealed class MarqueeSource : IDisposable
 
     /// <summary>
     /// Where playback starts: the earliest first timestamp of the played streams (MPEG-TS files start well after 0),
-    /// else the container's, else 0. Reported as the actual start position on the first Starting request; Media
-    /// Foundation then counts the playback position from it (0 at the first sample, matching <c>Mss.Duration</c>, the
-    /// content's length), instead of from 0 in raw timestamps.
+    /// else the container's, else 0. Media Foundation's timeline is the streams' timestamps minus this, so the playback
+    /// position is 0 at the first sample and runs to <c>Mss.Duration</c> (the content's length) whether or not the
+    /// source can seek. (M1 reported this as the actual start instead, which only gives 0-based positions while
+    /// <c>CanSeek</c> is false; with seeking on, Media Foundation reports raw positions then.) The first Starting
+    /// request, when it asks for 0 or nothing, reports this start (0 on that timeline) without seeking, which also spares
+    /// a network Matroska file the Cues fetch a seek costs. The pump, the demuxer and the test seams use raw timestamps.
     /// </summary>
     internal TimeSpan StartPosition { get; }
 
@@ -187,15 +234,29 @@ public sealed class MarqueeSource : IDisposable
 
     internal int AudioSamplesServed => Volatile.Read(ref _audioSamplesServed);
 
-    /// <summary>The timestamp of the latest audio sample handed to Media Foundation, or null before the first.</summary>
+    /// <summary>The timestamp (the stream's) of the latest audio sample handed to Media Foundation, or null before the first.</summary>
     internal TimeSpan? LastAudioTimestampServed =>
         Interlocked.Read(ref _lastAudioTimestampTicks) is var t and >= 0 ? TimeSpan.FromTicks(t) : null;
 
-    /// <summary>Test seam: called with (stream index, presentation time, decode time) for each sample handed to Media Foundation.</summary>
-    internal Action<int, TimeSpan, TimeSpan?>? SampleServed
+    /// <summary>A sample as handed to Media Foundation (for the test seam).</summary>
+    internal readonly record struct ServedSample(
+        int Stream, TimeSpan Timestamp, TimeSpan? DecodeTimestamp, TimeSpan Duration, bool IsKeyframe);
+
+    /// <summary>Test seam: called for each sample handed to Media Foundation (with the streams' timestamps), right after it is handed over.</summary>
+    internal Action<ServedSample>? SampleServed
     {
         get => Volatile.Read(ref _sampleServed);
         set => Volatile.Write(ref _sampleServed, value);
+    }
+
+    /// <summary>
+    /// Test seam: called with the actual start a seek reported (in the streams' timestamps, as the samples in
+    /// <see cref="SampleServed"/>), after <c>SetActualStartPosition</c> and before any sample of the new position is served.
+    /// </summary>
+    internal Action<TimeSpan>? StartReported
+    {
+        get => Volatile.Read(ref _startReported);
+        set => Volatile.Write(ref _startReported, value);
     }
 
     /// <summary>
@@ -309,8 +370,7 @@ public sealed class MarqueeSource : IDisposable
 
     private void RaiseEnded(EndReason reason, string? detail)
     {
-        if (Volatile.Read(ref _disposed) != 0) return;
-        if (Interlocked.Exchange(ref _endedRaised, 1) != 0) return;
+        if (Volatile.Read(ref _disposed) != 0) return; // the pump raises it once per run to the end
         Action<EndReason, string?>? handlers;
         lock (_logGate) handlers = _ended;
         if (handlers is null) return;
@@ -322,20 +382,24 @@ public sealed class MarqueeSource : IDisposable
     }
 
     private static PumpSample Compressed(DemuxPacket p, byte[] data, bool isKeyframe, DtsPolicy dts) =>
-        new(data, p.Timestamp, dts.Resolve(p.DecodeTimestamp), p.Duration, isKeyframe);
+        new(data, p.Timestamp, dts.Resolve(p.DecodeTimestamp, p.Timestamp), p.Duration, isKeyframe);
 
     /// <summary>
     /// Decode timestamps are never mixed within a stream. If the first packet has no container DTS (MKV has none),
     /// the stream never gets one and Media Foundation reorders by presentation time. Otherwise every sample gets one:
-    /// a later missing DTS repeats the previous (so decode times stay non-decreasing; logged once), and a DTS that
-    /// goes backwards is held at the previous value. Used from the pump thread only.
+    /// the first real DTS (after opening or a seek) is taken as it is, even if negative; a later missing DTS repeats
+    /// the previous (so decode times stay non-decreasing; logged once), and a DTS that goes backwards is held at the
+    /// previous value (logged once). Used from the pump thread only.
     /// </summary>
-    private sealed class DtsPolicy(Action<string> log)
+    internal sealed class DtsPolicy(Action<string> log)
     {
-        private bool _decided, _useDts, _logged;
-        private TimeSpan _last;
+        private bool _decided, _useDts, _loggedMissing, _loggedBackward;
+        private TimeSpan? _last;
 
-        public TimeSpan? Resolve(TimeSpan? dts)
+        /// <summary>After a seek: decode times start afresh (whether the stream has them does not change).</summary>
+        public void Reset() => _last = null;
+
+        public TimeSpan? Resolve(TimeSpan? dts, TimeSpan pts)
         {
             if (!_decided)
             {
@@ -343,14 +407,49 @@ public sealed class MarqueeSource : IDisposable
                 _useDts = dts is not null;
             }
             if (!_useDts) return null;
-            if (dts is null && !_logged)
+            if (dts is not { } d)
             {
-                _logged = true;
-                log("a packet had no decode timestamp in a stream that has them; repeating the previous one");
+                if (!_loggedMissing)
+                {
+                    _loggedMissing = true;
+                    log("a packet had no decode timestamp in a stream that has them; repeating the previous one");
+                }
+                return _last ??= pts; // nothing to repeat right after a seek: its presentation time is the best guess
             }
-            if (dts is { } d && d > _last) _last = d;
-            return _last;
+            if (_last is { } last && d < last)
+            {
+                if (!_loggedBackward)
+                {
+                    _loggedBackward = true;
+                    log($"a decode timestamp went backwards ({d} after {last}); holding the previous one");
+                }
+                return last;
+            }
+            _last = d;
+            return d;
         }
+    }
+
+    /// <summary>
+    /// Cuts an interleaved 32-bit float PCM sample so it starts at <paramref name="start"/>: the frames before it are
+    /// dropped and the timestamp and duration follow. Null when nothing is left.
+    /// </summary>
+    internal static PumpSample? TrimPcm(PumpSample sample, TimeSpan start, int channels, int sampleRate)
+    {
+        if (start <= sample.Timestamp) return sample;
+        int frameBytes = channels * sizeof(float);
+        if (frameBytes <= 0 || sampleRate <= 0) return sample;
+        int frames = sample.Data.Length / frameBytes;
+        long skip = (long)Math.Round((double)(start - sample.Timestamp).Ticks * sampleRate / TimeSpan.TicksPerSecond);
+        if (skip <= 0) return sample;
+        if (skip >= frames) return null;
+        int kept = frames - (int)skip;
+        return sample with
+        {
+            Data = sample.Data.AsSpan((int)skip * frameBytes, kept * frameBytes).ToArray(),
+            Timestamp = sample.Timestamp + TimeSpan.FromTicks(skip * TimeSpan.TicksPerSecond / sampleRate),
+            Duration = TimeSpan.FromTicks(kept * TimeSpan.TicksPerSecond / sampleRate),
+        };
     }
 
     /// <summary>
@@ -369,19 +468,78 @@ public sealed class MarqueeSource : IDisposable
     }
 
     /// <summary>
-    /// The first Starting request (playback beginning) gets <see cref="StartPosition"/>. Later ones are a resume after
-    /// a pause; there is no seeking, so the position is left where Media Foundation has it.
+    /// Starting requests:
+    /// <list type="bullet">
+    /// <item>the first, for 0 or no position (playback beginning): reports the container start, <see cref="StartPosition"/>
+    /// (0 on Media Foundation's timeline);</item>
+    /// <item>no position (a resume after a pause): reports nothing, so playback carries on where it was;</item>
+    /// <item>a position (a seek, when <c>CanSeek</c>): takes a deferral, clamps the target to [0, Duration − 1 s] (so a
+    /// seek to or past the end still shows something), seeks through the pump, reports the actual start and completes
+    /// the deferral.</item>
+    /// </list>
     /// </summary>
     private void OnStarting(MediaStreamSource sender, MediaStreamSourceStartingEventArgs args)
     {
         try
         {
-            if (Interlocked.Exchange(ref _started, 1) == 0)
-                args.Request.SetActualStartPosition(StartPosition);
+            var request = args.Request;
+            var requested = request.StartPosition;
+            bool first = Interlocked.Exchange(ref _started, 1) == 0;
+            if (first && (requested is null || requested.Value <= TimeSpan.Zero))
+            {
+                request.SetActualStartPosition(TimeSpan.Zero); // StartPosition, on Media Foundation's timeline
+                return;
+            }
+            if (requested is not { } position) return; // a resume
+            if (!_canSeek) return;
+
+            var deferral = request.GetDeferral();
+            var target = ClampSeekTarget(position) + StartPosition; // in the streams' timestamps
+            var reported = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<TimeSpan> seek;
+            lock (_serveGate)
+            {
+                // From the generation bump on nothing older is served, and the new generation waits for `reported`.
+                _startReportedTask = reported.Task;
+                seek = _pump.SeekAsync(target);
+            }
+            _ = ReportStartAsync(request, deferral, target, seek, reported);
         }
         catch (Exception ex)
         {
             RaiseLog($"start request failed: 0x{ex.HResult:X8} {ex.Message}");
+        }
+    }
+
+    /// <summary>Clamps a requested position (Media Foundation's timeline) to [0, Duration − 1 s].</summary>
+    internal TimeSpan ClampSeekTarget(TimeSpan requested)
+    {
+        var last = _duration - TimeSpan.FromSeconds(1);
+        if (last < TimeSpan.Zero) last = TimeSpan.Zero;
+        return requested < TimeSpan.Zero ? TimeSpan.Zero : requested > last ? last : requested;
+    }
+
+    /// <summary>Waits for the pump's actual start and reports it; never throws (it runs unobserved).</summary>
+    private async Task ReportStartAsync(
+        MediaStreamSourceStartingRequest request, MediaStreamSourceStartingRequestDeferral deferral, TimeSpan target,
+        Task<TimeSpan> seek, TaskCompletionSource reported)
+    {
+        try
+        {
+            var actual = await seek.ConfigureAwait(false); // never faults (PacketPump.SeekAsync)
+            var onTimeline = actual - StartPosition;
+            request.SetActualStartPosition(onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
+            RaiseLog($"seek to {target}: starting at {actual}");
+            Volatile.Read(ref _startReported)?.Invoke(actual);
+        }
+        catch (Exception ex)
+        {
+            RaiseLog($"seek to {target}: reporting the start failed: 0x{ex.HResult:X8} {ex.Message}");
+        }
+        finally
+        {
+            reported.TrySetResult();
+            try { deferral.Complete(); } catch { /* the source was closed meanwhile */ }
         }
     }
 
@@ -401,6 +559,7 @@ public sealed class MarqueeSource : IDisposable
     {
         MediaStreamSourceSampleRequest request;
         MediaStreamSourceSampleRequestDeferral deferral;
+        int generation = _pump.Generation; // the position this request is for: a seek moves the pump past it
         try
         {
             request = args.Request;
@@ -411,45 +570,75 @@ public sealed class MarqueeSource : IDisposable
             RaiseLog($"sample request failed: 0x{ex.HResult:X8} {ex.Message}");
             return;
         }
-        _ = ServeAsync(request, deferral);
+        _ = ServeAsync(request, deferral, generation);
     }
 
-    /// <summary>Answers one request from the pump's queue; never throws (it runs unobserved).</summary>
-    private async Task ServeAsync(MediaStreamSourceSampleRequest request, MediaStreamSourceSampleRequestDeferral deferral)
+    /// <summary>
+    /// Answers one request from the pump's queue; never throws (it runs unobserved). A request made before a seek
+    /// (<paramref name="generation"/> older than the pump's) is answered with no sample and takes none: Media Foundation
+    /// has dropped it and asks again for the new position, and a sample handed to it (the keyframe the new position
+    /// starts from) would be lost. A sample of a seek's generation waits until that seek's start has been reported.
+    /// </summary>
+    private async Task ServeAsync(
+        MediaStreamSourceSampleRequest request, MediaStreamSourceSampleRequestDeferral deferral, int generation)
     {
         try
         {
             bool isVideo = request.StreamDescriptor is VideoStreamDescriptor;
             var stream = isVideo ? Video : Audio;
-            MediaStreamSample? converted = null;
-            PumpSample? served = null;
-            while (stream is not null && converted is null)
+            bool answered = false, stale = false;
+            while (stream is not null && !answered && !stale)
             {
-                var sample = await _pump.ReadAsync(stream.Index).ConfigureAwait(false);
-                if (sample is null) break; // the stream ended
+                var read = await _pump.ReadAsync(stream.Index, generation).ConfigureAwait(false);
+                stale = read.Stale;
+                if (read.Sample is not { } sample) break; // stale, or the stream ended
+                MediaStreamSample converted;
                 try
                 {
                     converted = ToMediaSample(sample, isVideo);
-                    served = sample;
                 }
                 catch (Exception ex)
                 {
                     // A null sample would end this stream for Media Foundation: skip this one and serve the next.
                     RaiseLog($"skipped a sample on stream {stream.Index} at {sample.Timestamp}: " +
                         $"{ex.GetType().Name} 0x{ex.HResult:X8} {ex.Message}");
+                    continue;
                 }
-            }
-            request.Sample = converted;
-            if (converted is not null)
-            {
-                Volatile.Read(ref _sampleServed)?.Invoke(stream!.Index, served!.Timestamp, served.DecodeTimestamp);
+
+                while (true)
+                {
+                    Task startReported;
+                    lock (_serveGate)
+                    {
+                        // The sample is of the request's generation; a seek since then makes both stale.
+                        if (sample.Generation != _pump.Generation)
+                        {
+                            stale = true;
+                            break;
+                        }
+                        startReported = _startReportedTask;
+                        if (startReported.IsCompleted)
+                        {
+                            request.Sample = converted;
+                            answered = true;
+                            break;
+                        }
+                    }
+                    await startReported.ConfigureAwait(false); // then check the generation again
+                }
+                if (!answered) continue;
+
+                Volatile.Read(ref _sampleServed)?.Invoke(new ServedSample(
+                    stream.Index, sample.Timestamp, sample.DecodeTimestamp, sample.Duration, sample.IsKeyframe));
                 if (isVideo) Interlocked.Increment(ref _videoSamplesServed);
                 else
                 {
                     Interlocked.Increment(ref _audioSamplesServed);
-                    Interlocked.Exchange(ref _lastAudioTimestampTicks, converted.Timestamp.Ticks);
+                    Interlocked.Exchange(ref _lastAudioTimestampTicks, sample.Timestamp.Ticks);
                 }
             }
+            if (stale) RaiseLog($"a stream {stream!.Index} request from before a seek was answered with no sample");
+            if (!answered) request.Sample = null; // the stream ended, or the request is stale
         }
         catch (Exception ex)
         {
@@ -462,11 +651,12 @@ public sealed class MarqueeSource : IDisposable
         }
     }
 
+    /// <summary>A Media Foundation sample, on its timeline: the streams' timestamps minus <see cref="StartPosition"/>.</summary>
     private MediaStreamSample ToMediaSample(PumpSample s, bool isVideo)
     {
-        var sample = MediaStreamSample.CreateFromBuffer(s.Data.AsBuffer(), s.Timestamp);
+        var sample = MediaStreamSample.CreateFromBuffer(s.Data.AsBuffer(), s.Timestamp - StartPosition);
         sample.KeyFrame = s.IsKeyframe;
-        if (s.DecodeTimestamp is { } dts) sample.DecodeTimestamp = dts;
+        if (s.DecodeTimestamp is { } dts) sample.DecodeTimestamp = dts - StartPosition;
         var duration = s.Duration > TimeSpan.Zero ? s.Duration : isVideo ? _frameDuration : TimeSpan.Zero;
         if (duration > TimeSpan.Zero) sample.Duration = duration;
         return sample;
