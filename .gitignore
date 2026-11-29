@@ -8,3 +8,6 @@ obj/
 logs/
 media/
 *.log
+
+# Brainstorming mockups (local only)
+.superpowers/
