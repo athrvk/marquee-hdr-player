@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="DvSpike.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- No overlays on top of the video: they could change how DWM composes it and confound the test. -->
+    <Grid Background="Black">
+        <MediaPlayerElement x:Name="Player" AreTransportControlsEnabled="True" Stretch="Uniform" />
+    </Grid>
+</Window>

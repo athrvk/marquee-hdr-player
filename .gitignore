@@ -1,0 +1,10 @@
+# Build output
+bin/
+obj/
+*.user
+.vs/
+
+# Local run data: logs, test media, stream indexes (may contain stream URLs)
+logs/
+media/
+*.log
