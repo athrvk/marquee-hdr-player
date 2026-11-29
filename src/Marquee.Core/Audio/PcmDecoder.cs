@@ -31,7 +31,7 @@ public sealed unsafe class PcmDecoder : IDisposable
 
         try
         {
-            var codec = ffmpeg.avcodec_find_decoder_by_name(audio.CodecName);
+            var codec = FindDecoder(audio.CodecName);
             if (codec == null) throw new NotSupportedException($"FFmpeg has no decoder for '{audio.CodecName}'.");
 
             _context = ffmpeg.avcodec_alloc_context3(codec);
@@ -140,6 +140,18 @@ public sealed unsafe class PcmDecoder : IDisposable
         ffmpeg.avcodec_flush_buffers(_context);
         FreeSwr();
         _expected = null;
+    }
+
+    /// <summary>
+    /// The decoder for a codec named as <see cref="StreamInfo.CodecName"/> (FFmpeg's codec name, from
+    /// <c>avcodec_get_name</c>). That is the codec's name, not its decoder's: DTS is "dts", but its decoder is "dca".
+    /// So the lookup goes by codec id, falling back to a decoder of that name.
+    /// </summary>
+    private static AVCodec* FindDecoder(string codecName)
+    {
+        var descriptor = ffmpeg.avcodec_descriptor_get_by_name(codecName);
+        var codec = descriptor != null ? ffmpeg.avcodec_find_decoder(descriptor->id) : null;
+        return codec != null ? codec : ffmpeg.avcodec_find_decoder_by_name(codecName);
     }
 
     private (byte[], TimeSpan, TimeSpan) Convert(TimeSpan packetTimestamp)

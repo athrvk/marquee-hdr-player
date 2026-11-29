@@ -55,6 +55,43 @@ public class HevcBitstreamTests
         Assert.Equal(expected, output);
     }
 
+    [Theory]
+    [InlineData(new byte[] { 0, 0, 0, 1, 0x40, 0x01 }, true)]
+    [InlineData(new byte[] { 0, 0, 1, 0x40, 0x01 }, true)]
+    [InlineData(new byte[] { 1, 0x01, 0x60, 0, 0, 0 }, false)] // hvcC: configurationVersion 1
+    [InlineData(new byte[] { 1, 0x42, 0xC0, 0x0D, 0xFF }, false)] // avcC
+    [InlineData(new byte[] { 0, 0, 2, 1 }, false)]
+    [InlineData(new byte[] { 0, 0 }, false)]
+    [InlineData(new byte[0], false)]
+    public void IsAnnexB_detects_a_leading_start_code(byte[] data, bool expected) =>
+        Assert.Equal(expected, HevcBitstream.IsAnnexB(data));
+
+    [FfmpegFact]
+    public void Mpegts_extradata_is_annexb_and_mkv_extradata_is_not()
+    {
+        using var ts = new FileByteSource(SyntheticClips.HevcAacTs());
+        using var tsDemuxer = MediaDemuxer.Open(ts);
+        using var mkv = new FileByteSource(SyntheticClips.HevcEac3Mkv());
+        using var mkvDemuxer = MediaDemuxer.Open(mkv);
+
+        Assert.True(HevcBitstream.IsAnnexB(tsDemuxer.Streams.First(s => s.Kind == StreamKind.Video).ExtraData));
+        Assert.False(HevcBitstream.IsAnnexB(mkvDemuxer.Streams.First(s => s.Kind == StreamKind.Video).ExtraData));
+    }
+
+    [Fact]
+    public void FilterAnnexB_drops_requested_types_across_3_and_4_byte_start_codes()
+    {
+        byte[] slice = [0x26, 0x01, 0xAA];
+        byte[] rpu = [62 << 1, 0x01, 0x55];
+        byte[] sei = [0x4E, 0x01, 0x11];
+        byte[] input = [0, 0, 1, .. rpu, 0, 0, 0, 1, .. slice, 0, 0, 1, .. sei, 0, 0, 0, 1, .. rpu];
+
+        var output = HevcBitstream.FilterAnnexB(input, new HashSet<int> { 62, 63 });
+
+        Assert.Equal([0, 0, 0, 1, .. slice, 0, 0, 1, .. sei], output);
+        Assert.Same(input, HevcBitstream.FilterAnnexB(input, null));
+    }
+
     [Fact]
     public void ToAnnexB_rejects_truncated_nal()
     {

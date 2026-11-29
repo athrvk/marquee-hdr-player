@@ -15,11 +15,13 @@ public class MarqueeSourceTests
 
     private sealed record PlayResult(
         bool Opened, bool Ended, string? Failure, TimeSpan EndPosition, TimeSpan Elapsed,
-        int VideoSamples, int AudioSamples, int VideoFrames, IReadOnlyList<string> Logs)
+        int VideoSamples, int AudioSamples, int VideoFrames, IReadOnlyList<string> Logs,
+        TimeSpan? FirstPlayingPosition = null, TimeSpan? PausedPosition = null, TimeSpan? ResumedPosition = null)
     {
         public override string ToString() =>
             $"opened={Opened} ended={Ended} failure={Failure ?? "none"} position={EndPosition} elapsed={Elapsed} " +
             $"video samples={VideoSamples} audio samples={AudioSamples} frames presented={VideoFrames} " +
+            $"first playing position={FirstPlayingPosition} paused at={PausedPosition} resumed at={ResumedPosition} " +
             $"log=[{string.Join(" | ", Logs)}]";
     }
 
@@ -27,13 +29,15 @@ public class MarqueeSourceTests
     /// Plays the source muted in a headless MediaPlayer until it ends, fails, or the timeout passes. With video, the
     /// player runs in frame-server mode and counts presented frames: Media Foundation pulls and silently discards
     /// samples it cannot decode, so served samples alone don't prove the video plays.
+    /// With <paramref name="pauseAfter"/>, playback is paused that long after it starts, for 1 s, then resumed.
     /// </summary>
-    private static async Task<PlayResult> PlayAsync(MarqueeSource source, TimeSpan timeout)
+    private static async Task<PlayResult> PlayAsync(MarqueeSource source, TimeSpan timeout, TimeSpan? pauseAfter = null)
     {
         var logs = new ConcurrentQueue<string>();
         source.Log += logs.Enqueue;
 
         var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var playing = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
         var ended = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
         var failed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -46,10 +50,26 @@ public class MarqueeSourceTests
             player.MediaEnded += (p, _) => ended.TrySetResult(p.PlaybackSession.Position);
             player.MediaFailed += (_, e) =>
                 failed.TrySetResult($"{e.Error} 0x{e.ExtendedErrorCode?.HResult ?? 0:X8} {e.ErrorMessage}");
+            player.PlaybackSession.PlaybackStateChanged += (s, _) =>
+            {
+                if (s.PlaybackState == MediaPlaybackState.Playing) playing.TrySetResult(s.Position);
+            };
 
             player.Source = MediaSource.CreateFromMediaStreamSource(source.Mss);
             var watch = System.Diagnostics.Stopwatch.StartNew();
             player.Play();
+
+            TimeSpan? pausedAt = null, resumedAt = null;
+            if (pauseAfter is { } pause && await Task.WhenAny(playing.Task, failed.Task, Task.Delay(timeout)) == playing.Task)
+            {
+                await Task.Delay(pause);
+                player.Pause();
+                await Task.Delay(TimeSpan.FromSeconds(1));
+                pausedAt = player.PlaybackSession.Position;
+                player.Play();
+                await Task.Delay(TimeSpan.FromMilliseconds(500));
+                resumedAt = player.PlaybackSession.Position;
+            }
 
             await Task.WhenAny(ended.Task, failed.Task, Task.Delay(timeout));
             return new PlayResult(
@@ -61,7 +81,10 @@ public class MarqueeSourceTests
                 source.VideoSamplesServed,
                 source.AudioSamplesServed,
                 Volatile.Read(ref frames),
-                logs.ToArray());
+                logs.ToArray(),
+                playing.Task.IsCompleted ? playing.Task.Result : null,
+                pausedAt,
+                resumedAt);
         }
         finally
         {
@@ -223,6 +246,48 @@ public class MarqueeSourceTests
     {
         // On a machine with the Dolby MFT, DetectAsync routes E-AC-3 compressed; force the FFmpeg PCM path.
         await PlayFileToEndAsync(SyntheticClips.HevcEac3Mkv(), new PlaybackEnvironment(false, false));
+    }
+
+    [FfmpegFact]
+    public async Task Plays_hevc_dts_mkv_with_the_dts_decoded_to_pcm()
+    {
+        using var source = MarqueeSource.Open(
+            new FileByteSource(SyntheticClips.HevcDtsMkv()), new PlaybackEnvironment(false, false));
+
+        // Not dropped as undecodable: a dropped track would still "play to the end", video only.
+        Assert.Equal("dts", source.Audio?.CodecName);
+        Assert.Equal("hevc", source.Video?.CodecName);
+
+        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+    }
+
+    [FfmpegFact]
+    public async Task Plays_hevc_aac_mpegts_to_end()
+    {
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcAacTs()), env);
+
+        Assert.Equal("hevc", source.Video?.CodecName);
+        Assert.Equal("aac", source.Audio?.CodecName);
+        // TS timestamps start late (about 1.4 s here): the first Starting reports that as the actual start, not 0.
+        Assert.InRange(source.StartPosition.TotalSeconds, 1.0, 2.0);
+
+        // Paused 1 s in, then resumed: exercises a second Starting request.
+        var result = await PlayAsync(source, EndTimeout, pauseAfter: TimeSpan.FromSeconds(1));
+        AssertPlayedToEnd(source, result);
+        // With the start reported, positions count from it: about 1 s after 1 s of playback (reporting 0 gave ~2.4 s,
+        // the raw timestamp), and the resume (no new start position) carries on from the pause.
+        Assert.True(result.PausedPosition is { } paused && paused.TotalSeconds is >= 0.5 and < 1.9, $"position at pause: {result}");
+        Assert.True(result.ResumedPosition >= result.PausedPosition, $"resume went back: {result}");
+    }
+
+    [FfmpegFact]
+    public void Start_position_is_zero_for_a_file_that_starts_at_zero()
+    {
+        using var source = MarqueeSource.Open(
+            new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, false));
+
+        Assert.Equal(TimeSpan.Zero, source.StartPosition);
     }
 
     [FfmpegFact]

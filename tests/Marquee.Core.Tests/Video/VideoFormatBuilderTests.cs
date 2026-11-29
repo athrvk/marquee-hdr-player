@@ -122,6 +122,71 @@ public class VideoFormatBuilderTests
         Assert.Equal([0, 0, 0, 1, .. sps, 0, 0, 0, 1, .. pps, 0, 0, 0, 1, .. idr], key);
     }
 
+    // MPEG-TS (and AVI) extradata is already Annex-B parameter sets, not hvcC/avcC.
+    private static readonly byte[] AnnexBVpsSpsPps =
+        [0, 0, 0, 1, 0x40, 0x01, 0x0C, 0, 0, 0, 1, 0x42, 0x01, 0x01, 0, 0, 1, 0x44, 0x01, 0xC1];
+
+    [Fact]
+    public void Hevc_with_annexb_extradata_uses_it_as_the_header_and_passes_packets_through()
+    {
+        var plan = VideoFormatBuilder.Build(Video("hevc", 0, null, AnnexBVpsSpsPps), false);
+        byte[] slice = [0, 0, 0, 1, 0x26, 0x01, 0xAA, 0, 0, 1, 0x02, 0x01, 0xBB];
+
+        Assert.Equal(AnnexBVpsSpsPps, (byte[])plan.Properties.Properties[SeqHeader]);
+        var key = plan.ToSample(new DemuxPacket(0, slice, TimeSpan.Zero, null, TimeSpan.Zero, true));
+        var delta = plan.ToSample(new DemuxPacket(0, slice, TimeSpan.Zero, null, TimeSpan.Zero, false));
+
+        Assert.Equal([.. AnnexBVpsSpsPps, .. slice], key);
+        Assert.Equal(slice, delta);
+    }
+
+    [Fact]
+    public void H264_with_annexb_extradata_uses_it_as_the_header_and_passes_packets_through()
+    {
+        byte[] extradata = [0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x0D, 0, 0, 0, 1, 0x68, 0xCE, 0x0F];
+        var plan = VideoFormatBuilder.Build(Video("h264", 0, null, extradata), false);
+        byte[] idr = [0, 0, 0, 1, 0x65, 0x88, 0x84];
+
+        Assert.Equal(extradata, (byte[])plan.Properties.Properties[SeqHeader]);
+        Assert.Equal([.. extradata, .. idr], plan.ToSample(new DemuxPacket(0, idr, TimeSpan.Zero, null, TimeSpan.Zero, true)));
+        Assert.Equal(idr, plan.ToSample(new DemuxPacket(0, idr, TimeSpan.Zero, null, TimeSpan.Zero, false)));
+    }
+
+    [Fact]
+    public void Profile7_annexb_packets_drop_nal_62_63()
+    {
+        var plan = VideoFormatBuilder.Build(Video("hevc", Pq, new DoviConfig(7, 6, 6, true, true), AnnexBVpsSpsPps), true);
+        byte[] slice = [0x26, 0x01, 0xAA];
+        byte[] rpu = [62 << 1, 1, 0x55];
+        byte[] el = [63 << 1, 1, 0x66];
+
+        var sample = plan.ToSample(new DemuxPacket(
+            0, [0, 0, 0, 1, .. slice, 0, 0, 1, .. rpu, 0, 0, 0, 1, .. el], TimeSpan.Zero, null, TimeSpan.Zero, false));
+
+        Assert.Equal([0, 0, 0, 1, .. slice], sample);
+    }
+
+    [Fact]
+    public void Profile84_hlg_has_no_dv_tags()
+    {
+        // 8.4 (BL compatibility 4, HLG) plays as HLG in v1.
+        var plan = VideoFormatBuilder.Build(Video("hevc", 18, new DoviConfig(8, 6, 4, true, false)), dolbyVisionInstalled: true);
+
+        Assert.Null(plan.DvCodecString);
+        Assert.False(plan.Properties.Properties.ContainsKey(CodecString));
+        Assert.False(plan.Properties.Properties.ContainsKey(RpuNal));
+    }
+
+    [Fact]
+    public void Profile5_without_dv_extension_has_no_dv_tags()
+    {
+        var plan = VideoFormatBuilder.Build(Video("hevc", Pq, new DoviConfig(5, 6, 0, true, false)), dolbyVisionInstalled: false);
+
+        Assert.Null(plan.DvCodecString);
+        Assert.False(plan.Properties.Properties.ContainsKey(CodecString));
+        Assert.False(plan.Properties.Properties.ContainsKey(RpuNal));
+    }
+
     [Fact]
     public void Profile81_keeps_rpu_nal_in_samples()
     {

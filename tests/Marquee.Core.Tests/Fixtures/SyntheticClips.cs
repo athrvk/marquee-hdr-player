@@ -90,6 +90,19 @@ public static class SyntheticClips
         "-map \"[a0]\" -c:a eac3 -b:a 192k " +
         $"-attach \"{CoverPng.Value}\" -metadata:s:t mimetype=image/png -metadata:s:t filename=cover.png -t 8"));
 
+    private static readonly Lazy<string> HevcDts = new(() => Generate("hevc-dts.mkv", _ =>
+        $"{Video} {Sine440} " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=5.1(side)[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        $"{HevcEncoder} -c:a dca -strict -2 -disposition:a:0 default -t 8"));
+
+    // MPEG-TS: Annex-B video with Annex-B extradata, ADTS AAC, and a non-zero start time (about 1.4 s).
+    private static readonly Lazy<string> HevcAacMpegTs = new(() => Generate("hevc-aac.ts", _ =>
+        $"{Video} {Sine440} " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        $"{HevcEncoder} -c:a aac -b:a 128k -t 8"));
+
     /// <summary>The resolved ffmpeg executable, or null when none is available.</summary>
     public static string? FfmpegPath => FfmpegPathLazy.Value;
 
@@ -119,6 +132,12 @@ public static class SyntheticClips
 
     /// <summary>E-AC-3 stereo plus a PNG cover attachment (FFmpeg shows it as an attached-picture video stream), 8 s.</summary>
     public static string AudioWithCoverMkv() => AudioWithCover.Value;
+
+    /// <summary>HEVC 320x240 24 fps + DTS 5.1(side) 48 kHz in MKV, 8 s.</summary>
+    public static string HevcDtsMkv() => HevcDts.Value;
+
+    /// <summary>HEVC 320x240 24 fps + AAC (ADTS) stereo in MPEG-TS, 8 s, starting at about 1.4 s.</summary>
+    public static string HevcAacTs() => HevcAacMpegTs.Value;
 
     private static string Generate(string fileName, Func<string, string> buildInputsAndOutputArgs)
     {

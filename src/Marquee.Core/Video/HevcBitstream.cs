@@ -1,6 +1,6 @@
 namespace Marquee.Core.Video;
 
-/// <summary>Conversion of MKV/MP4 length-prefixed NAL units to Annex-B.</summary>
+/// <summary>Conversion of MKV/MP4 length-prefixed NAL units to Annex-B, and filtering of Annex-B (MPEG-TS) NAL units.</summary>
 public static class HevcBitstream
 {
     private static readonly byte[] StartCode = [0, 0, 0, 1];
@@ -65,6 +65,59 @@ public static class HevcBitstream
             i += len;
         }
         return output.AsSpan(0, o).ToArray();
+    }
+
+    /// <summary>
+    /// True when the data starts with an Annex-B start code (00 00 01 or 00 00 00 01). MPEG-TS (and AVI) extradata is
+    /// already Annex-B parameter sets; MKV/MP4 extradata is an hvcC/avcC record, which never starts that way
+    /// (its first byte, configurationVersion, is 1).
+    /// </summary>
+    public static bool IsAnnexB(ReadOnlySpan<byte> data) =>
+        data.Length >= 3 && data[0] == 0 && data[1] == 0 && (data[2] == 1 || (data.Length >= 4 && data[2] == 0 && data[3] == 1));
+
+    /// <summary>
+    /// Removes Annex-B NAL units whose HEVC type is in <paramref name="dropNalTypes"/>; returns the data unchanged when
+    /// there is nothing to drop. NAL units are split at 3- and 4-byte start codes.
+    /// </summary>
+    public static byte[] FilterAnnexB(byte[] annexB, ISet<int>? dropNalTypes)
+    {
+        if (dropNalTypes is null || dropNalTypes.Count == 0) return annexB;
+        var output = new byte[annexB.Length];
+        int o = 0;
+        int start = NextStartCode(annexB, 0, out int codeLength);
+        if (start < 0) return annexB; // not Annex-B after all: leave it to the decoder
+        while (start >= 0)
+        {
+            int payload = start + codeLength;
+            int next = NextStartCode(annexB, payload, out int nextCodeLength);
+            int end = next < 0 ? annexB.Length : next;
+            bool drop = payload < end && dropNalTypes.Contains((annexB[payload] >> 1) & 0x3F);
+            if (!drop)
+            {
+                annexB.AsSpan(start, end - start).CopyTo(output.AsSpan(o));
+                o += end - start;
+            }
+            start = next;
+            codeLength = nextCodeLength;
+        }
+        return output.AsSpan(0, o).ToArray();
+    }
+
+    /// <summary>Offset of the next start code at or after <paramref name="from"/> (a 4-byte one counts from its first zero), or -1.</summary>
+    private static int NextStartCode(byte[] data, int from, out int length)
+    {
+        for (int i = from; i + 2 < data.Length; i++)
+        {
+            if (data[i] != 0 || data[i + 1] != 0) continue;
+            if (data[i + 2] == 1)
+            {
+                bool four = i > from && data[i - 1] == 0;
+                length = four ? 4 : 3;
+                return four ? i - 1 : i;
+            }
+        }
+        length = 0;
+        return -1;
     }
 
     private static int AppendNal(byte[] data, int pos, MemoryStream ms)

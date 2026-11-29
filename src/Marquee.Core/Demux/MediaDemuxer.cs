@@ -57,12 +57,22 @@ public sealed unsafe class MediaDemuxer : IDisposable
         Duration = format->duration != ffmpeg.AV_NOPTS_VALUE && format->duration > 0
             ? TimeSpan.FromTicks(Rescale(format->duration, 1, ffmpeg.AV_TIME_BASE))
             : TimeSpan.Zero;
+
+        StartTime = format->start_time != ffmpeg.AV_NOPTS_VALUE
+            ? TimeSpan.FromTicks(Rescale(format->start_time, 1, ffmpeg.AV_TIME_BASE))
+            : null;
     }
 
     public IReadOnlyList<StreamInfo> Streams { get; }
 
     /// <summary>Container duration, or <see cref="TimeSpan.Zero"/> when unknown.</summary>
     public TimeSpan Duration { get; }
+
+    /// <summary>
+    /// The container's first timestamp over all streams (same time domain as <see cref="DemuxPacket.Timestamp"/>),
+    /// or null when unknown. See <see cref="StreamInfo.StartTime"/> for one stream's.
+    /// </summary>
+    public TimeSpan? StartTime { get; }
 
     public static MediaDemuxer Open(IByteSource source)
     {
@@ -313,7 +323,8 @@ public sealed unsafe class MediaDemuxer : IDisposable
             ColorRange: (int)par->color_range,
             ExtraData: extraData,
             Dovi: ReadDovi(par),
-            IsAttachedPicture: (disposition & ffmpeg.AV_DISPOSITION_ATTACHED_PIC) != 0);
+            IsAttachedPicture: (disposition & ffmpeg.AV_DISPOSITION_ATTACHED_PIC) != 0,
+            StartTime: stream->start_time != ffmpeg.AV_NOPTS_VALUE ? ToTime(stream->start_time, stream->time_base) : null);
     }
 
     /// <summary>

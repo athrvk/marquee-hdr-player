@@ -64,6 +64,34 @@ public class PcmDecoderTests
     }
 
     [FfmpegFact]
+    public void Decodes_dts_51_to_6ch_float()
+    {
+        // StreamInfo.CodecName is FFmpeg's codec name ("dts"), but FFmpeg's DTS decoder is called "dca".
+        using var source = new FileByteSource(SyntheticClips.HevcDtsMkv());
+        using var demuxer = MediaDemuxer.Open(source);
+        var audio = demuxer.Streams.Single(s => s.Kind == StreamKind.Audio);
+        Assert.Equal("dts", audio.CodecName);
+        using var decoder = new PcmDecoder(audio);
+
+        var props = decoder.OutputProperties;
+        Assert.Equal(6u, props.ChannelCount);
+        Assert.Equal(48000u, props.SampleRate);
+        Assert.Equal("Float", props.Subtype);
+
+        var total = TimeSpan.Zero;
+        while (demuxer.TryReadPacket(out var packet))
+        {
+            if (packet.StreamIndex != audio.Index) continue;
+            foreach (var (samples, _, duration) in decoder.Decode(packet))
+            {
+                Assert.Equal(0, samples.Length % (6 * sizeof(float)));
+                total += duration;
+            }
+        }
+        Assert.InRange(total.TotalSeconds, 7.9, 8.1);
+    }
+
+    [FfmpegFact]
     public void Flush_after_seek_produces_no_stale_samples()
     {
         using var source = new FileByteSource(SyntheticClips.Eac3OnlyMkv());

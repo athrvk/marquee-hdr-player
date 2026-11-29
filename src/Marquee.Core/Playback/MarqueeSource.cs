@@ -33,6 +33,7 @@ public sealed class MarqueeSource : IDisposable
     private readonly PacketPump _pump;
     private readonly TimeSpan _frameDuration;
     private int _disposed;
+    private int _started;
     private int _videoSamplesServed;
     private int _audioSamplesServed;
     private readonly IReadOnlyList<string> _openNotes;
@@ -47,6 +48,7 @@ public sealed class MarqueeSource : IDisposable
         _openNotes = openNotes;
         Video = video;
         Audio = audio;
+        StartPosition = FirstTimestamp(demuxer, video, audio);
 
         var lanes = new List<PumpStream>();
         var descriptors = new List<IMediaStreamDescriptor>();
@@ -116,6 +118,14 @@ public sealed class MarqueeSource : IDisposable
             lock (_logGate) _log -= value;
         }
     }
+
+    /// <summary>
+    /// Where playback starts: the earliest first timestamp of the played streams (MPEG-TS files start well after 0),
+    /// else the container's, else 0. Reported as the actual start position on the first Starting request; Media
+    /// Foundation then counts the playback position from it (0 at the first sample, matching <c>Mss.Duration</c>, the
+    /// content's length), instead of from 0 in raw timestamps.
+    /// </summary>
+    internal TimeSpan StartPosition { get; }
 
     /// <summary>Completes when the pump thread has stopped and freed the demuxer and decoder.</summary>
     internal Task PumpExited => _pump.Exited;
@@ -216,11 +226,31 @@ public sealed class MarqueeSource : IDisposable
     private static PumpSample Compressed(DemuxPacket p, byte[] data, bool isKeyframe) =>
         new(data, p.Timestamp, p.DecodeTimestamp ?? p.Timestamp, p.Duration, isKeyframe);
 
+    /// <summary>
+    /// Called from the constructor before the pump starts, and reads only values the demuxer computed at Open.
+    /// Clamped at 0 (MP4 audio priming can give a slightly negative start).
+    /// </summary>
+    private static TimeSpan FirstTimestamp(MediaDemuxer demuxer, StreamInfo? video, StreamInfo? audio)
+    {
+        TimeSpan? first = null;
+        foreach (var s in new[] { video, audio })
+        {
+            if (s?.StartTime is { } t && (first is null || t < first)) first = t;
+        }
+        first ??= demuxer.StartTime;
+        return first is { } value && value > TimeSpan.Zero ? value : TimeSpan.Zero;
+    }
+
+    /// <summary>
+    /// The first Starting request (playback beginning) gets <see cref="StartPosition"/>. Later ones are a resume after
+    /// a pause; there is no seeking, so the position is left where Media Foundation has it.
+    /// </summary>
     private void OnStarting(MediaStreamSource sender, MediaStreamSourceStartingEventArgs args)
     {
         try
         {
-            args.Request.SetActualStartPosition(TimeSpan.Zero);
+            if (Interlocked.Exchange(ref _started, 1) == 0)
+                args.Request.SetActualStartPosition(StartPosition);
         }
         catch (Exception ex)
         {
@@ -264,9 +294,24 @@ public sealed class MarqueeSource : IDisposable
         {
             bool isVideo = request.StreamDescriptor is VideoStreamDescriptor;
             var stream = isVideo ? Video : Audio;
-            var sample = stream is null ? null : await _pump.ReadAsync(stream.Index).ConfigureAwait(false);
-            request.Sample = sample is null ? null : ToMediaSample(sample, isVideo);
-            if (sample is not null)
+            MediaStreamSample? converted = null;
+            while (stream is not null && converted is null)
+            {
+                var sample = await _pump.ReadAsync(stream.Index).ConfigureAwait(false);
+                if (sample is null) break; // the stream ended
+                try
+                {
+                    converted = ToMediaSample(sample, isVideo);
+                }
+                catch (Exception ex)
+                {
+                    // A null sample would end this stream for Media Foundation: skip this one and serve the next.
+                    RaiseLog($"skipped a sample on stream {stream.Index} at {sample.Timestamp}: " +
+                        $"{ex.GetType().Name} 0x{ex.HResult:X8} {ex.Message}");
+                }
+            }
+            request.Sample = converted;
+            if (converted is not null)
             {
                 if (isVideo) Interlocked.Increment(ref _videoSamplesServed);
                 else Interlocked.Increment(ref _audioSamplesServed);

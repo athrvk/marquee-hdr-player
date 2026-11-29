@@ -33,9 +33,14 @@ public static class VideoFormatBuilder
         }
     }
 
+    /// <summary>
+    /// MKV/MP4 carry an hvcC record and length-prefixed packets. MPEG-TS (and AVI) carry Annex-B parameter sets as the
+    /// extradata and Annex-B packets, which pass through (minus the profile 7 drop set).
+    /// </summary>
     private static VideoPlan BuildHevc(StreamInfo video, bool dolbyVisionInstalled)
     {
-        var (lengthSize, header) = HevcBitstream.ParseHvcC(video.ExtraData);
+        bool annexB = HevcBitstream.IsAnnexB(video.ExtraData);
+        var (lengthSize, header) = annexB ? (0, video.ExtraData) : HevcBitstream.ParseHvcC(video.ExtraData);
         var props = Create(VideoEncodingProperties.CreateHevc(), "HEVC", video);
         props.Properties[SequenceHeader] = header;
 
@@ -56,21 +61,31 @@ public static class VideoFormatBuilder
             props.Properties[DvRpuNalType] = 62u;
         }
 
-        return new VideoPlan(props, p => WithParameterSets(p, header, HevcBitstream.ToAnnexB(p.Data, lengthSize, drop)), dvCodec);
-    }
-
-    private static VideoPlan BuildH264(StreamInfo video)
-    {
-        var (lengthSize, header) = HevcBitstream.ParseAvcC(video.ExtraData);
-        var props = Create(VideoEncodingProperties.CreateH264(), "H264", video);
-        props.Properties[SequenceHeader] = header;
-        return new VideoPlan(props, p => WithParameterSets(p, header, HevcBitstream.ToAnnexB(p.Data, lengthSize)), null);
+        Func<DemuxPacket, byte[]> toAnnexB = annexB
+            ? p => HevcBitstream.FilterAnnexB(p.Data, drop)
+            : p => HevcBitstream.ToAnnexB(p.Data, lengthSize, drop);
+        return new VideoPlan(props, p => WithParameterSets(p, header, toAnnexB(p)), dvCodec);
     }
 
     /// <summary>
-    /// Prefixes keyframes with the Annex-B parameter sets (VPS/SPS/PPS, from hvcC/avcC). Media Foundation's decoder
-    /// behind a MediaStreamSource does not use MF_MT_MPEG_SEQUENCE_HEADER, and MP4/MKV keyframes usually carry no
-    /// in-band parameter sets, so without this it never decodes a frame. Repeating them is legal and harmless.
+    /// MKV/MP4 carry an avcC record and length-prefixed packets. MPEG-TS (and AVI) carry Annex-B parameter sets as the
+    /// extradata and Annex-B packets, which pass through unchanged.
+    /// </summary>
+    private static VideoPlan BuildH264(StreamInfo video)
+    {
+        bool annexB = HevcBitstream.IsAnnexB(video.ExtraData);
+        var (lengthSize, header) = annexB ? (0, video.ExtraData) : HevcBitstream.ParseAvcC(video.ExtraData);
+        var props = Create(VideoEncodingProperties.CreateH264(), "H264", video);
+        props.Properties[SequenceHeader] = header;
+        Func<DemuxPacket, byte[]> toAnnexB = annexB ? p => p.Data : p => HevcBitstream.ToAnnexB(p.Data, lengthSize);
+        return new VideoPlan(props, p => WithParameterSets(p, header, toAnnexB(p)), null);
+    }
+
+    /// <summary>
+    /// Prefixes keyframes with the Annex-B parameter sets (VPS/SPS/PPS, from hvcC/avcC or Annex-B extradata). Media
+    /// Foundation's decoder behind a MediaStreamSource does not use MF_MT_MPEG_SEQUENCE_HEADER, and MP4/MKV keyframes
+    /// usually carry no in-band parameter sets, so without this it never decodes a frame. Repeating them is legal and
+    /// harmless (MPEG-TS keyframes usually carry them already).
     /// </summary>
     private static byte[] WithParameterSets(DemuxPacket packet, byte[] header, byte[] annexB)
     {
