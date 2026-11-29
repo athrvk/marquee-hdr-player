@@ -272,8 +272,7 @@ public sealed class ResilientHttpSource : IByteSource
         _attempt++;
         SetState(new SourceState.Retrying(_attempt, reason));
 
-        var backoff = _options.Backoff;
-        TimeSpan delay = backoff.Count == 0 ? TimeSpan.Zero : backoff[Math.Min(_attempt - 1, backoff.Count - 1)];
+        TimeSpan delay = _options.BackoffFor(_attempt);
         if (delay > remaining)
         {
             delay = remaining;

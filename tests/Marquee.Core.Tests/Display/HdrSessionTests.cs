@@ -154,6 +154,43 @@ public sealed class HdrSessionTests : IDisposable
     }
 
     [Fact]
+    public void Dispose_with_an_unreadable_state_file_does_not_throw_and_keeps_the_entries()
+    {
+        _display.Supported.Add(MonitorA);
+        var session = NewSession();
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+        var before = File.ReadAllText(_state);
+
+        using (new FileStream(_state, FileMode.Open, FileAccess.Read, FileShare.None)) // another process holds it
+        {
+            var ex = Record.Exception(session.Dispose);
+            Assert.Null(ex);
+        }
+
+        Assert.DoesNotContain(MonitorA, _display.Enabled); // the display itself is still put back
+        Assert.Equal(before, File.ReadAllText(_state));     // not treated as corrupt and replaced
+        Assert.Contains(_log, l => l.Contains("cannot read restore file"));
+    }
+
+    [Fact]
+    public void Move_with_an_unreadable_state_file_does_not_throw()
+    {
+        _display.Supported.Add(MonitorA);
+        _display.Supported.Add(MonitorB);
+        using var session = NewSession();
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+
+        using (new FileStream(_state, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var ex = Record.Exception(() => session.MoveTo(MonitorB, contentIsHdr: true));
+            Assert.Null(ex);
+        }
+
+        Assert.DoesNotContain(MonitorA, _display.Enabled);
+        Assert.DoesNotContain(MonitorB, _display.Enabled); // no record could be written, so B is not switched
+    }
+
+    [Fact]
     public void Failed_switch_is_logged_and_does_not_throw()
     {
         _display.Supported.Add(MonitorA);

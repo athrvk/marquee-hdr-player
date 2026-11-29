@@ -207,14 +207,25 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
         return string.Equals(display.StableId(e.Target), e.DevicePath, StringComparison.OrdinalIgnoreCase) ? e.Target : null;
     }
 
-    /// <summary>Read-modify-write of the restore file. A corrupt file counts as empty.</summary>
+    /// <summary>
+    /// Read-modify-write of the restore file. A corrupt file counts as empty. A file that can't be read (locked, no
+    /// access) is left as it is, since replacing it would drop other entries: logged, and false.
+    /// </summary>
     private bool TryUpdateEntries(Func<IReadOnlyList<Entry>, List<Entry>> update)
     {
         IReadOnlyList<Entry> current = [];
-        if (File.Exists(stateFilePath) && !TryReadEntries(stateFilePath, out current))
+        try
         {
-            Log("hdr: restore file is corrupt, replacing it");
-            current = [];
+            if (File.Exists(stateFilePath) && !TryReadEntries(stateFilePath, out current))
+            {
+                Log("hdr: restore file is corrupt, replacing it");
+                current = [];
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log($"hdr: cannot read restore file, leaving it as it is: {ex.Message}");
+            return false;
         }
         return WriteOrDelete(stateFilePath, update(current), log);
     }
@@ -252,7 +263,10 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
         }
     }
 
-    /// <summary>Strict parse: any missing or mistyped required field makes the whole file corrupt.</summary>
+    /// <summary>
+    /// Strict parse: any missing or mistyped required field makes the whole file corrupt (false). A read failure
+    /// (<see cref="IOException"/>, <see cref="UnauthorizedAccessException"/>) is not corruption and propagates.
+    /// </summary>
     private static bool TryReadEntries(string path, out IReadOnlyList<Entry> entries)
     {
         entries = [];
