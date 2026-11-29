@@ -45,6 +45,9 @@ public sealed class MarqueeSource : IDisposable
     private SourceState _sourceState = new SourceState.Streaming();
     private Action<SourceState>? _sourceStateChanged;
     private Action<EndReason, string?>? _ended;
+    private Action<bool>? _starvationChanged;
+    private readonly object _starveGate = new();
+    private int _waiting; // requests waiting on the pump; guarded by _starveGate
     private Action<TimeSpan, TimeSpan>? _seekLanded;
     private int _started;
     private int _videoSamplesServed;
@@ -222,6 +225,21 @@ public sealed class MarqueeSource : IDisposable
         remove { lock (_logGate) _seekLanded -= value; }
     }
 
+    /// <summary>
+    /// Raised with true when a sample request starts waiting on the pump (Media Foundation is asking and nothing is queued: the
+    /// picture or sound would run dry) and with false when none is waiting any more. Only transitions are raised, on a background
+    /// thread, in order; every short wait counts, so the consumer applies its own threshold (PlaybackStatus: 1 s). Handlers must
+    /// be quick and thread-safe; exceptions they throw are swallowed. Nothing is raised after <see cref="Dispose"/>.
+    /// </summary>
+    public event Action<bool>? StarvationChanged
+    {
+        add { lock (_logGate) _starvationChanged += value; }
+        remove { lock (_logGate) _starvationChanged -= value; }
+    }
+
+    /// <summary>True while at least one sample request is waiting on the pump.</summary>
+    public bool IsStarved { get { lock (_starveGate) return _waiting > 0; } }
+
     /// <summary>How the source ended on its own (the latest end), or null while running, after a seek, or if it was disposed first.</summary>
     public EndReason? EndedWith => _pump.EndedWith;
 
@@ -390,6 +408,25 @@ public sealed class MarqueeSource : IDisposable
         {
             try { handler(target, actual); }
             catch { /* a subscriber must not break the seek */ }
+        }
+    }
+
+    private void AdjustWaiting(int delta)
+    {
+        lock (_starveGate)
+        {
+            _waiting += delta;
+            bool transition = delta > 0 ? _waiting == 1 : _waiting == 0;
+            if (!transition || Volatile.Read(ref _disposed) != 0) return;
+            Action<bool>? handlers;
+            lock (_logGate) handlers = _starvationChanged;
+            if (handlers is null) return;
+            // Raised under the gate so the true/false order is the order of the transitions.
+            foreach (Action<bool> handler in handlers.GetInvocationList())
+            {
+                try { handler(_waiting > 0); }
+                catch { /* a subscriber must not break serving */ }
+            }
         }
     }
 
@@ -615,7 +652,12 @@ public sealed class MarqueeSource : IDisposable
             bool answered = false, stale = false;
             while (stream is not null && !answered && !stale)
             {
-                var read = await _pump.ReadAsync(stream.Index, generation).ConfigureAwait(false);
+                var readTask = _pump.ReadAsync(stream.Index, generation);
+                bool waiting = !readTask.IsCompleted; // a sample already queued is not starvation
+                if (waiting) AdjustWaiting(+1);
+                PumpRead read;
+                try { read = await readTask.ConfigureAwait(false); }
+                finally { if (waiting) AdjustWaiting(-1); }
                 stale = read.Stale;
                 if (read.Sample is not { } sample) break; // stale, or the stream ended
                 MediaStreamSample converted;

@@ -6,9 +6,10 @@ namespace Marquee.Core.Playback;
 /// What the user should see about the stream's health: a buffering line once playback has been starved for
 /// <see cref="BufferingDelay"/>, and a one-line error when the source failed for good.
 /// <para>
-/// Starvation is either the Media Foundation session buffering or the byte source retrying; it counts from when the
-/// first of them starts until both have ended. A shorter blip never shows. A failed source ends starvation for good
-/// (a Retrying just before a Failed must not flash "Buffering").
+/// Starved means the player is out of data while playing: Media Foundation reports buffering, or the source has a sample
+/// request waiting on the pump (<see cref="OnStarvation"/>), and playback is not paused. It counts from when the first of
+/// them starts until neither holds. A shorter blip never shows. The byte source retrying alone is not starvation (the
+/// read-ahead keeps playing through an outage); only a failed source matters here, and it ends starvation for good.
 /// </para>
 /// Inputs may be called from any thread. <see cref="Changed"/> is raised on the calling thread (or the timer's), outside
 /// the lock; handlers must be quick and marshal to the UI themselves.
@@ -18,7 +19,7 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
     public static readonly TimeSpan BufferingDelay = TimeSpan.FromSeconds(1);
 
     private readonly object _gate = new();
-    private bool _buffering, _retrying, _failed, _show;
+    private bool _buffering, _starved, _paused, _failed, _show;
     private string? _error, _rawDetail;
     private bool _disposed;
     private ITimer? _timer;
@@ -39,15 +40,17 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
 
     public void OnBufferingEnded() => Update(() => _buffering = false);
 
+    /// <summary>A source state: only Failed matters (it ends starvation); Retrying and Streaming are diagnostics.</summary>
     public void OnSourceState(SourceState state) => Update(() =>
     {
-        switch (state)
-        {
-            case SourceState.Retrying: _retrying = !_failed; break;
-            case SourceState.Streaming: _retrying = false; break;
-            case SourceState.Failed: _retrying = false; _failed = true; break;
-        }
+        if (state is SourceState.Failed) _failed = true;
     });
+
+    /// <summary>The source has (true) or no longer has (false) a sample request waiting on the pump.</summary>
+    public void OnStarvation(bool starved) => Update(() => _starved = starved);
+
+    /// <summary>The session is paused (true) or not: starvation while paused never shows the line.</summary>
+    public void OnPaused(bool paused) => Update(() => _paused = paused);
 
     public void OnEnded(EndReason reason, string? detail)
     {
@@ -55,7 +58,6 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
         Update(() =>
         {
             _failed = true;
-            _retrying = false;
             _error = ErrorMessages.From(detail);
             _rawDetail = detail;
         });
@@ -75,7 +77,7 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
         }
     }
 
-    private bool Starved => (_buffering || _retrying) && !_failed;
+    private bool Starved => (_buffering || _starved) && !_paused && !_failed;
 
     private void Update(Action apply, bool restartWait = false)
     {

@@ -74,4 +74,67 @@ public class HttpPlaybackTests
         Assert.IsType<SourceState.Failed>(states.Last());
         await source.PumpExited.WaitAsync(TimeSpan.FromSeconds(5)); // the pump thread stopped: nothing hangs
     }
+
+    /// <summary>Starvation transitions with their <see cref="Environment.TickCount64"/> times.</summary>
+    private static ConcurrentQueue<(long Tick, bool Starved)> RecordStarvation(MarqueeSource source)
+    {
+        var events = new ConcurrentQueue<(long, bool)>();
+        source.StarvationChanged += s => events.Enqueue((Environment.TickCount64, s));
+        return events;
+    }
+
+    [FfmpegFact]
+    public async Task Starvation_is_signalled_when_a_stall_drains_playback()
+    {
+        var bytes = File.ReadAllBytes(SyntheticClips.HevcEac3Mkv());
+        // Early and longer than the media queued ahead of it: playback runs dry during the outage.
+        var handler = new FakeHttpHandler(bytes) { PauseAt = bytes.Length / 10, PauseFor = TimeSpan.FromSeconds(1.8) };
+        var states = new ConcurrentQueue<SourceState>();
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = OpenOverHttp(handler, env, states);
+        var events = RecordStarvation(source);
+
+        var result = await MarqueeSourceTests.PlayAsync(source, MarqueeSourceTests.EndTimeout);
+
+        MarqueeSourceTests.AssertPlayedToEnd(source, result);
+        long end = handler.PauseEndsAt ?? throw new Xunit.Sdk.XunitException("the pause never began");
+        long start = end - 1800;
+        var seen = events.ToArray();
+        string trace = $"events (ms from pause start): [{string.Join(", ", seen.Select(e => $"{e.Tick - start}:{e.Starved}"))}] {result}";
+        // Still starved a moment before the outage ended: raised during it, and not cleared until data came back.
+        var last = seen.LastOrDefault(e => e.Tick <= end - 300);
+        Assert.True(last.Tick != 0 && last.Starved, $"not starved late in the outage: {trace}");
+        var raised = seen.First(e => e.Starved && e.Tick >= start - 200);
+        Assert.True(raised.Tick - start < 1500, $"starvation came too late after the outage began: {trace}");
+        Assert.False(seen[^1].Starved, $"starvation never cleared: {trace}");
+        Assert.False(source.IsStarved);
+    }
+
+    [FfmpegFact]
+    public async Task A_short_stall_covered_by_buffered_data_never_starves_for_a_second()
+    {
+        var bytes = File.ReadAllBytes(SyntheticClips.HevcEac3Mkv());
+        var handler = new FakeHttpHandler(bytes) { PauseAt = bytes.Length * 4L / 10, PauseFor = TimeSpan.FromMilliseconds(300) };
+        var states = new ConcurrentQueue<SourceState>();
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = OpenOverHttp(handler, env, states);
+        var events = RecordStarvation(source);
+
+        var result = await MarqueeSourceTests.PlayAsync(source, MarqueeSourceTests.EndTimeout);
+
+        MarqueeSourceTests.AssertPlayedToEnd(source, result);
+        long start = (handler.PauseEndsAt ?? throw new Xunit.Sdk.XunitException("the pause never began")) - 300;
+        var seen = events.Where(e => e.Tick >= start - 200).ToArray();
+        string trace = $"events (ms from pause start): [{string.Join(", ", seen.Select(e => $"{e.Tick - start}:{e.Starved}"))}] {result}";
+        long? since = null;
+        foreach (var (tick, starved) in seen)
+        {
+            if (starved) since = tick;
+            else if (since is { } s)
+            {
+                Assert.True(tick - s < 1000, $"starved for {tick - s} ms: {trace}"); // the line's 1 s rule would not show
+                since = null;
+            }
+        }
+    }
 }

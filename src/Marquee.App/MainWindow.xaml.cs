@@ -111,6 +111,8 @@ public sealed partial class MainWindow : Window
             _source = source;
             source.Log += msg => AppLog.Info($"core: {msg}");
             source.SourceStateChanged += _status.OnSourceState;
+            source.StarvationChanged += _status.OnStarvation; // a sample request waiting on the pump; the 1 s rule is in the model
+            _status.OnStarvation(source.IsStarved);
             source.Ended += (reason, detail) =>
             {
                 if (reason == EndReason.SourceFailed) AppLog.Error($"source failed: {detail}"); // raw detail: log only
@@ -259,7 +261,11 @@ public sealed partial class MainWindow : Window
             _seekTest?.Abort("MediaEnded");
         };
         var session = _player.PlaybackSession;
-        session.PlaybackStateChanged += (s, _) => AppLog.Info($"state={s.PlaybackState} pos={s.Position:hh\\:mm\\:ss\\.f}");
+        session.PlaybackStateChanged += (s, _) =>
+        {
+            AppLog.Info($"state={s.PlaybackState} pos={s.Position:hh\\:mm\\:ss\\.f}");
+            _status.OnPaused(s.PlaybackState == MediaPlaybackState.Paused);
+        };
         session.BufferingStarted += (s, _) =>
         {
             AppLog.Warn($"buffering started pos={s.Position:hh\\:mm\\:ss\\.f}");

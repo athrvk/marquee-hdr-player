@@ -43,13 +43,47 @@ public class PlaybackStatusTests
     }
 
     [Fact]
-    public void Source_retrying_counts_as_starvation_and_streaming_clears_it()
+    public void Source_retrying_alone_never_shows_the_line()
+    {
+        // The read-ahead keeps playing through an outage: a retrying source is not starvation.
+        var (status, clock, shown) = Create();
+        status.OnSourceState(new SourceState.Retrying(1, "stalled"));
+        clock.Advance(Second * 30);
+        Assert.False(status.ShowBuffering);
+        status.OnSourceState(new SourceState.Streaming());
+        Assert.Empty(shown);
+    }
+
+    [Fact]
+    public void Starvation_for_1s_shows_and_a_served_sample_clears_it()
     {
         var (status, clock, _) = Create();
-        status.OnSourceState(new SourceState.Retrying(1, "stalled"));
-        clock.Advance(Second);
+        status.OnStarvation(true);
+        clock.Advance(TimeSpan.FromSeconds(0.9));
+        Assert.False(status.ShowBuffering);
+        clock.Advance(TimeSpan.FromSeconds(0.1));
         Assert.True(status.ShowBuffering);
-        status.OnSourceState(new SourceState.Streaming());
+        status.OnStarvation(false);
+        Assert.False(status.ShowBuffering);
+    }
+
+    [Fact]
+    public void Starvation_while_paused_never_shows_and_resuming_while_starved_starts_the_wait()
+    {
+        var (status, clock, shown) = Create();
+        status.OnPaused(true);
+        status.OnStarvation(true);
+        status.OnBufferingStarted();
+        clock.Advance(Second * 10);
+        Assert.False(status.ShowBuffering);
+        Assert.Empty(shown);
+
+        status.OnPaused(false);
+        clock.Advance(TimeSpan.FromSeconds(0.9));
+        Assert.False(status.ShowBuffering);
+        clock.Advance(TimeSpan.FromSeconds(0.1));
+        Assert.True(status.ShowBuffering);
+        status.OnPaused(true);
         Assert.False(status.ShowBuffering);
     }
 
@@ -57,7 +91,7 @@ public class PlaybackStatusTests
     public void Source_failed_end_sets_one_line_error()
     {
         var (status, clock, _) = Create();
-        status.OnSourceState(new SourceState.Retrying(3, "stalled"));
+        status.OnStarvation(true);
         clock.Advance(Second * 2);
         Assert.True(status.ShowBuffering);
 
@@ -72,7 +106,7 @@ public class PlaybackStatusTests
     public void Source_failed_wins_over_a_retrying_just_before_it()
     {
         var (status, clock, _) = Create();
-        status.OnSourceState(new SourceState.Retrying(9, "stalled"));
+        status.OnStarvation(true);
         status.OnSourceState(new SourceState.Failed("gave up"));
         status.OnEnded(EndReason.SourceFailed, "SocketException: Connection refused (10.0.0.5:8080)");
         clock.Advance(Second * 5);
@@ -96,12 +130,12 @@ public class PlaybackStatusTests
     {
         var (status, clock, _) = Create();
         status.OnBufferingStarted();
-        status.OnSourceState(new SourceState.Retrying(1, "stalled"));
+        status.OnStarvation(true);
         clock.Advance(Second);
         Assert.True(status.ShowBuffering);
         status.OnBufferingEnded();
         Assert.True(status.ShowBuffering);
-        status.OnSourceState(new SourceState.Streaming());
+        status.OnStarvation(false);
         Assert.False(status.ShowBuffering);
     }
 
