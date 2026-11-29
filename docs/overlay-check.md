@@ -27,3 +27,17 @@ Run: `Marquee.exe <stream> --overlay-check` on the Stremio stream. Each phase la
 
 **Result:** XAML overlays drawn over the DV `MediaPlayerElement` keep the monitor in Dolby Vision. Plain white XAML text is comfortable on
 HDR. The intermission UI design can proceed as specified.
+
+## Auto-HDR (plan Task 11, after the final-review fix wave)
+
+Finding that motivated it: with Windows HDR off, the DV plugin loads, but the monitor stays out of Dolby Vision mode (tone-mapped, no logo).
+
+| Check | Result |
+|---|---|
+| HDR on + SDR clip (read-only) | detected `enabled=True` (INFO_2 value 0x33, activeColorMode 2); the setting was left alone; no state file |
+| HDR off + DV clip | Marquee switched HDR on before opening, then showed the DV logo + picture (and Atmos patterned noise) |
+| Close the window | HDR switched back off; the state file was removed; the process exited in about 0.9 s |
+| Force-kill mid-playback, relaunch on an SDR clip | at startup: "restoring … left on by a previous run". HDR was off on the monitor; the state file was removed |
+
+**Result:** auto-HDR switches on, restores on close and recovers after a crash, as the spec requires.
+
