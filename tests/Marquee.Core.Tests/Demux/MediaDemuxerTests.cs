@@ -1,0 +1,200 @@
+using FFmpeg.AutoGen;
+using Marquee.Core.Demux;
+using Marquee.Core.IO;
+using Marquee.Core.Tests.Fixtures;
+
+namespace Marquee.Core.Tests.Demux;
+
+public class MediaDemuxerTests
+{
+    private static List<DemuxPacket> ReadAll(MediaDemuxer demuxer)
+    {
+        var packets = new List<DemuxPacket>();
+        while (demuxer.TryReadPacket(out var packet)) packets.Add(packet);
+        return packets;
+    }
+
+    [FfmpegFact]
+    public void Lists_streams_with_languages_and_flags()
+    {
+        using var source = new FileByteSource(SyntheticClips.HevcEac3Mkv());
+        using var demuxer = MediaDemuxer.Open(source);
+
+        Assert.Equal(4, demuxer.Streams.Count);
+        Assert.InRange(demuxer.Duration.TotalSeconds, 7.9, 8.1);
+
+        var video = demuxer.Streams[0];
+        Assert.Equal(0, video.Index);
+        Assert.Equal(StreamKind.Video, video.Kind);
+        Assert.Equal("hevc", video.CodecName);
+        Assert.Equal(320, video.Width);
+        Assert.Equal(240, video.Height);
+        Assert.Equal(24.0, video.FrameRate, 3);
+        Assert.NotEmpty(video.ExtraData);
+        Assert.Null(video.Dovi);
+
+        var eac3 = demuxer.Streams[1];
+        Assert.Equal(StreamKind.Audio, eac3.Kind);
+        Assert.Equal("eac3", eac3.CodecName);
+        Assert.Equal(6, eac3.Channels);
+        Assert.Equal(0x60FUL, eac3.ChannelLayoutMask); // 5.1(side): FL FR FC LFE SL SR
+        Assert.Equal(48000, eac3.SampleRate);
+        Assert.Equal("eng", eac3.Language);
+        Assert.True(eac3.IsDefault);
+        Assert.False(eac3.IsForced);
+
+        var ac3 = demuxer.Streams[2];
+        Assert.Equal(StreamKind.Audio, ac3.Kind);
+        Assert.Equal("ac3", ac3.CodecName);
+        Assert.Equal(2, ac3.Channels);
+        Assert.Equal("rus", ac3.Language);
+        Assert.False(ac3.IsDefault);
+
+        var subs = demuxer.Streams[3];
+        Assert.Equal(StreamKind.Subtitle, subs.Kind);
+        Assert.Equal("subrip", subs.CodecName);
+        Assert.Equal("spa", subs.Language);
+        Assert.True(subs.IsForced);
+        Assert.False(subs.IsCommentary);
+    }
+
+    [FfmpegFact]
+    public void First_video_packet_is_keyframe_and_timestamps_increase()
+    {
+        using var source = new FileByteSource(SyntheticClips.HevcEac3Mkv());
+        using var demuxer = MediaDemuxer.Open(source);
+
+        var packets = ReadAll(demuxer);
+        var video = packets.Where(p => p.StreamIndex == 0).ToList();
+        var audio = packets.Where(p => p.StreamIndex == 1).ToList();
+
+        Assert.NotEmpty(video);
+        Assert.True(video[0].IsKeyframe);
+        Assert.Equal(TimeSpan.Zero, video[0].Timestamp);
+        Assert.NotEmpty(video[0].Data);
+        for (int i = 1; i < video.Count; i++)
+            Assert.True(video[i].Timestamp > video[i - 1].Timestamp, $"video packet {i} did not advance");
+
+        Assert.NotEmpty(audio);
+        for (int i = 1; i < audio.Count; i++)
+            Assert.True(audio[i].Timestamp > audio[i - 1].Timestamp, $"audio packet {i} did not advance");
+    }
+
+    [FfmpegFact]
+    public void Seek_lands_on_keyframe_at_or_before_target()
+    {
+        using var source = new FileByteSource(SyntheticClips.HevcEac3Mkv());
+        using var demuxer = MediaDemuxer.Open(source);
+
+        var target = TimeSpan.FromSeconds(5.3);
+        demuxer.Seek(target);
+
+        DemuxPacket? firstVideo = null;
+        while (demuxer.TryReadPacket(out var packet))
+        {
+            if (packet.StreamIndex != 0) continue;
+            firstVideo = packet;
+            break;
+        }
+
+        Assert.NotNull(firstVideo);
+        Assert.True(firstVideo.IsKeyframe);
+        Assert.InRange(firstVideo.Timestamp, TimeSpan.FromSeconds(4), target);
+    }
+
+    [FfmpegFact]
+    public void Reads_mp4_too()
+    {
+        using var source = new FileByteSource(SyntheticClips.H264AacMp4());
+        using var demuxer = MediaDemuxer.Open(source);
+
+        var video = Assert.Single(demuxer.Streams, s => s.Kind == StreamKind.Video);
+        var audio = Assert.Single(demuxer.Streams, s => s.Kind == StreamKind.Audio);
+        Assert.Equal("h264", video.CodecName);
+        Assert.Equal("aac", audio.CodecName);
+        Assert.Equal(2, audio.Channels);
+
+        var packets = ReadAll(demuxer);
+        Assert.Contains(packets, p => p.StreamIndex == video.Index);
+        Assert.Contains(packets, p => p.StreamIndex == audio.Index);
+        Assert.True(packets.First(p => p.StreamIndex == video.Index).IsKeyframe);
+    }
+
+    [FfmpegFact]
+    public void Reads_to_eof_returns_false()
+    {
+        using var source = new FileByteSource(SyntheticClips.Eac3OnlyMkv());
+        using var demuxer = MediaDemuxer.Open(source);
+
+        var eac3 = Assert.Single(demuxer.Streams);
+        Assert.Equal("eac3", eac3.CodecName);
+
+        var packets = ReadAll(demuxer);
+        Assert.NotEmpty(packets);
+        Assert.InRange(packets[^1].Timestamp.TotalSeconds, 7.5, 8.1);
+
+        Assert.False(demuxer.TryReadPacket(out _));
+        Assert.False(demuxer.TryReadPacket(out _));
+    }
+
+    [Fact]
+    public void Missing_pts_falls_back_to_dts()
+    {
+        var timeBase = new AVRational { num = 1, den = 48000 };
+
+        Assert.Equal(TimeSpan.FromSeconds(1), MediaDemuxer.ResolveTimestamp(ffmpeg.AV_NOPTS_VALUE, dts: 48000, timeBase));
+        Assert.Equal(TimeSpan.FromSeconds(0.5), MediaDemuxer.ResolveTimestamp(24000, dts: 0, timeBase));
+        Assert.Null(MediaDemuxer.ResolveTimestamp(ffmpeg.AV_NOPTS_VALUE, ffmpeg.AV_NOPTS_VALUE, timeBase));
+
+        // A packet with neither timestamp is skipped (no packet produced).
+        Assert.Null(MediaDemuxer.CreatePacket(1, [1, 2, 3], ffmpeg.AV_NOPTS_VALUE, ffmpeg.AV_NOPTS_VALUE, 0, true, timeBase));
+
+        var fromDts = MediaDemuxer.CreatePacket(1, [1, 2, 3], ffmpeg.AV_NOPTS_VALUE, 48000, 1536, true, timeBase);
+        Assert.NotNull(fromDts);
+        Assert.Equal(TimeSpan.FromSeconds(1), fromDts.Timestamp);
+        Assert.Equal(TimeSpan.FromSeconds(1), fromDts.DecodeTimestamp);
+        Assert.Equal(TimeSpan.FromSeconds(1536.0 / 48000), fromDts.Duration);
+    }
+
+    [FfmpegFact]
+    public void Source_failure_surfaces_as_SourceFailedException()
+    {
+        var path = SyntheticClips.HevcEac3Mkv();
+
+        using (var failing = new FlakySource(new FileByteSource(path)) { Fail = true })
+            Assert.Throws<SourceFailedException>(() => MediaDemuxer.Open(failing));
+
+        using var source = new FlakySource(new FileByteSource(path));
+        using var demuxer = MediaDemuxer.Open(source);
+        source.Fail = true;
+        Assert.Throws<SourceFailedException>(() => ReadAll(demuxer));
+    }
+
+    [FfmpegFact]
+    public void Unknown_length_still_opens_and_reads()
+    {
+        using var source = new FlakySource(new FileByteSource(SyntheticClips.Eac3OnlyMkv())) { HideLength = true };
+        using var demuxer = MediaDemuxer.Open(source);
+
+        Assert.Single(demuxer.Streams);
+        Assert.NotEmpty(ReadAll(demuxer));
+    }
+
+    /// <summary>Wraps a source; can hide its length or fail every Read with SourceFailedException.</summary>
+    private sealed class FlakySource(IByteSource inner) : IByteSource
+    {
+        public bool Fail { get; set; }
+        public bool HideLength { get; init; }
+
+        public long Length => HideLength ? -1 : inner.Length;
+        public bool CanSeek => inner.CanSeek;
+        public long Position => inner.Position;
+
+        public int Read(Span<byte> buffer) =>
+            Fail ? throw new SourceFailedException("simulated permanent failure") : inner.Read(buffer);
+
+        public long Seek(long offset) => inner.Seek(offset);
+
+        public void Dispose() => inner.Dispose();
+    }
+}

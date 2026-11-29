@@ -1,0 +1,300 @@
+using System.Runtime.InteropServices;
+using FFmpeg.AutoGen;
+using Marquee.Core.IO;
+using Marquee.Core.Native;
+
+namespace Marquee.Core.Demux;
+
+/// <summary>
+/// Demuxes a container (MKV, MP4, ...) with libavformat, reading only through an <see cref="IByteSource"/>
+/// via a custom AVIO context; FFmpeg never opens a file or the network itself.
+/// <para>
+/// Ownership: the caller owns the source and must keep it alive until this demuxer is disposed.
+/// Threading: one thread (the demux thread) calls every member, including <see cref="Dispose"/>.
+/// To abort a blocked read from elsewhere, dispose the source; the blocked call then throws, and the
+/// demux thread disposes the demuxer afterwards.
+/// </para>
+/// <para>
+/// Source failures surface from <see cref="Open"/>, <see cref="TryReadPacket"/> and <see cref="Seek"/>
+/// as the source's own exception (typically <see cref="SourceFailedException"/>).
+/// </para>
+/// </summary>
+public sealed unsafe class MediaDemuxer : IDisposable
+{
+    private const int EAGAIN = 11;
+    private const long TicksPerSecond = TimeSpan.TicksPerSecond;
+
+    private readonly AvioBridge _bridge;
+    private AVFormatContext* _format;
+    private AVPacket* _packet;
+    private bool _eof;
+
+    private MediaDemuxer(AvioBridge bridge, AVFormatContext* format)
+    {
+        _bridge = bridge;
+        _format = format;
+        _packet = ffmpeg.av_packet_alloc();
+        if (_packet == null) throw new OutOfMemoryException("av_packet_alloc failed");
+
+        var streams = new StreamInfo[format->nb_streams];
+        for (int i = 0; i < streams.Length; i++) streams[i] = DescribeStream(format->streams[i]);
+        Streams = streams;
+
+        Duration = format->duration != ffmpeg.AV_NOPTS_VALUE && format->duration > 0
+            ? TimeSpan.FromTicks(Rescale(format->duration, 1, ffmpeg.AV_TIME_BASE))
+            : TimeSpan.Zero;
+    }
+
+    public IReadOnlyList<StreamInfo> Streams { get; }
+
+    /// <summary>Container duration, or <see cref="TimeSpan.Zero"/> when unknown.</summary>
+    public TimeSpan Duration { get; }
+
+    public static MediaDemuxer Open(IByteSource source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        FFmpegRuntime.Initialize();
+
+        var bridge = new AvioBridge(source);
+        AVFormatContext* format = null;
+        try
+        {
+            format = ffmpeg.avformat_alloc_context();
+            if (format == null) throw new OutOfMemoryException("avformat_alloc_context failed");
+            format->pb = bridge.Context;
+            format->flags |= ffmpeg.AVFMT_FLAG_CUSTOM_IO;
+
+            // On failure avformat_open_input frees the format context and nulls the pointer (not our pb).
+            int ret = ffmpeg.avformat_open_input(&format, null, null, null);
+            if (ret < 0)
+            {
+                bridge.ThrowIfFailed();
+                throw new InvalidDataException($"FFmpeg could not open the input: {ErrorText(ret)}");
+            }
+
+            ret = ffmpeg.avformat_find_stream_info(format, null);
+            bridge.ThrowIfReadFailed();
+            if (ret < 0)
+            {
+                bridge.ThrowIfFailed();
+                throw new InvalidDataException($"FFmpeg could not read stream info: {ErrorText(ret)}");
+            }
+
+            bridge.ClearSeekError();
+            return new MediaDemuxer(bridge, format);
+        }
+        catch
+        {
+            if (format != null) ffmpeg.avformat_close_input(&format);
+            bridge.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Reads the next packet that has a timestamp (packets with neither PTS nor DTS are skipped).
+    /// Returns false at the end of the stream, and keeps returning false afterwards.
+    /// </summary>
+    public bool TryReadPacket(out DemuxPacket packet)
+    {
+        ObjectDisposedException.ThrowIf(_format == null, this);
+        packet = null!;
+        if (_eof) return false;
+
+        while (true)
+        {
+            int ret = ffmpeg.av_read_frame(_format, _packet);
+            if (ret == ffmpeg.AVERROR(EAGAIN)) continue;
+            if (ret < 0)
+            {
+                // An I/O failure can surface as AVERROR_EOF, so check the source first.
+                _bridge.ThrowIfReadFailed();
+                if (ret == ffmpeg.AVERROR_EOF)
+                {
+                    _eof = true;
+                    return false;
+                }
+                throw new InvalidDataException($"FFmpeg could not read a packet: {ErrorText(ret)}");
+            }
+
+            try
+            {
+                var stream = _format->streams[_packet->stream_index];
+                var created = CreatePacket(
+                    _packet->stream_index,
+                    new ReadOnlySpan<byte>(_packet->data, _packet->size),
+                    _packet->pts,
+                    _packet->dts,
+                    _packet->duration,
+                    (_packet->flags & ffmpeg.AV_PKT_FLAG_KEY) != 0,
+                    stream->time_base);
+                if (created is null) continue;
+                packet = created;
+                return true;
+            }
+            finally
+            {
+                ffmpeg.av_packet_unref(_packet);
+            }
+        }
+    }
+
+    /// <summary>Seeks backward to the keyframe at or before <paramref name="target"/>.</summary>
+    public void Seek(TimeSpan target)
+    {
+        ObjectDisposedException.ThrowIf(_format == null, this);
+        _bridge.ThrowIfReadFailed();
+        _bridge.ClearSeekError();
+
+        // Same time domain as DemuxPacket.Timestamp (raw stream timestamps), in AV_TIME_BASE units.
+        long ts = target.Ticks / (TicksPerSecond / ffmpeg.AV_TIME_BASE);
+
+        int ret = ffmpeg.av_seek_frame(_format, -1, ts, ffmpeg.AVSEEK_FLAG_BACKWARD);
+        if (ret < 0)
+        {
+            _bridge.ThrowIfFailed();
+            throw new NotSupportedException($"FFmpeg could not seek to {target}: {ErrorText(ret)}");
+        }
+
+        _bridge.ClearSeekError();
+        _eof = false;
+    }
+
+    /// <summary>The PTS, else the DTS, as a time; null when both are <c>AV_NOPTS_VALUE</c>.</summary>
+    internal static TimeSpan? ResolveTimestamp(long pts, long dts, AVRational timeBase)
+    {
+        long value = pts != ffmpeg.AV_NOPTS_VALUE ? pts : dts;
+        if (value == ffmpeg.AV_NOPTS_VALUE) return null;
+        return ToTime(value, timeBase);
+    }
+
+    /// <summary>Builds a packet, or returns null when it has no timestamp (such packets are skipped).</summary>
+    internal static DemuxPacket? CreatePacket(
+        int streamIndex, ReadOnlySpan<byte> data, long pts, long dts, long duration, bool isKeyframe, AVRational timeBase)
+    {
+        var timestamp = ResolveTimestamp(pts, dts, timeBase);
+        if (timestamp is null) return null;
+
+        TimeSpan? decodeTimestamp = dts != ffmpeg.AV_NOPTS_VALUE ? ToTime(dts, timeBase) : null;
+        var packetDuration = duration > 0 ? ToTime(duration, timeBase) : TimeSpan.Zero;
+        return new DemuxPacket(streamIndex, data.ToArray(), timestamp.Value, decodeTimestamp, packetDuration, isKeyframe);
+    }
+
+    public void Dispose()
+    {
+        if (_format == null) return;
+
+        var packet = _packet;
+        _packet = null;
+        if (packet != null) ffmpeg.av_packet_free(&packet);
+
+        // With AVFMT_FLAG_CUSTOM_IO, avformat_close_input leaves pb alone; the bridge frees it afterwards.
+        var format = _format;
+        _format = null;
+        ffmpeg.avformat_close_input(&format);
+        _bridge.Dispose();
+    }
+
+    private static TimeSpan ToTime(long value, AVRational timeBase)
+    {
+        if (timeBase.den == 0) return TimeSpan.Zero;
+        return TimeSpan.FromTicks(Rescale(value, timeBase.num, timeBase.den));
+    }
+
+    /// <summary>value * num / den seconds, in ticks, without overflow and without native calls.</summary>
+    private static long Rescale(long value, int num, int den)
+    {
+        var ticks = (Int128)value * num * TicksPerSecond / den;
+        return ticks > long.MaxValue ? long.MaxValue : ticks < long.MinValue ? long.MinValue : (long)ticks;
+    }
+
+    private static StreamInfo DescribeStream(AVStream* stream)
+    {
+        var par = stream->codecpar;
+        var kind = par->codec_type switch
+        {
+            AVMediaType.AVMEDIA_TYPE_VIDEO => StreamKind.Video,
+            AVMediaType.AVMEDIA_TYPE_AUDIO => StreamKind.Audio,
+            AVMediaType.AVMEDIA_TYPE_SUBTITLE => StreamKind.Subtitle,
+            _ => StreamKind.Other,
+        };
+
+        var title = Tag(stream->metadata, "title");
+        int disposition = stream->disposition;
+        bool isCommentary = (disposition & ffmpeg.AV_DISPOSITION_COMMENT) != 0
+            || (title?.Contains("commentary", StringComparison.OrdinalIgnoreCase) ?? false);
+
+        var rate = stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0
+            ? stream->avg_frame_rate
+            : stream->r_frame_rate;
+        double frameRate = kind == StreamKind.Video && rate.num > 0 && rate.den > 0
+            ? (double)rate.num / rate.den
+            : 0;
+
+        var layout = par->ch_layout;
+        ulong mask = layout.order == AVChannelOrder.AV_CHANNEL_ORDER_NATIVE ? layout.u.mask : 0;
+
+        var extraData = par->extradata != null && par->extradata_size > 0
+            ? new ReadOnlySpan<byte>(par->extradata, par->extradata_size).ToArray()
+            : [];
+
+        return new StreamInfo(
+            Index: stream->index,
+            Kind: kind,
+            CodecName: ffmpeg.avcodec_get_name(par->codec_id) ?? "unknown",
+            Language: Tag(stream->metadata, "language"),
+            Title: title,
+            IsDefault: (disposition & ffmpeg.AV_DISPOSITION_DEFAULT) != 0,
+            IsForced: (disposition & ffmpeg.AV_DISPOSITION_FORCED) != 0,
+            IsCommentary: isCommentary,
+            IsHearingImpaired: (disposition & ffmpeg.AV_DISPOSITION_HEARING_IMPAIRED) != 0,
+            IsVisualImpaired: (disposition & ffmpeg.AV_DISPOSITION_VISUAL_IMPAIRED) != 0,
+            Channels: layout.nb_channels,
+            ChannelLayoutMask: mask,
+            SampleRate: par->sample_rate,
+            BitRate: par->bit_rate,
+            Profile: par->profile,
+            Width: par->width,
+            Height: par->height,
+            FrameRate: frameRate,
+            ColorTransfer: (int)par->color_trc,
+            ColorPrimaries: (int)par->color_primaries,
+            ColorSpace: (int)par->color_space,
+            ColorRange: (int)par->color_range,
+            ExtraData: extraData,
+            Dovi: ReadDovi(par));
+    }
+
+    /// <summary>
+    /// Parses AVDOVIDecoderConfigurationRecord (libavutil/dovi_meta.h): all uint8 fields, in order
+    /// dv_version_major, dv_version_minor, dv_profile, dv_level, rpu_present_flag, el_present_flag,
+    /// bl_present_flag, dv_bl_signal_compatibility_id.
+    /// </summary>
+    private static DoviConfig? ReadDovi(AVCodecParameters* par)
+    {
+        var side = ffmpeg.av_packet_side_data_get(
+            par->coded_side_data, par->nb_coded_side_data, AVPacketSideDataType.AV_PKT_DATA_DOVI_CONF);
+        if (side == null || side->data == null || side->size < 8) return null;
+        return ParseDovi(new ReadOnlySpan<byte>(side->data, (int)side->size));
+    }
+
+    internal static DoviConfig ParseDovi(ReadOnlySpan<byte> record) =>
+        new(Profile: record[2], Level: record[3], BlCompatibilityId: record[7],
+            RpuPresent: record[4] != 0, ElPresent: record[5] != 0);
+
+    private static string? Tag(AVDictionary* metadata, string key)
+    {
+        var entry = ffmpeg.av_dict_get(metadata, key, null, 0);
+        if (entry == null || entry->value == null) return null;
+        var value = Marshal.PtrToStringUTF8((IntPtr)entry->value);
+        return string.IsNullOrEmpty(value) ? null : value;
+    }
+
+    private static string ErrorText(int error)
+    {
+        const int size = 256;
+        var buffer = stackalloc byte[size];
+        ffmpeg.av_strerror(error, buffer, size);
+        return $"{Marshal.PtrToStringUTF8((IntPtr)buffer)} ({error})";
+    }
+}

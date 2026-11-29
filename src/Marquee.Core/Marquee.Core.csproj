@@ -4,6 +4,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Marquee.Core.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="FFmpeg.AutoGen" Version="8.1.0" />
     <!-- LGPL FFmpeg 8 shared DLLs (win-x64), copied next to the assembly. -->
     <PackageReference Include="FFmpegInteropX.Desktop.FFmpeg" Version="8.1.2" />
