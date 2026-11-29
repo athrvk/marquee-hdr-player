@@ -41,13 +41,15 @@ public sealed class MarqueeSource : IDisposable
     private int _started;
     private int _videoSamplesServed;
     private int _audioSamplesServed;
+    private long _lastAudioTimestampTicks = -1;
     private readonly IReadOnlyList<string> _openNotes;
     private readonly object _logGate = new();
     private Action<string>? _log;
 
     private MarqueeSource(
         IByteSource source, MediaDemuxer demuxer, StreamInfo? video, VideoPlan? plan,
-        StreamInfo? audio, AudioEncodingProperties? audioProperties, PcmDecoder? pcm, IReadOnlyList<string> openNotes)
+        StreamInfo? audio, AudioEncodingProperties? audioProperties, PcmDecoder? pcm, IReadOnlyList<string> openNotes,
+        long overflowLimitBytes)
     {
         _source = source;
         if (source is ISourceHealth health)
@@ -94,7 +96,7 @@ public sealed class MarqueeSource : IDisposable
         Mss.Closed += OnClosed;
 
         // The pump thread is the demuxer's (and decoder's) only user from here on, so it frees them when it stops.
-        _pump = new PacketPump(demuxer.TryReadPacket, lanes, log: RaiseLog, onExit: () =>
+        _pump = new PacketPump(demuxer.TryReadPacket, lanes, overflowLimitBytes, log: RaiseLog, onExit: () =>
         {
             pcm?.Dispose();
             demuxer.Dispose();
@@ -182,6 +184,10 @@ public sealed class MarqueeSource : IDisposable
 
     internal int AudioSamplesServed => Volatile.Read(ref _audioSamplesServed);
 
+    /// <summary>The timestamp of the latest audio sample handed to Media Foundation, or null before the first.</summary>
+    internal TimeSpan? LastAudioTimestampServed =>
+        Interlocked.Read(ref _lastAudioTimestampTicks) is var t and >= 0 ? TimeSpan.FromTicks(t) : null;
+
     /// <summary>
     /// Opens the container, picks the streams and starts reading ahead. Takes ownership of <paramref name="source"/>:
     /// it is disposed with this object, or before <see cref="Open"/> throws.
@@ -192,8 +198,13 @@ public sealed class MarqueeSource : IDisposable
     public static MarqueeSource Open(IByteSource source, PlaybackEnvironment env) =>
         Open(source, env, audio => new PcmDecoder(audio));
 
-    /// <summary><see cref="Open(IByteSource, PlaybackEnvironment)"/> with the PCM decoder factory replaceable, for tests.</summary>
-    internal static MarqueeSource Open(IByteSource source, PlaybackEnvironment env, Func<StreamInfo, PcmDecoder> createPcmDecoder)
+    /// <summary>
+    /// <see cref="Open(IByteSource, PlaybackEnvironment)"/> with the PCM decoder factory and the pump's overflow budget
+    /// replaceable, for tests (a small clip needs a small budget to reproduce what 64 MB does to a large one).
+    /// </summary>
+    internal static MarqueeSource Open(
+        IByteSource source, PlaybackEnvironment env, Func<StreamInfo, PcmDecoder> createPcmDecoder,
+        long overflowLimitBytes = PacketPump.DefaultOverflowLimitBytes)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(env);
@@ -240,7 +251,7 @@ public sealed class MarqueeSource : IDisposable
                 }
             }
 
-            return new MarqueeSource(source, demuxer, video, plan, audio, audioProperties, pcm, notes);
+            return new MarqueeSource(source, demuxer, video, plan, audio, audioProperties, pcm, notes, overflowLimitBytes);
         }
         catch
         {
@@ -390,7 +401,11 @@ public sealed class MarqueeSource : IDisposable
             if (converted is not null)
             {
                 if (isVideo) Interlocked.Increment(ref _videoSamplesServed);
-                else Interlocked.Increment(ref _audioSamplesServed);
+                else
+                {
+                    Interlocked.Increment(ref _audioSamplesServed);
+                    Interlocked.Exchange(ref _lastAudioTimestampTicks, converted.Timestamp.Ticks);
+                }
             }
         }
         catch (Exception ex)

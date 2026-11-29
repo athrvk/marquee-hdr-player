@@ -213,6 +213,164 @@ public class PacketPumpTests
         Assert.Null(await pump.ReadAsync(Video).WaitAsync(Wait));
     }
 
+    /// <summary>A packet at <paramref name="ms"/> milliseconds (for timelines measured in seconds).</summary>
+    private static DemuxPacket At(int stream, int ms, int size = 100) =>
+        new(stream, new byte[size], TimeSpan.FromMilliseconds(ms), null, TimeSpan.Zero, true);
+
+    private static int Count(ConcurrentQueue<string> logs, string text) =>
+        logs.Count(l => l.Contains(text, StringComparison.Ordinal));
+
+    [Fact]
+    public async Task Lane_with_no_packets_for_10s_of_demux_time_is_ended()
+    {
+        // Audio's only packet is at 0; video comes every 0.5 s, 100 bytes, and nobody reads it except as told.
+        // Capacity 2 + 1000-byte budget: once audio is empty, video overflows by 10 and the pump is stuck (pressure).
+        var logs = new ConcurrentQueue<string>();
+        using var release = new ManualResetEventSlim();
+        var packets = new[] { At(Audio, 0) }.Concat(Enumerable.Range(0, 100).Select(i => At(Video, i * 500)));
+        var reader = new FakeReader(packets) { BlockAtEnd = release }; // no end of stream: a null must be the early end
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
+        pump.Start();
+
+        Assert.Equal(TimeSpan.Zero, (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
+        var pending = pump.ReadAsync(Audio);
+
+        // 1 audio + 12 video queued (0-5.5 s), the 6 s packet held: pressure, but audio is only 6 s stale.
+        Assert.True(WaitUntil(() => reader.Reads >= 14, Wait));
+        Thread.Sleep(200);
+        Assert.Equal(14, reader.Reads);
+        Assert.False(pending.IsCompleted, "pressure alone must not end a lane");
+        Assert.Equal(1, Count(logs, "stalled"));
+
+        // Each video read lets one more packet in: after 8, the held packet is at 10 s, exactly 10 s past audio's last.
+        for (int i = 0; i < 8; i++)
+        {
+            await pump.ReadAsync(Video).WaitAsync(Wait);
+            Assert.True(WaitUntil(() => reader.Reads == 15 + i, Wait));
+        }
+        Thread.Sleep(200);
+        Assert.False(pending.IsCompleted, "10 s is not more than 10 s");
+
+        // One more: the held packet is at 10.5 s, so audio is ended and its waiting consumer gets null.
+        await pump.ReadAsync(Video).WaitAsync(Wait);
+        Assert.Null(await pending.WaitAsync(Wait));
+        Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        var ended = Assert.Single(logs, l => l.Contains("stream 1 ended", StringComparison.Ordinal));
+        Assert.Contains("last packet at 00:00:00", ended);
+        Assert.Contains("demux at 00:00:10.5", ended);
+        Assert.Null(pump.EndedWith); // the pump itself is still running
+
+        // Video is unaffected.
+        Assert.Equal(TimeSpan.FromMilliseconds(4500), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+    }
+
+    [Fact]
+    public async Task Ended_lane_no_longer_triggers_overflow()
+    {
+        // Video every 1 s: when the budget is spent the held packet is at 12 s, so audio (last at 0) ends at once.
+        var logs = new ConcurrentQueue<string>();
+        using var release = new ManualResetEventSlim();
+        var packets = new[] { At(Audio, 0) }.Concat(Enumerable.Range(0, 60).Select(i => At(Video, i * 1000)));
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
+        pump.Start();
+
+        Assert.NotNull(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.True(WaitUntil(() => reader.Reads == 14, Wait)); // 1 audio + 12 video queued + the held 12 s packet
+        Assert.Equal(1, Count(logs, "stream 1 ended"));
+
+        // Freed budget is not refilled: draining the overflow (10 reads) lets nothing in...
+        for (int i = 0; i < 10; i++) await pump.ReadAsync(Video).WaitAsync(Wait);
+        Thread.Sleep(200);
+        Assert.Equal(14, reader.Reads);
+
+        // ...only regular room does, one packet per read, as plain backpressure.
+        for (int i = 0; i < 5; i++)
+        {
+            await pump.ReadAsync(Video).WaitAsync(Wait);
+            Assert.True(WaitUntil(() => reader.Reads == 15 + i, Wait));
+        }
+        Thread.Sleep(200);
+        Assert.Equal(19, reader.Reads);
+        Assert.Equal(0, Count(logs, "stalled"));
+    }
+
+    [Fact]
+    public async Task Stale_lane_is_not_ended_while_the_budget_has_room()
+    {
+        // Audio is 30 s stale, but the overflow absorbs all the video: no pressure, so audio is left open.
+        using var release = new ManualResetEventSlim();
+        var packets = new[] { At(Audio, 0) }.Concat(Enumerable.Range(0, 30).Select(i => At(Video, i * 1000)));
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)]);
+        pump.Start();
+
+        Assert.NotNull(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        var pending = pump.ReadAsync(Audio);
+        Assert.True(WaitUntil(() => reader.Reads == 31, Wait));
+        Thread.Sleep(200);
+        Assert.False(pending.IsCompleted);
+
+        release.Set(); // end of stream ends it the normal way
+        Assert.Null(await pending.WaitAsync(Wait));
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+    }
+
+    [Fact]
+    public async Task Lagging_lane_that_keeps_getting_packets_is_not_ended()
+    {
+        // Audio for time T arrives next to video for T + 12 s, all the way through: always more than 10 s stale,
+        // and video is never read until the end, but the budget holds it, so audio is never ended.
+        using var release = new ManualResetEventSlim();
+        var packets = new List<DemuxPacket>();
+        for (int t = 0; t < 40; t++)
+        {
+            packets.Add(At(Video, t * 1000));
+            if (t >= 12) packets.Add(At(Audio, (t - 12) * 1000));
+        }
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)], overflowLimitBytes: 100_000);
+        pump.Start();
+
+        for (int t = 0; t < 28; t++)
+            Assert.Equal(TimeSpan.FromSeconds(t), (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
+        var pending = pump.ReadAsync(Audio);
+        Thread.Sleep(200);
+        Assert.False(pending.IsCompleted);
+        release.Set();
+        Assert.Null(await pending.WaitAsync(Wait));
+    }
+
+    [Fact]
+    public async Task Late_packets_for_an_ended_lane_are_dropped_and_logged_once()
+    {
+        var logs = new ConcurrentQueue<string>();
+        using var release = new ManualResetEventSlim();
+        var packets = new[] { At(Audio, 0) }
+            .Concat(Enumerable.Range(0, 20).Select(i => At(Video, i * 1000)))
+            .Append(At(Audio, 20_000)).Append(At(Audio, 21_000)).Append(At(Video, 20_000));
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
+        pump.Start();
+
+        Assert.NotNull(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait)); // ended at the 12 s video packet
+
+        for (int i = 0; i < 21; i++)
+            Assert.Equal(TimeSpan.FromSeconds(i), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        Assert.True(WaitUntil(() => reader.Reads == 24, Wait)); // every packet was read
+
+        Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait)); // the late ones are not delivered
+        var late = Assert.Single(logs, l => l.Contains("late", StringComparison.Ordinal));
+        Assert.Contains("stream 1", late);
+        Assert.Contains("00:00:20", late);
+    }
+
     [Fact]
     public async Task Dispose_unblocks_a_full_pump_and_pending_readers()
     {

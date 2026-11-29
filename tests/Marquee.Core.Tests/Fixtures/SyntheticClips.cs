@@ -103,6 +103,29 @@ public static class SyntheticClips
         "-map 0:v -map \"[a0]\" " +
         $"{HevcEncoder} -c:a aac -b:a 128k -t 8"));
 
+    // The audio track stops at 15 s while the video runs on to 45 s.
+    private static readonly Lazy<string> ShortAudio = new(() => Generate("short-audio.mkv", _ =>
+        "-f lavfi -i testsrc2=size=320x240:rate=24:duration=45 " +
+        "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=15 " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        $"{HevcEncoder} -c:a eac3 -b:a 192k -t 45"));
+
+    // Pass 1: audio timestamps shifted 12 s later and interleaved perfectly by timestamp (max_interleave_delta 0, so
+    // the muxer's default 10 s limit does not cap the shift), which stores audio for time T next to video for T + 12 s.
+    private static readonly Lazy<string> LaggingAudioShifted = new(() => Generate("lagging-audio-shifted.mkv", _ =>
+        "-f lavfi -i testsrc2=size=320x240:rate=24:duration=30 " +
+        "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=30 " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        $"{HevcEncoder} -c:a eac3 -b:a 192k " +
+        "-bsf:a setts=ts=TS+12/TB -max_interleave_delta 0"));
+
+    // Pass 2: copy in file order, shifting the audio back to its true time; a 1 us interleave delta keeps the
+    // muxer from re-sorting, so the audio stays 12 s behind the video in the file.
+    private static readonly Lazy<string> LaggingAudio = new(() => Generate("lagging-audio.mkv", _ =>
+        $"-i \"{LaggingAudioShifted.Value}\" -map 0 -c copy -bsf:a setts=ts=TS-12/TB -max_interleave_delta 1"));
+
     /// <summary>The resolved ffmpeg executable, or null when none is available.</summary>
     public static string? FfmpegPath => FfmpegPathLazy.Value;
 
@@ -138,6 +161,15 @@ public static class SyntheticClips
 
     /// <summary>HEVC 320x240 24 fps + AAC (ADTS) stereo in MPEG-TS, 8 s, starting at about 1.4 s.</summary>
     public static string HevcAacTs() => HevcAacMpegTs.Value;
+
+    /// <summary>HEVC 320x240 24 fps for 45 s + E-AC-3 stereo that ends at 15 s, in MKV.</summary>
+    public static string ShortAudioMkv() => ShortAudio.Value;
+
+    /// <summary>
+    /// HEVC 320x240 24 fps + E-AC-3 stereo, both 30 s, in MKV with the audio muxed about 12 s behind its video in
+    /// file order (audio for time T sits next to video for T + 12 s), so the audio's tail comes after the video ends.
+    /// </summary>
+    public static string LaggingAudioMkv() => LaggingAudio.Value;
 
     private static string Generate(string fileName, Func<string, string> buildInputsAndOutputArgs)
     {

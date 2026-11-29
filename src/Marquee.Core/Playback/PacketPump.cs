@@ -30,6 +30,16 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// the pump overflows the full queue instead of blocking, up to <c>overflowLimitBytes</c> in all.
 /// </para>
 /// <para>
+/// Per-stream end: a track that simply stops early (audio ending well before the video) would otherwise count as
+/// starving forever, so the other lane overflows to the budget and the pump then blocks, hanging playback. A lane is
+/// ended on its own only when both hold: it has had no packet while the demux position (the newest packet timestamp
+/// of any lane) moved more than <see cref="LaneEndAfter"/> past its last one, and it is causing pressure (it is empty
+/// while the pump can't place a sample in a full lane because the budget is spent: the stall state). Media
+/// Foundation never asks for a stream again after a null sample, so this is deliberately conservative: a track merely
+/// muxed late keeps receiving packets, and without pressure nothing is ended. An ended lane's <see cref="ReadAsync"/>
+/// returns null once drained, it no longer counts as starving, and late packets for it are dropped (logged once).
+/// </para>
+/// <para>
 /// End of stream, a reader failure (logged) or <see cref="Dispose"/> make every <see cref="ReadAsync"/> return
 /// null once the queued samples are taken (Dispose drops them at once). <c>onExit</c> runs on the pump thread when
 /// it stops, after the last reader call, so it is where the reader's native state is freed.
@@ -38,6 +48,9 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 internal sealed class PacketPump : IDisposable
 {
     public const long DefaultOverflowLimitBytes = 64L * 1024 * 1024;
+
+    /// <summary>How far the demux position must move past a lane's last packet before that lane may be ended.</summary>
+    public static readonly TimeSpan LaneEndAfter = TimeSpan.FromSeconds(10);
 
     private readonly PacketReader _reader;
     private readonly Dictionary<int, Lane> _lanes;
@@ -52,6 +65,9 @@ internal sealed class PacketPump : IDisposable
     private long _overflowBytes; // guarded by _gate
     private bool _ended;         // guarded by _gate: EOF or failure, no more samples will be added
     private bool _stopping;      // guarded by _gate: disposed
+    // Guarded by _gate; for the per-stream end, and (with each lane's Reset) what a seek must reset.
+    private TimeSpan? _firstTimestamp; // the first packet timestamp of any selected lane
+    private TimeSpan? _demuxPosition;  // the newest packet timestamp of any selected lane
     private int _started;
     private int _endReason = -1; // an EndReason, or -1; set once, before the streams end; stays null if Dispose cut the pump short
     private string? _endDetail;
@@ -111,7 +127,7 @@ internal sealed class PacketPump : IDisposable
                     Monitor.PulseAll(_gate); // room in this queue, budget back, or this queue now empty
                     return sample;
                 }
-                if (_ended || _stopping) return null;
+                if (_ended || _stopping || lane.Ended) return null;
 
                 lane.Waiter ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 signal = lane.Waiter.Task;
@@ -156,6 +172,7 @@ internal sealed class PacketPump : IDisposable
                     break;
                 }
                 if (!_lanes.TryGetValue(packet.StreamIndex, out var lane)) continue; // not selected
+                if (!Arrived(lane, packet)) continue; // a late packet for an ended lane: dropped
 
                 IEnumerable<PumpSample> samples;
                 try
@@ -202,9 +219,36 @@ internal sealed class PacketPump : IDisposable
     }
 
     /// <summary>
+    /// Records a packet of a selected lane as soon as it is read, before its conversion (which may yield no samples):
+    /// the lane's last timestamp and the demux position. False when the lane has been ended: the packet is dropped,
+    /// and the first such drop per lane is logged.
+    /// </summary>
+    private bool Arrived(Lane lane, DemuxPacket packet)
+    {
+        var t = packet.Timestamp;
+        lock (_gate)
+        {
+            _firstTimestamp ??= t;
+            if (_demuxPosition is not { } position || t > position) _demuxPosition = t;
+            if (!lane.Ended)
+            {
+                if (lane.LastTimestamp is not { } last || t > last) lane.LastTimestamp = t;
+                return true;
+            }
+            if (lane.LateDropLogged) return false;
+            lane.LateDropLogged = true;
+        }
+        Log($"dropped a late packet for stream {lane.Stream.Index} at {t}: the stream was already ended " +
+            "(further ones are dropped silently)");
+        return false;
+    }
+
+    /// <summary>
     /// Adds a sample, waiting while its queue is full unless the anti-deadlock rule allows overflow. False once disposed.
-    /// Waiting while another lane starves means the overflow budget is spent: the one way playback can hang here, so
-    /// it is logged, once per stall (one call of this method), outside the gate.
+    /// Waiting while another lane starves means the overflow budget is spent: the one way playback can hang here. That
+    /// is the pressure that may end the starving lane (see the class notes); if none can be ended, the stall is logged,
+    /// once per stall (one call of this method). Every wake-up (a consumer taking a sample or starting to wait)
+    /// re-checks both. Waiters are released and logs written outside the gate.
     /// </summary>
     private bool Push(Lane lane, PumpSample sample)
     {
@@ -213,6 +257,7 @@ internal sealed class PacketPump : IDisposable
         {
             TaskCompletionSource? waiter = null;
             string? stall = null;
+            List<(TaskCompletionSource? Waiter, string Message)>? endedLanes = null;
             lock (_gate)
             {
                 while (true)
@@ -226,6 +271,11 @@ internal sealed class PacketPump : IDisposable
                         lane.Waiter = null;
                         break;
                     }
+                    if (starving && EndStaleStarvingLanes(lane) is { } ended)
+                    {
+                        endedLanes = ended; // then re-evaluate: the ended lanes no longer count as starving
+                        break;
+                    }
                     if (starving && !stallReported)
                     {
                         stallReported = true;
@@ -236,6 +286,15 @@ internal sealed class PacketPump : IDisposable
                 }
             }
 
+            if (endedLanes is not null)
+            {
+                foreach (var (w, message) in endedLanes)
+                {
+                    w?.TrySetResult();
+                    Log(message);
+                }
+                continue;
+            }
             if (stall is null)
             {
                 waiter?.TrySetResult();
@@ -243,6 +302,36 @@ internal sealed class PacketPump : IDisposable
             }
             Log(stall);
         }
+    }
+
+    /// <summary>
+    /// Called under the gate when the pump can't place a sample in the full lane <paramref name="full"/> although
+    /// another lane starves, i.e. the overflow budget is spent: the pressure condition. Ends every other open lane
+    /// that is empty and has had no packet while the demux position moved more than <see cref="LaneEndAfter"/> past
+    /// its last one (a lane that never had a packet counts from the first packet of any lane). Returns the ended
+    /// lanes' waiters (to release) and log lines, or null if none was ended.
+    /// </summary>
+    private List<(TaskCompletionSource? Waiter, string Message)>? EndStaleStarvingLanes(Lane full)
+    {
+        if (_demuxPosition is not { } position) return null;
+        List<(TaskCompletionSource?, string)>? ended = null;
+        foreach (var other in _lanes.Values)
+        {
+            if (other == full || other.Ended || other.Count != 0) continue;
+            var last = other.LastTimestamp ?? _firstTimestamp ?? position;
+            if (position - last <= LaneEndAfter) continue;
+
+            other.Ended = true;
+            var w = other.Waiter;
+            other.Waiter = null;
+            var lastText = other.LastTimestamp is { } t ? t.ToString() : "none";
+            var message = string.Create(CultureInfo.InvariantCulture,
+                $"stream {other.Stream.Index} ended: no packet while the demux position moved " +
+                $"{(position - last).TotalSeconds:0.###} s past its last one (last packet at {lastText}, demux at {position}), " +
+                $"and stream {full.Stream.Index} is full with the overflow budget spent");
+            (ended ??= []).Add((w, message));
+        }
+        return ended;
     }
 
     /// <summary>Lane states for the stall log. Called under the gate.</summary>
@@ -256,10 +345,11 @@ internal sealed class PacketPump : IDisposable
             $"queues: {lanes}");
     }
 
+    /// <summary>Whether another lane is empty and still open (an ended lane waits for nothing). Called under the gate.</summary>
     private bool OtherLaneStarving(Lane lane)
     {
         foreach (var other in _lanes.Values)
-            if (other != lane && other.Count == 0) return true;
+            if (other != lane && !other.Ended && other.Count == 0) return true;
         return false;
     }
 
@@ -334,7 +424,8 @@ internal sealed class PacketPump : IDisposable
 
     /// <summary>
     /// One stream's queue, split into the regular part (up to the capacity) and the overflow part beyond it, so the
-    /// overflow bytes are tracked exactly in O(1). All members are guarded by the pump's gate.
+    /// overflow bytes are tracked exactly in O(1), plus its per-stream end state. All members are guarded by the
+    /// pump's gate. <see cref="Reset"/> returns it to its opening state, as a seek needs (emptied and open again).
     /// </summary>
     private sealed class Lane(PumpStream stream)
     {
@@ -343,6 +434,16 @@ internal sealed class PacketPump : IDisposable
 
         public PumpStream Stream { get; } = stream;
         public TaskCompletionSource? Waiter { get; set; }
+
+        /// <summary>The newest packet timestamp seen for this lane, or null before its first packet.</summary>
+        public TimeSpan? LastTimestamp { get; set; }
+
+        /// <summary>Ended on its own (see the class notes): nothing more is added, and reads return null once drained.</summary>
+        public bool Ended { get; set; }
+
+        /// <summary>Whether a late packet for this ended lane has been logged.</summary>
+        public bool LateDropLogged { get; set; }
+
         public int Count => _regular.Count + _overflow.Count;
         public bool HasRoom => Count < Stream.Capacity;
 
@@ -374,6 +475,15 @@ internal sealed class PacketPump : IDisposable
         {
             _regular.Clear();
             _overflow.Clear();
+        }
+
+        /// <summary>Empties the queues (the caller zeroes the shared overflow bytes) and opens the lane again.</summary>
+        public void Reset()
+        {
+            Clear();
+            LastTimestamp = null;
+            Ended = false;
+            LateDropLogged = false;
         }
     }
 }

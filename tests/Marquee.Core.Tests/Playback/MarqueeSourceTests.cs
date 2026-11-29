@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Marquee.Core.Audio;
 using Marquee.Core.Demux;
 using Marquee.Core.IO;
 using Marquee.Core.Playback;
@@ -102,19 +103,22 @@ public class MarqueeSourceTests
     }
 
     /// <summary>
-    /// The 8 s clip played to its end in real time, with every selected stream consumed: Media Foundation drops a
-    /// stream it can't decode without failing, and the rest then runs unpaced, so "MediaEnded fired" alone proves little.
+    /// The clip (8 s unless <paramref name="length"/> says otherwise, at 24 fps) played to its end in real time, with
+    /// every selected stream consumed: Media Foundation drops a stream it can't decode without failing, and the rest
+    /// then runs unpaced, so "MediaEnded fired" alone proves little.
     /// </summary>
-    internal static void AssertPlayedToEnd(MarqueeSource source, PlayResult result)
+    internal static void AssertPlayedToEnd(MarqueeSource source, PlayResult result, TimeSpan? length = null)
     {
+        var clip = length ?? TimeSpan.FromSeconds(8);
+        int frames = (int)(clip.TotalSeconds * 24);
         Assert.True(result.Failure is null, $"MediaFailed: {result}");
         Assert.True(result.Opened, $"MediaOpened never fired: {result}");
-        Assert.True(result.Ended, $"MediaEnded did not fire within {EndTimeout.TotalSeconds} s: {result}");
-        Assert.True(result.Elapsed >= TimeSpan.FromSeconds(6), $"playback was not paced in real time: {result}");
-        Assert.True(result.EndPosition >= TimeSpan.FromSeconds(7.5), $"ended early: {result}");
+        Assert.True(result.Ended, $"MediaEnded did not fire in time: {result}");
+        Assert.True(result.Elapsed >= clip * 0.75, $"playback was not paced in real time: {result}");
+        Assert.True(result.EndPosition >= clip - TimeSpan.FromSeconds(0.5), $"ended early: {result}");
         if (source.Video is not null)
         {
-            Assert.True(result.VideoSamples >= 180, $"video was not consumed (192 frames): {result}");
+            Assert.True(result.VideoSamples >= frames - 12, $"video was not consumed ({frames} frames): {result}");
             // Frame-server events follow the display refresh, not the 24 fps content; a native source gives ~480 here.
             Assert.True(result.VideoFrames >= 100, $"video was not decoded and presented: {result}");
         }
@@ -288,6 +292,43 @@ public class MarqueeSourceTests
             new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, false));
 
         Assert.Equal(TimeSpan.Zero, source.StartPosition);
+    }
+
+    [FfmpegFact]
+    public async Task Plays_file_whose_audio_ends_30s_before_video()
+    {
+        var path = SyntheticClips.ShortAudioMkv();
+        var length = TimeSpan.FromSeconds(45);
+        // The hang needs the overflow budget spent before the demuxer reaches the end, as 64 MB is by a large file's
+        // video. This small clip gets about 12 s of its own bitrate: enough to get 10 s past the audio's end first,
+        // well short of the 30 s of video that follow it.
+        long budget = new FileInfo(path).Length * 12 / 45;
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = MarqueeSource.Open(new FileByteSource(path), env, audio => new PcmDecoder(audio), budget);
+
+        var result = await PlayAsync(source, length + TimeSpan.FromSeconds(25));
+
+        AssertPlayedToEnd(source, result, length);
+        Assert.True(source.LastAudioTimestampServed >= TimeSpan.FromSeconds(14),
+            $"audio was not played to its own end at 15 s (last {source.LastAudioTimestampServed}): {result}");
+        Assert.Contains(result.Logs, l => l.Contains($"stream {source.Audio!.Index} ended", StringComparison.Ordinal));
+    }
+
+    [FfmpegFact]
+    public async Task Lagging_audio_is_not_ended_early()
+    {
+        // Audio muxed 12 s behind the video is always more than 10 s stale, but with the real budget it never causes
+        // pressure, so it must be served to the end.
+        var length = TimeSpan.FromSeconds(30);
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.LaggingAudioMkv()), env);
+
+        var result = await PlayAsync(source, length + TimeSpan.FromSeconds(25));
+
+        AssertPlayedToEnd(source, result, length);
+        Assert.True(source.LastAudioTimestampServed - source.StartPosition >= length - TimeSpan.FromSeconds(1),
+            $"audio stopped early (last {source.LastAudioTimestampServed}): {result}");
+        Assert.DoesNotContain(result.Logs, l => l.Contains(" ended", StringComparison.Ordinal));
     }
 
     [FfmpegFact]
