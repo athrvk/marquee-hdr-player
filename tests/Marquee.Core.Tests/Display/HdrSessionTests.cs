@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Marquee.Core.Display;
 
@@ -7,6 +8,11 @@ public sealed class HdrSessionTests : IDisposable
 {
     private static readonly DisplayTarget MonitorA = new(0x0000_0001_0000_ABCDL, 4352);
     private static readonly DisplayTarget MonitorB = new(0x0000_0001_0000_ABCDL, 4353);
+    private const string PathA = @"\\?\DISPLAY#TST0001#5&1a2b3c4d&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    private const string PathB = @"\\?\DISPLAY#TST0002#5&1a2b3c4d&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+
+    /// <summary>A crashed run's owner is gone.</summary>
+    private static bool OwnerGone(int pid, long startTicks) => false;
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "marquee-hdr-" + Guid.NewGuid().ToString("N"));
     private readonly string _state;
@@ -16,6 +22,8 @@ public sealed class HdrSessionTests : IDisposable
     public HdrSessionTests()
     {
         _state = Path.Combine(_dir, "hdr-restore.json");
+        _display.StableIds[MonitorA] = PathA;
+        _display.StableIds[MonitorB] = PathB;
     }
 
     public void Dispose()
@@ -25,12 +33,27 @@ public sealed class HdrSessionTests : IDisposable
 
     private HdrSession NewSession() => new(_display, _state, _log.Add);
 
-    private (long Luid, uint TargetId, bool OriginalEnabled) ReadState()
+    private JsonElement[] ReadEntries()
     {
         using var doc = JsonDocument.Parse(File.ReadAllText(_state));
-        var root = doc.RootElement;
-        return (root.GetProperty("AdapterLuid").GetInt64(), root.GetProperty("TargetId").GetUInt32(),
-            root.GetProperty("OriginalEnabled").GetBoolean());
+        return [.. doc.RootElement.GetProperty("Entries").EnumerateArray().Select(e => e.Clone())];
+    }
+
+    /// <summary>The single entry in the restore file.</summary>
+    private (long Luid, uint TargetId, bool OriginalEnabled) ReadState()
+    {
+        var entry = Assert.Single(ReadEntries());
+        return (entry.GetProperty("AdapterLuid").GetInt64(), entry.GetProperty("TargetId").GetUInt32(),
+            entry.GetProperty("OriginalEnabled").GetBoolean());
+    }
+
+    private string? ReadStateString(string name) => Assert.Single(ReadEntries()).GetProperty(name).GetString();
+
+    /// <summary>A session switched MonitorA on, then the process died: no Restore, no Dispose.</summary>
+    private void CrashAfterSwitchingA()
+    {
+        _display.Supported.Add(MonitorA);
+        Assert.True(NewSession().PrepareFor(MonitorA, contentIsHdr: true));
     }
 
     [Fact]
@@ -49,6 +72,10 @@ public sealed class HdrSessionTests : IDisposable
         Assert.Equal([(MonitorA, true)], _display.SetCalls);
         Assert.NotNull(stateAtSet); // written before the Set call
         Assert.Equal((MonitorA.AdapterLuid, MonitorA.TargetId, false), ReadState());
+        Assert.Equal(PathA, ReadStateString("DevicePath"));
+        var entry = Assert.Single(ReadEntries());
+        Assert.Equal(Environment.ProcessId, entry.GetProperty("OwnerPid").GetInt32());
+        Assert.Equal(JsonValueKind.Number, entry.GetProperty("OwnerStartUtcTicks").ValueKind);
         Assert.Contains(MonitorA, _display.Enabled);
     }
 
@@ -113,6 +140,20 @@ public sealed class HdrSessionTests : IDisposable
     }
 
     [Fact]
+    public void Restore_keeps_state_file_when_switching_back_fails()
+    {
+        _display.Supported.Add(MonitorA);
+        var session = NewSession();
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+        _display.FailWith = "SetDeviceInfo failed: 31";
+
+        session.Dispose();
+
+        Assert.True(File.Exists(_state)); // the next launch retries
+        Assert.Contains(_log, l => l.Contains("SetDeviceInfo failed: 31"));
+    }
+
+    [Fact]
     public void Failed_switch_is_logged_and_does_not_throw()
     {
         _display.Supported.Add(MonitorA);
@@ -139,6 +180,7 @@ public sealed class HdrSessionTests : IDisposable
 
         Assert.Equal([(MonitorA, true), (MonitorA, false), (MonitorB, true)], _display.SetCalls);
         Assert.Equal((MonitorB.AdapterLuid, MonitorB.TargetId, false), ReadState());
+        Assert.Equal(PathB, ReadStateString("DevicePath"));
 
         session.Restore();
         Assert.Equal((MonitorB, false), _display.SetCalls[^1]);
@@ -146,23 +188,106 @@ public sealed class HdrSessionTests : IDisposable
     }
 
     [Fact]
-    public void RestorePending_restores_and_clears_after_crash()
+    public void Two_sessions_keep_separate_entries()
     {
         _display.Supported.Add(MonitorA);
-        var crashed = NewSession();
-        Assert.True(crashed.PrepareFor(MonitorA, contentIsHdr: true));
-        // The process dies here: no Restore, no Dispose.
+        _display.Supported.Add(MonitorB);
+        var first = NewSession();
+        var second = NewSession();
+        Assert.True(first.PrepareFor(MonitorA, contentIsHdr: true));
+        Assert.True(second.PrepareFor(MonitorB, contentIsHdr: true));
+        Assert.Equal(2, ReadEntries().Length);
+
+        second.Dispose();
+
+        Assert.Equal((MonitorA.AdapterLuid, MonitorA.TargetId, false), ReadState()); // first's record survives
+        first.Dispose();
+        Assert.False(File.Exists(_state));
+    }
+
+    [Fact]
+    public void RestorePending_restores_and_clears_after_crash()
+    {
+        CrashAfterSwitchingA();
 
         var nextLaunch = new FakeHdrDisplay();
+        nextLaunch.StableIds[MonitorA] = PathA;
         nextLaunch.Supported.Add(MonitorA);
         nextLaunch.Enabled.Add(MonitorA);
-        HdrSession.RestorePending(nextLaunch, _state, _log.Add);
+        HdrSession.RestorePending(nextLaunch, _state, _log.Add, OwnerGone);
 
         Assert.Equal([(MonitorA, false)], nextLaunch.SetCalls);
         Assert.False(File.Exists(_state));
 
-        HdrSession.RestorePending(nextLaunch, _state, _log.Add); // nothing left: no-op
+        HdrSession.RestorePending(nextLaunch, _state, _log.Add, OwnerGone); // nothing left: no-op
         Assert.Single(nextLaunch.SetCalls);
+    }
+
+    [Fact]
+    public void RestorePending_after_reboot_finds_the_display_by_device_path()
+    {
+        CrashAfterSwitchingA();
+
+        // After a reboot the adapter LUID (and here the target id) are new; the monitor's device path is not.
+        var rebooted = new DisplayTarget(0x0000_0002_0000_1234L, 4400);
+        var nextLaunch = new FakeHdrDisplay();
+        nextLaunch.StableIds[rebooted] = PathA;
+        nextLaunch.StableIds[new DisplayTarget(0x0000_0002_0000_1234L, 4401)] = PathB;
+        HdrSession.RestorePending(nextLaunch, _state, _log.Add, OwnerGone);
+
+        Assert.Equal([(rebooted, false)], nextLaunch.SetCalls);
+        Assert.False(File.Exists(_state));
+    }
+
+    [Fact]
+    public void RestorePending_keeps_state_file_when_the_display_is_not_connected()
+    {
+        CrashAfterSwitchingA();
+
+        var nextLaunch = new FakeHdrDisplay();
+        nextLaunch.StableIds[MonitorB] = PathB; // only the other monitor is connected
+        HdrSession.RestorePending(nextLaunch, _state, _log.Add, OwnerGone);
+
+        Assert.Empty(nextLaunch.SetCalls);
+        Assert.True(File.Exists(_state));
+        Assert.Contains(_log, l => l.Contains("not connected"));
+    }
+
+    [Fact]
+    public void RestorePending_keeps_state_file_when_restore_fails()
+    {
+        CrashAfterSwitchingA();
+
+        var nextLaunch = new FakeHdrDisplay { FailWith = "SetDeviceInfo failed: 31" };
+        nextLaunch.StableIds[MonitorA] = PathA;
+        HdrSession.RestorePending(nextLaunch, _state, _log.Add, OwnerGone);
+
+        Assert.Equal([(MonitorA, false)], nextLaunch.SetCalls);
+        Assert.True(File.Exists(_state));
+        Assert.Contains(_log, l => l.Contains("SetDeviceInfo failed: 31"));
+    }
+
+    [Fact]
+    public void RestorePending_leaves_a_running_instance_alone()
+    {
+        CrashAfterSwitchingA(); // written by this (live) test process
+
+        var secondInstance = new FakeHdrDisplay();
+        secondInstance.StableIds[MonitorA] = PathA;
+        HdrSession.RestorePending(secondInstance, _state, _log.Add); // the real process check
+
+        Assert.Empty(secondInstance.SetCalls);
+        Assert.True(File.Exists(_state));
+    }
+
+    [Fact]
+    public void Process_check_tells_a_live_owner_from_a_reused_pid()
+    {
+        using var self = Process.GetCurrentProcess();
+        var start = self.StartTime.ToUniversalTime().Ticks;
+
+        Assert.True(HdrSession.IsProcessAlive(self.Id, start));
+        Assert.False(HdrSession.IsProcessAlive(self.Id, start - TimeSpan.TicksPerHour)); // same pid, different process
     }
 
     [Fact]
@@ -171,10 +296,23 @@ public sealed class HdrSessionTests : IDisposable
         Directory.CreateDirectory(_dir);
         File.WriteAllText(_state, "{ not json");
 
-        HdrSession.RestorePending(_display, _state, _log.Add);
+        HdrSession.RestorePending(_display, _state, _log.Add, OwnerGone);
 
         Assert.Empty(_display.SetCalls);
         Assert.False(File.Exists(_state));
         Assert.NotEmpty(_log);
+    }
+
+    [Fact]
+    public void RestorePending_deletes_state_file_with_mistyped_field()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(_state, """{"Entries":[{"AdapterLuid":"0x1ABCD","TargetId":4352,"OriginalEnabled":false}]}""");
+
+        HdrSession.RestorePending(_display, _state, _log.Add, OwnerGone);
+
+        Assert.Empty(_display.SetCalls);
+        Assert.False(File.Exists(_state));
+        Assert.Contains(_log, l => l.Contains("corrupt"));
     }
 }

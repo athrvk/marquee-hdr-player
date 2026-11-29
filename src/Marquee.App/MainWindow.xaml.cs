@@ -113,6 +113,8 @@ public sealed partial class MainWindow : Window
         _hdrTarget = t;
         AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={_display.IsHdrEnabled(t)} " +
             $"contentIsHdr={contentIsHdr} displayKind={CurrentColorKind()}");
+        var stableId = _display.StableId(t);
+        AppLog.Info($"hdr: stableId={stableId ?? "none"} resolvesBack={(stableId is null ? "n/a" : (_display.Resolve(stableId) == t).ToString())}");
         if (_hdr.PrepareFor(t, contentIsHdr)) await WaitForHdrAsync();
     }
 

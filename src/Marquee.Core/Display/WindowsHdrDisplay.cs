@@ -44,6 +44,52 @@ public sealed class WindowsHdrDisplay(Action<string>? log = null) : IHdrDisplay
         }
     }
 
+    public string? StableId(DisplayTarget t) => DevicePath(Luid(t), t.TargetId);
+
+    public DisplayTarget? Resolve(string stableId)
+    {
+        try
+        {
+            var paths = QueryActivePaths();
+            if (paths is null) return null;
+            foreach (var path in paths)
+            {
+                if (string.Equals(DevicePath(path.targetInfo.adapterId, path.targetInfo.id), stableId, StringComparison.OrdinalIgnoreCase))
+                    return new DisplayTarget(path.targetInfo.adapterId.ToInt64(), path.targetInfo.id);
+            }
+            return null;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"hdr: resolving a device path failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>The monitor device path of a target (DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME), or null.</summary>
+    private string? DevicePath(LUID adapter, uint targetId)
+    {
+        try
+        {
+            var name = new DISPLAYCONFIG_TARGET_DEVICE_NAME
+            {
+                header = Header(DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, Marshal.SizeOf<DISPLAYCONFIG_TARGET_DEVICE_NAME>(), adapter, targetId),
+            };
+            var rc = DisplayConfigGetDeviceInfo(ref name);
+            if (rc != ERROR_SUCCESS)
+            {
+                log?.Invoke($"hdr: GET_TARGET_NAME for {adapter.ToInt64():X16}/{targetId} returned {rc}");
+                return null;
+            }
+            return string.IsNullOrEmpty(name.monitorDevicePath) ? null : name.monitorDevicePath;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"hdr: GET_TARGET_NAME failed: {ex.Message}");
+            return null;
+        }
+    }
+
     public bool IsHdrSupported(DisplayTarget t) => Query(t) is { } c && c.Supported;
 
     public bool IsHdrEnabled(DisplayTarget t) => Query(t) is { } c && c.Enabled;
@@ -172,10 +218,10 @@ public sealed class WindowsHdrDisplay(Action<string>? log = null) : IHdrDisplay
 
     private static LUID Luid(DisplayTarget t) => LUID.FromInt64(t.AdapterLuid);
 
-    /// <summary>Marshalled sizes, for a smoke check against the Windows SDK (expected 72, 64, 84, 32, 36, 24, 24, 104).</summary>
+    /// <summary>Marshalled sizes, for a smoke check against the Windows SDK (expected 72, 64, 84, 420, 32, 36, 24, 24, 104).</summary>
     public static string StructSizes() =>
         $"path={Marshal.SizeOf<DISPLAYCONFIG_PATH_INFO>()} mode={Marshal.SizeOf<DISPLAYCONFIG_MODE_INFO>()} " +
-        $"sourceName={Marshal.SizeOf<DISPLAYCONFIG_SOURCE_DEVICE_NAME>()} colorInfo={Marshal.SizeOf<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>()} " +
+        $"sourceName={Marshal.SizeOf<DISPLAYCONFIG_SOURCE_DEVICE_NAME>()} targetName={Marshal.SizeOf<DISPLAYCONFIG_TARGET_DEVICE_NAME>()} colorInfo={Marshal.SizeOf<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>()} " +
         $"colorInfo2={Marshal.SizeOf<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2>()} setAdvanced={Marshal.SizeOf<DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>()} " +
         $"setHdr={Marshal.SizeOf<DISPLAYCONFIG_SET_HDR_STATE>()} monitorInfo={Marshal.SizeOf<MONITORINFOEXW>()}";
 
@@ -186,6 +232,7 @@ public sealed class WindowsHdrDisplay(Action<string>? log = null) : IHdrDisplay
     private const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
     private const uint MONITOR_DEFAULTTONEAREST = 2;
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1;
+    private const int DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO = 9;
     private const int DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE = 10;
     private const int DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 = 15;
@@ -262,6 +309,19 @@ public sealed class WindowsHdrDisplay(Action<string>? log = null) : IHdrDisplay
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string viewGdiDeviceName;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DISPLAYCONFIG_TARGET_DEVICE_NAME
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        public uint flags;
+        public int outputTechnology;
+        public ushort edidManufactureId;
+        public ushort edidProductCodeId;
+        public uint connectorInstance;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string monitorFriendlyDeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string monitorDevicePath;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO
     {
@@ -314,6 +374,9 @@ public sealed class WindowsHdrDisplay(Action<string>? log = null) : IHdrDisplay
 
     [DllImport("user32.dll")]
     private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_SOURCE_DEVICE_NAME requestPacket);
+
+    [DllImport("user32.dll")]
+    private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_TARGET_DEVICE_NAME requestPacket);
 
     [DllImport("user32.dll")]
     private static extern int DisplayConfigGetDeviceInfo(ref DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO requestPacket);

@@ -10,6 +10,9 @@ internal sealed class FakeHdrDisplay : IHdrDisplay
     public HashSet<DisplayTarget> Enabled { get; } = [];
     public List<(DisplayTarget Target, bool Enabled)> SetCalls { get; } = [];
 
+    /// <summary>Stable ids (monitor device paths) of the currently connected targets.</summary>
+    public Dictionary<DisplayTarget, string> StableIds { get; } = [];
+
     /// <summary>When set, TrySetHdrEnabled fails with this error.</summary>
     public string? FailWith { get; set; }
 
@@ -21,6 +24,17 @@ internal sealed class FakeHdrDisplay : IHdrDisplay
     public bool IsHdrSupported(DisplayTarget t) => Supported.Contains(t);
 
     public bool IsHdrEnabled(DisplayTarget t) => Enabled.Contains(t);
+
+    public string? StableId(DisplayTarget t) => StableIds.GetValueOrDefault(t);
+
+    public DisplayTarget? Resolve(string stableId)
+    {
+        foreach (var (target, id) in StableIds)
+        {
+            if (string.Equals(id, stableId, StringComparison.OrdinalIgnoreCase)) return target;
+        }
+        return null;
+    }
 
     public bool TrySetHdrEnabled(DisplayTarget t, bool enabled, out string? error)
     {

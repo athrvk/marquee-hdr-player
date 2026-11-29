@@ -1,4 +1,7 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Marquee.Core.Display;
 
@@ -6,8 +9,11 @@ namespace Marquee.Core.Display;
 /// Switches Windows HDR on for HDR content and puts it back afterwards (Auto-HDR).
 /// <list type="bullet">
 /// <item>Only a display that supports HDR, with HDR off, is switched. A display already in HDR is never touched.</item>
-/// <item>Before switching, the original state is written to <c>stateFilePath</c>, so a crashed run is undone by
-/// <see cref="RestorePending"/> on the next launch.</item>
+/// <item>Before switching, an entry is added to the restore file at <c>stateFilePath</c>. Each entry names the display by
+/// its current (LUID, target id) and by its monitor device path, which survives reboots, plus the owning process (pid
+/// and start time). A crashed run is undone by <see cref="RestorePending"/> on the next launch.</item>
+/// <item>An entry is only removed once its display is back off. A display that is not connected, or refuses, keeps its
+/// entry so a later launch can retry.</item>
 /// <item>Never throws: failures are logged and playback goes on.</item>
 /// </list>
 /// Thread-safe: <see cref="Restore"/> may be called from process-exit or crash handlers.
@@ -43,15 +49,21 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
                     return false;
                 }
 
-                if (!TryWriteState(target)) return false;
+                var entry = new Entry(target.AdapterLuid, target.TargetId, false, display.StableId(target), Self.Pid, Self.StartTicks);
+                if (!TryUpdateEntries(entries => [.. entries.Where(e => !IsOwn(e, target)), entry]))
+                {
+                    // Without a record a crash could leave HDR on for good, so don't switch.
+                    Log($"hdr: cannot write restore file, not switching {target}");
+                    return false;
+                }
                 if (!display.TrySetHdrEnabled(target, true, out var error))
                 {
                     Log($"hdr: switching {target} on failed: {error}");
-                    DeleteState(stateFilePath, log);
+                    TryUpdateEntries(entries => [.. entries.Where(e => !IsOwn(e, target))]);
                     return false;
                 }
                 _switched = target;
-                Log($"hdr: switched {target} on");
+                Log($"hdr: switched {target} on (device path {(entry.DevicePath is null ? "unknown" : "recorded")})");
                 return true;
             }
             catch (Exception ex)
@@ -74,7 +86,10 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
         }
     }
 
-    /// <summary>Switches back only what this session switched on, then deletes the state file. Idempotent.</summary>
+    /// <summary>
+    /// Switches back only what this session switched on, and removes its entry from the restore file (deleting the file
+    /// when it is empty). If Windows refuses, the entry stays for the next launch. Idempotent.
+    /// </summary>
     public void Restore()
     {
         lock (_gate) RestoreLocked();
@@ -90,29 +105,73 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
     }
 
     /// <summary>
-    /// Startup: if a state file was left by a crashed run, switch that display back and delete the file.
-    /// A corrupt file is logged and deleted.
+    /// Startup: undo entries left in the restore file by runs that ended without restoring (a crash).
+    /// <list type="bullet">
+    /// <item>An entry whose owner process is still running is left alone (another Marquee instance is using it).</item>
+    /// <item>The display is found by its device path (LUIDs change across reboots), falling back to the stored pair.</item>
+    /// <item>An entry whose display is not connected, or whose restore fails, is kept for a later launch.</item>
+    /// <item>A corrupt file is logged and deleted.</item>
+    /// </list>
+    /// <paramref name="isOwnerAlive"/> (pid, start time in UTC ticks) defaults to <see cref="IsProcessAlive"/>.
     /// </summary>
-    public static void RestorePending(IHdrDisplay display, string stateFilePath, Action<string>? log = null)
+    public static void RestorePending(IHdrDisplay display, string stateFilePath, Action<string>? log = null,
+        Func<int, long, bool>? isOwnerAlive = null)
     {
         try
         {
             if (!File.Exists(stateFilePath)) return;
-            if (!TryReadState(stateFilePath, out var target, out var originalEnabled))
+            if (!TryReadEntries(stateFilePath, out var entries))
             {
                 log?.Invoke("hdr: restore file is corrupt, deleting it");
+                DeleteFile(stateFilePath, log);
+                return;
             }
-            else if (!originalEnabled)
+
+            var alive = isOwnerAlive ?? IsProcessAlive;
+            var keep = new List<Entry>();
+            foreach (var e in entries)
             {
+                if (e.OwnerPid is { } pid && e.OwnerStartUtcTicks is { } start && alive(pid, start))
+                {
+                    log?.Invoke($"hdr: restore entry for {e.Target} belongs to running process {pid}, leaving it");
+                    keep.Add(e);
+                    continue;
+                }
+                if (e.OriginalEnabled) continue;
+
+                if (ResolveTarget(display, e) is not { } target)
+                {
+                    log?.Invoke($"hdr: display {e.Target} left on by a previous run is not connected, keeping its restore entry");
+                    keep.Add(e);
+                    continue;
+                }
                 log?.Invoke($"hdr: restoring {target} left on by a previous run");
                 if (!display.TrySetHdrEnabled(target, false, out var error))
-                    log?.Invoke($"hdr: restoring {target} failed: {error}");
+                {
+                    log?.Invoke($"hdr: restoring {target} failed: {error}; keeping its restore entry");
+                    keep.Add(e);
+                }
             }
-            DeleteState(stateFilePath, log);
+            WriteOrDelete(stateFilePath, keep, log);
         }
         catch (Exception ex)
         {
             log?.Invoke($"hdr: pending restore failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>True when process <paramref name="pid"/> is running and started at <paramref name="startUtcTicks"/> (± 1 s).</summary>
+    internal static bool IsProcessAlive(int pid, long startUtcTicks)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            if (p.HasExited) return false;
+            return Math.Abs(p.StartTime.ToUniversalTime().Ticks - startUtcTicks) < TimeSpan.TicksPerSecond;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException)
+        {
+            return false; // gone, or not a process we can read (so not a Marquee run by this user)
         }
     }
 
@@ -122,71 +181,153 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
         _switched = null;
         try
         {
-            if (display.TrySetHdrEnabled(target, false, out var error)) Log($"hdr: switched {target} back off");
-            else Log($"hdr: switching {target} back off failed: {error}");
+            if (!display.TrySetHdrEnabled(target, false, out var error))
+            {
+                Log($"hdr: switching {target} back off failed: {error}; keeping its restore entry for the next launch");
+                return;
+            }
+            Log($"hdr: switched {target} back off");
         }
         catch (Exception ex)
         {
-            Log($"hdr: restore {target} failed: {ex.Message}");
+            Log($"hdr: restore {target} failed: {ex.Message}; keeping its restore entry for the next launch");
+            return;
         }
-        DeleteState(stateFilePath, log);
+        TryUpdateEntries(entries => [.. entries.Where(e => !IsOwn(e, target))]);
     }
 
-    private bool TryWriteState(DisplayTarget target)
+    private static bool IsOwn(Entry e, DisplayTarget target) =>
+        e.Target == target && e.OwnerPid == Self.Pid && e.OwnerStartUtcTicks == Self.StartTicks;
+
+    private static DisplayTarget? ResolveTarget(IHdrDisplay display, Entry e)
     {
+        if (e.DevicePath is null) return e.Target;
+        if (display.Resolve(e.DevicePath) is { } current) return current;
+        // Fallback: the stored pair, but only while it is still the same monitor.
+        return string.Equals(display.StableId(e.Target), e.DevicePath, StringComparison.OrdinalIgnoreCase) ? e.Target : null;
+    }
+
+    /// <summary>Read-modify-write of the restore file. A corrupt file counts as empty.</summary>
+    private bool TryUpdateEntries(Func<IReadOnlyList<Entry>, List<Entry>> update)
+    {
+        IReadOnlyList<Entry> current = [];
+        if (File.Exists(stateFilePath) && !TryReadEntries(stateFilePath, out current))
+        {
+            Log("hdr: restore file is corrupt, replacing it");
+            current = [];
+        }
+        return WriteOrDelete(stateFilePath, update(current), log);
+    }
+
+    private static bool WriteOrDelete(string path, List<Entry> entries, Action<string>? log)
+    {
+        if (entries.Count == 0) return DeleteFile(path, log);
         try
         {
-            var dir = Path.GetDirectoryName(Path.GetFullPath(stateFilePath));
+            var dir = Path.GetDirectoryName(Path.GetFullPath(path));
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            var json = JsonSerializer.Serialize(new { target.AdapterLuid, target.TargetId, OriginalEnabled = false });
-            var temp = stateFilePath + ".tmp";
-            File.WriteAllText(temp, json);
-            File.Move(temp, stateFilePath, overwrite: true);
+            var temp = path + ".tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(new { Entries = entries }));
+            File.Move(temp, path, overwrite: true);
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Without a record a crash could leave HDR on for good, so don't switch.
-            Log($"hdr: cannot write restore file, not switching {target}: {ex.Message}");
+            log?.Invoke($"hdr: cannot write restore file: {ex.Message}");
             return false;
         }
     }
 
-    private static bool TryReadState(string path, out DisplayTarget target, out bool originalEnabled)
-    {
-        target = default;
-        originalEnabled = true;
-        try
-        {
-            using var doc = JsonDocument.Parse(File.ReadAllText(path));
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object
-                || !root.TryGetProperty("AdapterLuid", out var luid) || !luid.TryGetInt64(out var luidValue)
-                || !root.TryGetProperty("TargetId", out var id) || !id.TryGetUInt32(out var idValue)
-                || !root.TryGetProperty("OriginalEnabled", out var original)
-                || original.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                return false;
-            target = new DisplayTarget(luidValue, idValue);
-            originalEnabled = original.GetBoolean();
-            return true;
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
-
-    private static void DeleteState(string path, Action<string>? log)
+    private static bool DeleteFile(string path, Action<string>? log)
     {
         try
         {
             File.Delete(path);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             log?.Invoke($"hdr: cannot delete restore file: {ex.Message}");
+            return false;
         }
     }
 
+    /// <summary>Strict parse: any missing or mistyped required field makes the whole file corrupt.</summary>
+    private static bool TryReadEntries(string path, out IReadOnlyList<Entry> entries)
+    {
+        entries = [];
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("Entries", out var array) || array.ValueKind != JsonValueKind.Array)
+                return false;
+            var list = new List<Entry>();
+            foreach (var item in array.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object
+                    || !TryNumber(item, "AdapterLuid", out var luid) || luid is not { } luidValue
+                    || !TryNumber(item, "TargetId", out var id) || id is not { } idValue || idValue is < 0 or > uint.MaxValue
+                    || !item.TryGetProperty("OriginalEnabled", out var original)
+                    || original.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+                    || !TryOptionalString(item, "DevicePath", out var devicePath)
+                    || !TryNumber(item, "OwnerPid", out var pid, optional: true) || pid is < 0 or > int.MaxValue
+                    || !TryNumber(item, "OwnerStartUtcTicks", out var start, optional: true))
+                    return false;
+                list.Add(new Entry(luidValue, (uint)idValue, original.GetBoolean(), devicePath, (int?)pid, start));
+            }
+            entries = list;
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Reads an integer field. Missing or null is accepted only when <paramref name="optional"/> (value null); any other
+    /// non-number (e.g. a string) fails rather than throwing.
+    /// </summary>
+    private static bool TryNumber(JsonElement e, string name, out long? value, bool optional = false)
+    {
+        value = null;
+        if (!e.TryGetProperty(name, out var p) || p.ValueKind == JsonValueKind.Null) return optional;
+        if (p.ValueKind != JsonValueKind.Number || !p.TryGetInt64(out var v)) return false;
+        value = v;
+        return true;
+    }
+
+    private static bool TryOptionalString(JsonElement e, string name, out string? value)
+    {
+        value = null;
+        if (!e.TryGetProperty(name, out var p) || p.ValueKind == JsonValueKind.Null) return true;
+        if (p.ValueKind != JsonValueKind.String) return false;
+        value = p.GetString();
+        return true;
+    }
+
     private void Log(string message) => log?.Invoke(message);
+
+    /// <summary>One display Marquee switched on. Property names are the JSON names.</summary>
+    private sealed record Entry(long AdapterLuid, uint TargetId, bool OriginalEnabled, string? DevicePath, int? OwnerPid,
+        long? OwnerStartUtcTicks)
+    {
+        [JsonIgnore] public DisplayTarget Target => new(AdapterLuid, TargetId);
+    }
+
+    private static readonly (int Pid, long? StartTicks) Self = CurrentProcess();
+
+    private static (int, long?) CurrentProcess()
+    {
+        try
+        {
+            using var p = Process.GetCurrentProcess();
+            return (p.Id, p.StartTime.ToUniversalTime().Ticks);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
+        {
+            return (Environment.ProcessId, null);
+        }
+    }
 }

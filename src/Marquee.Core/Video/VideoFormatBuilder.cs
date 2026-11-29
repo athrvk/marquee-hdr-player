@@ -47,18 +47,9 @@ public static class VideoFormatBuilder
             props.Properties[NominalRange] = 2u;
         }
 
-        string? dvCodec = null;
-        ISet<int>? drop = null;
         var dovi = video.Dovi;
-        if (dovi is { Profile: 7 })
-        {
-            drop = Profile7Drop;
-        }
-        else if (dolbyVisionInstalled && dovi is not null)
-        {
-            if (dovi is { Profile: 8, BlCompatibilityId: 1 }) dvCodec = "dvhe.08";
-            else if (dovi.Profile == 5) dvCodec = "dvhe.05";
-        }
+        ISet<int>? drop = dovi is { Profile: 7 } ? Profile7Drop : null;
+        var dvCodec = DolbyVisionSupport.CodecString(dovi, dolbyVisionInstalled);
         if (dvCodec is not null)
         {
             props.Properties[DvCodecStringAttribute] = dvCodec;
