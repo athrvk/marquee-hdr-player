@@ -37,6 +37,16 @@ public class ResilientHttpSourceTests
         return ms.ToArray();
     }
 
+    /// <summary>
+    /// Runs a source call on a worker thread under the hang guard. On a clock that never moves, a regression that
+    /// retries would park forever: this turns that into a failure instead of a hung test run.
+    /// </summary>
+    private static T Bounded<T>(Func<T> call, string what = "a source call") => Guard.Result(Task.Run(call), what);
+
+    /// <summary>Like <see cref="Bounded"/>, for a call that must throw <typeparamref name="TException"/>.</summary>
+    private static TException BoundedThrows<TException>(Action call)
+        where TException : Exception => Assert.IsType<TException>(Bounded(() => Record.Exception(call)));
+
     /// <summary>Reads to the end on a worker thread (the test thread stays free to drive the clock).</summary>
     private static Task<byte[]> ReadAllInBackground(IByteSource source) => Task.Run(() => ReadAll(source));
 
@@ -151,8 +161,8 @@ public class ResilientHttpSourceTests
         using var rig = Create(handler);
         var (source, _, probe) = rig;
 
-        Assert.Equal(data, ReadAll(source));
-        Assert.Equal(data.Length, source.Length);
+        Assert.Equal(data, Bounded(() => ReadAll(source)));
+        Assert.Equal(data.Length, Bounded(() => source.Length));
         Assert.Equal(data.Length, source.Position);
         Assert.Equal(1, handler.RequestCount);
         Assert.Empty(probe.States);
@@ -218,7 +228,7 @@ public class ResilientHttpSourceTests
         var (source, _, _) = rig;
         source.StateChanged += _ => throw new InvalidOperationException("subscriber bug");
 
-        Assert.Throws<SourceFailedException>(() => source.Read(new byte[100]));
+        BoundedThrows<SourceFailedException>(() => source.Read(new byte[100]));
     }
 
     [Theory]
@@ -243,7 +253,7 @@ public class ResilientHttpSourceTests
         using var rig = Create(handler);
         var (source, _, probe) = rig;
 
-        Assert.Throws<SourceFailedException>(() => source.Read(new byte[100]));
+        BoundedThrows<SourceFailedException>(() => source.Read(new byte[100]));
         Assert.Equal(1, handler.RequestCount);
         Assert.IsType<SourceState.Failed>(Assert.Single(probe.States));
     }
@@ -289,7 +299,7 @@ public class ResilientHttpSourceTests
         Assert.IsType<SourceState.Failed>(failed);
         Assert.Equal(Spec.GiveUpAfter, failedAt - start!.Value);
         Assert.True(handler.RequestCount > 2, $"only {handler.RequestCount} requests");
-        Assert.Throws<SourceFailedException>(() => source.Read(new byte[100]));
+        BoundedThrows<SourceFailedException>(() => source.Read(new byte[100]));
     }
 
     [Fact]
@@ -300,9 +310,9 @@ public class ResilientHttpSourceTests
         using var rig = Create(handler);
         var (source, _, _) = rig;
 
-        Assert.Equal(data, ReadAll(source));
-        Assert.Equal(0, source.Read(new byte[100]));
-        Assert.Equal(0, source.Read(new byte[100]));
+        Assert.Equal(data, Bounded(() => ReadAll(source)));
+        Assert.Equal(0, Bounded(() => source.Read(new byte[100])));
+        Assert.Equal(0, Bounded(() => source.Read(new byte[100])));
         Assert.Equal(1, handler.RequestCount);
     }
 
@@ -315,10 +325,10 @@ public class ResilientHttpSourceTests
         var (source, _, _) = rig;
 
         var first = new byte[1000];
-        Assert.True(source.Read(first) > 0);
+        Assert.True(Bounded(() => source.Read(first)) > 0);
         Assert.False(source.CanSeek);
 
-        var ex = Assert.Throws<SourceFailedException>(() => source.Seek(50_000));
+        var ex = BoundedThrows<SourceFailedException>(() => source.Seek(50_000));
         Assert.Contains("seeking", ex.Message);
         Assert.Equal(1, handler.RequestCount);
     }
@@ -331,7 +341,7 @@ public class ResilientHttpSourceTests
         using var rig = Create(handler);
         var (source, _, _) = rig;
 
-        Assert.Equal(data, ReadAll(source));
+        Assert.Equal(data, Bounded(() => ReadAll(source)));
         Assert.False(source.CanSeek);
     }
 
@@ -343,8 +353,8 @@ public class ResilientHttpSourceTests
         using var rig = Create(handler);
         var (source, _, _) = rig;
 
-        Assert.Equal(-1, source.Length);
-        Assert.Equal(data, ReadAll(source));
+        Assert.Equal(-1, Bounded(() => source.Length));
+        Assert.Equal(data, Bounded(() => ReadAll(source)));
         Assert.Equal(1, handler.RequestCount);
     }
 
@@ -374,8 +384,8 @@ public class ResilientHttpSourceTests
         using var rig = Create(handler);
         var (source, _, _) = rig;
 
-        source.Read(new byte[10]);
-        Assert.Equal(70_000, source.Seek(70_000));
+        Bounded(() => source.Read(new byte[10]));
+        Assert.Equal(70_000, Bounded(() => source.Seek(70_000)));
         Assert.Equal(data[70_000..], ReadAll(source));
         Assert.Equal(70_000, handler.RangeStarts[^1]);
     }
@@ -479,13 +489,13 @@ public class ResilientHttpSourceTests
 
         source.InterruptRead();
         var head = new byte[10_000];
-        Assert.True(source.Read(head) > 0);
+        Assert.True(Bounded(() => source.Read(head)) > 0);
         source.InterruptRead();
         source.InterruptRead();
 
         var received = new MemoryStream();
         received.Write(head, 0, (int)source.Position);
-        Assert.Null(ReadUntilThrows(source, received));
+        Assert.Null(Bounded(() => ReadUntilThrows(source, received)));
 
         Assert.Equal(data, received.ToArray());
         Assert.Equal(1, handler.RequestCount); // the interrupts did not even drop the connection

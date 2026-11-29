@@ -300,7 +300,7 @@ public class ReadAheadSourceTests
             lock (states) states.Add(s);
         };
         using var ra = new ReadAheadSource(http, 1024 * 1024);
-        ReadExactly(ra, 1_000);
+        Guard.Result(Task.Run(() => ReadExactly(ra, 1_000)), "the first read");
         WaitUntil(() => handler.HangsEntered == 1, "the stalled body read"); // the producer is now blocked in it
         var stall = clock.LastTimer;
 
