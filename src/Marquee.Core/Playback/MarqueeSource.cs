@@ -49,7 +49,7 @@ public sealed class MarqueeSource : IDisposable
     private MarqueeSource(
         IByteSource source, MediaDemuxer demuxer, StreamInfo? video, VideoPlan? plan,
         StreamInfo? audio, AudioEncodingProperties? audioProperties, PcmDecoder? pcm, IReadOnlyList<string> openNotes,
-        long overflowLimitBytes)
+        long overflowLimitBytes, long overflowCeilingBytes)
     {
         _source = source;
         if (source is ISourceHealth health)
@@ -96,7 +96,7 @@ public sealed class MarqueeSource : IDisposable
         Mss.Closed += OnClosed;
 
         // The pump thread is the demuxer's (and decoder's) only user from here on, so it frees them when it stops.
-        _pump = new PacketPump(demuxer.TryReadPacket, lanes, overflowLimitBytes, log: RaiseLog, onExit: () =>
+        _pump = new PacketPump(demuxer.TryReadPacket, lanes, overflowLimitBytes, overflowCeilingBytes, log: RaiseLog, onExit: () =>
         {
             pcm?.Dispose();
             demuxer.Dispose();
@@ -200,11 +200,12 @@ public sealed class MarqueeSource : IDisposable
 
     /// <summary>
     /// <see cref="Open(IByteSource, PlaybackEnvironment)"/> with the PCM decoder factory and the pump's overflow budget
-    /// replaceable, for tests (a small clip needs a small budget to reproduce what 64 MB does to a large one).
+    /// and ceiling replaceable, for tests (a small clip needs a small budget to reproduce what 64 MB does to a large one).
     /// </summary>
     internal static MarqueeSource Open(
         IByteSource source, PlaybackEnvironment env, Func<StreamInfo, PcmDecoder> createPcmDecoder,
-        long overflowLimitBytes = PacketPump.DefaultOverflowLimitBytes)
+        long overflowLimitBytes = PacketPump.DefaultOverflowLimitBytes,
+        long overflowCeilingBytes = PacketPump.DefaultOverflowCeilingBytes)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(env);
@@ -251,7 +252,7 @@ public sealed class MarqueeSource : IDisposable
                 }
             }
 
-            return new MarqueeSource(source, demuxer, video, plan, audio, audioProperties, pcm, notes, overflowLimitBytes);
+            return new MarqueeSource(source, demuxer, video, plan, audio, audioProperties, pcm, notes, overflowLimitBytes, overflowCeilingBytes);
         }
         catch
         {

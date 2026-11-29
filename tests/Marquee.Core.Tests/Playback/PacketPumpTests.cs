@@ -233,14 +233,14 @@ public class PacketPumpTests
             reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
         pump.Start();
 
+        // Audio is taken but no further audio read is pending, so the soft budget (for a waiting consumer) stays off.
         Assert.Equal(TimeSpan.Zero, (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
-        var pending = pump.ReadAsync(Audio);
 
         // 1 audio + 12 video queued (0-5.5 s), the 6 s packet held: pressure, but audio is only 6 s stale.
         Assert.True(WaitUntil(() => reader.Reads >= 14, Wait));
         Thread.Sleep(200);
         Assert.Equal(14, reader.Reads);
-        Assert.False(pending.IsCompleted, "pressure alone must not end a lane");
+        Assert.Equal(0, Count(logs, "ended"));
         Assert.Equal(1, Count(logs, "stalled"));
 
         // Each video read lets one more packet in: after 8, the held packet is at 10 s, exactly 10 s past audio's last.
@@ -250,12 +250,13 @@ public class PacketPumpTests
             Assert.True(WaitUntil(() => reader.Reads == 15 + i, Wait));
         }
         Thread.Sleep(200);
-        Assert.False(pending.IsCompleted, "10 s is not more than 10 s");
+        Assert.Equal(0, Count(logs, "ended")); // 10 s is not more than 10 s
 
-        // One more: the held packet is at 10.5 s, so audio is ended and its waiting consumer gets null.
+        // One more: the held packet is at 10.5 s, so audio is ended; a read then gets null at once.
         await pump.ReadAsync(Video).WaitAsync(Wait);
-        Assert.Null(await pending.WaitAsync(Wait));
+        Assert.True(WaitUntil(() => Count(logs, "stream 1 ended") == 1, Wait));
         Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.Equal(0, Count(logs, "soft"));
         var ended = Assert.Single(logs, l => l.Contains("stream 1 ended", StringComparison.Ordinal));
         Assert.Contains("last packet at 00:00:00", ended);
         Assert.Contains("demux at 00:00:10.5", ended);
@@ -369,6 +370,145 @@ public class PacketPumpTests
         var late = Assert.Single(logs, l => l.Contains("late", StringComparison.Ordinal));
         Assert.Contains("stream 1", late);
         Assert.Contains("00:00:20", late);
+    }
+
+    [Fact]
+    public async Task Soft_budget_carries_a_waiting_lane_until_it_is_10s_stale_then_ends_it()
+    {
+        // High-bitrate shape: the 1000-byte budget is spent with audio only 6 s stale. The audio consumer is waiting,
+        // so the pump goes past the budget (logged once) until the demux is 10.5 s past audio's last packet.
+        var logs = new ConcurrentQueue<string>();
+        using var release = new ManualResetEventSlim();
+        var packets = new[] { At(Audio, 0) }.Concat(Enumerable.Range(0, 100).Select(i => At(Video, i * 500)));
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)],
+            overflowLimitBytes: 1000, overflowCeilingBytes: 100_000, log: logs.Enqueue);
+        pump.Start();
+
+        Assert.NotNull(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait)); // without the soft budget this waits forever
+
+        Assert.True(WaitUntil(() => reader.Reads == 23, Wait)); // 1 audio + video 0-10.5 s; the 10.5 s one is held
+        Thread.Sleep(200);
+        Assert.Equal(23, reader.Reads);
+        var ended = Assert.Single(logs, l => l.Contains("stream 1 ended", StringComparison.Ordinal));
+        Assert.Contains("demux at 00:00:10.5", ended);
+        Assert.DoesNotContain("ceiling", ended);
+        Assert.Equal(1, Count(logs, "soft"));
+
+        // Back to plain backpressure: the extra overflow is drained, not refilled.
+        for (int i = 0; i < 15; i++) await pump.ReadAsync(Video).WaitAsync(Wait);
+        Thread.Sleep(200);
+        Assert.Equal(23, reader.Reads);
+    }
+
+    [Fact]
+    public async Task Ceiling_ends_a_waiting_lane_even_before_it_is_10s_stale()
+    {
+        // Budget 1000, ceiling 2000, video every 0.1 s: the ceiling is reached with audio only 2.2 s stale. That state
+        // can't resolve itself (the consumer waits on audio that isn't coming), so audio is ended: a picture with no
+        // sound beats a frozen one.
+        var logs = new ConcurrentQueue<string>();
+        using var release = new ManualResetEventSlim();
+        var packets = new[] { At(Audio, 0) }.Concat(Enumerable.Range(0, 200).Select(i => At(Video, i * 100)));
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)],
+            overflowLimitBytes: 1000, overflowCeilingBytes: 2000, log: logs.Enqueue);
+        pump.Start();
+
+        Assert.NotNull(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait));
+
+        // 2 regular + 20 overflow (2000 bytes, the ceiling) + the held 2.2 s packet: never past the ceiling.
+        Assert.True(WaitUntil(() => reader.Reads == 24, Wait));
+        var ended = Assert.Single(logs, l => l.Contains("stream 1 ended", StringComparison.Ordinal));
+        Assert.Contains("ceiling", ended);
+        Assert.Contains("demux at 00:00:02.2", ended);
+
+        for (int i = 0; i < 15; i++) await pump.ReadAsync(Video).WaitAsync(Wait);
+        Thread.Sleep(200);
+        Assert.Equal(24, reader.Reads);
+    }
+
+    [Fact]
+    public async Task Lagging_lane_under_real_pressure_is_carried_and_never_ended()
+    {
+        // Audio 8 s behind video in file order needs 16 video packets of overflow: more than the 1000-byte budget
+        // (10), so there is real pressure, but audio keeps arriving and is never more than 10 s stale. The soft
+        // budget carries it as long as its consumer waits; it is never ended.
+        var logs = new ConcurrentQueue<string>();
+        using var release = new ManualResetEventSlim();
+        var packets = new List<DemuxPacket>();
+        for (int t = 0; t < 80; t++)
+        {
+            packets.Add(At(Video, t * 500));
+            if (t >= 16) packets.Add(At(Audio, (t - 16) * 500));
+        }
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)],
+            overflowLimitBytes: 1000, overflowCeilingBytes: 100_000, log: logs.Enqueue);
+        pump.Start();
+
+        for (int t = 0; t < 64; t++)
+            Assert.Equal(TimeSpan.FromMilliseconds(t * 500), (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
+        var pending = pump.ReadAsync(Audio);
+        Thread.Sleep(200);
+        Assert.False(pending.IsCompleted);
+        Assert.Equal(0, Count(logs, "ended"));
+        Assert.True(Count(logs, "soft") >= 1, "the budget was not exceeded: no real pressure");
+
+        release.Set();
+        Assert.Null(await pending.WaitAsync(Wait));
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+    }
+
+    [Fact]
+    public async Task Lane_that_never_had_a_packet_is_measured_from_the_first_packet()
+    {
+        // No audio packet at all; video starts at 2 s. Audio counts as stale from 2 s, so it ends at demux 12.5 s.
+        var logs = new ConcurrentQueue<string>();
+        using var release = new ManualResetEventSlim();
+        var packets = Enumerable.Range(0, 100).Select(i => At(Video, 2000 + i * 500));
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)],
+            overflowLimitBytes: 1000, overflowCeilingBytes: 100_000, log: logs.Enqueue);
+        pump.Start();
+
+        Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.True(WaitUntil(() => reader.Reads == 22, Wait)); // video 2-12.5 s
+        var ended = Assert.Single(logs, l => l.Contains("stream 1 ended", StringComparison.Ordinal));
+        Assert.Contains("last packet at none", ended);
+        Assert.Contains("demux at 00:00:12.5", ended);
+    }
+
+    [Fact]
+    public async Task Reset_for_seek_reopens_ended_lanes_and_drops_queued_samples()
+    {
+        var logs = new ConcurrentQueue<string>();
+        using var release = new ManualResetEventSlim();
+        var packets = new[] { At(Audio, 0) }
+            .Concat(Enumerable.Range(0, 20).Select(i => At(Video, i * 1000)))
+            .Append(At(Audio, 20_000)).Append(At(Video, 20_000)).Append(At(Video, 21_000));
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
+        pump.Start();
+
+        Assert.NotNull(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait)); // ended at the 12 s video packet
+        Assert.True(WaitUntil(() => reader.Reads == 14, Wait));
+
+        pump.ResetForSeek();
+
+        // The old queue (video 0-11 s) is gone; the pump goes on from the packet it held, with a fresh budget, and
+        // audio is open again: its 20 s packet is delivered, not dropped as late.
+        Assert.Equal(TimeSpan.FromSeconds(20), (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
+        Assert.Equal(TimeSpan.FromSeconds(12), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        Assert.Equal(0, Count(logs, "late"));
     }
 
     [Fact]

@@ -40,6 +40,16 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// returns null once drained, it no longer counts as starving, and late packets for it are dropped (logged once).
 /// </para>
 /// <para>
+/// Soft budget: at high bitrates the budget can run out before the demux is 10 s past an ended track, and the pump
+/// would then wait forever. So in exactly that stall state, when the starving lane's consumer is waiting and the
+/// lane is not yet 10 s stale, the pump goes past the budget (logged once per episode, which lasts until the overflow
+/// is back within the budget) up to <c>overflowCeilingBytes</c> in all. It keeps doing so for as long as that holds,
+/// including for a lagging track that keeps receiving packets but is never 10 s stale: such a track is never ended
+/// by the soft budget itself. Reaching the ceiling in that state is terminal (only a seek could resolve it), so the
+/// waiting lanes are then ended, however stale (logged distinctly): picture without sound beats a frozen picture.
+/// Outside that state (no consumer waiting) the plain budget, backpressure and once-per-stall log apply unchanged.
+/// </para>
+/// <para>
 /// End of stream, a reader failure (logged) or <see cref="Dispose"/> make every <see cref="ReadAsync"/> return
 /// null once the queued samples are taken (Dispose drops them at once). <c>onExit</c> runs on the pump thread when
 /// it stops, after the last reader call, so it is where the reader's native state is freed.
@@ -49,12 +59,18 @@ internal sealed class PacketPump : IDisposable
 {
     public const long DefaultOverflowLimitBytes = 64L * 1024 * 1024;
 
+    /// <summary>
+    /// The hard limit on overflow bytes when the soft budget is exceeded for a waiting consumer (see the class notes).
+    /// </summary>
+    public const long DefaultOverflowCeilingBytes = 256L * 1024 * 1024;
+
     /// <summary>How far the demux position must move past a lane's last packet before that lane may be ended.</summary>
     public static readonly TimeSpan LaneEndAfter = TimeSpan.FromSeconds(10);
 
     private readonly PacketReader _reader;
     private readonly Dictionary<int, Lane> _lanes;
     private readonly long _overflowLimit;
+    private readonly long _overflowCeiling;
     private readonly Action<string>? _log;
     private readonly Action? _onExit;
     private readonly Action<EndReason, string?>? _onEnded;
@@ -68,6 +84,7 @@ internal sealed class PacketPump : IDisposable
     // Guarded by _gate; for the per-stream end, and (with each lane's Reset) what a seek must reset.
     private TimeSpan? _firstTimestamp; // the first packet timestamp of any selected lane
     private TimeSpan? _demuxPosition;  // the newest packet timestamp of any selected lane
+    private bool _softBudgetExceeded;  // in a soft-budget episode: overflow past the budget, logged once
     private int _started;
     private int _endReason = -1; // an EndReason, or -1; set once, before the streams end; stays null if Dispose cut the pump short
     private string? _endDetail;
@@ -76,6 +93,7 @@ internal sealed class PacketPump : IDisposable
         PacketReader reader,
         IReadOnlyList<PumpStream> streams,
         long overflowLimitBytes = DefaultOverflowLimitBytes,
+        long overflowCeilingBytes = DefaultOverflowCeilingBytes,
         Action<string>? log = null,
         Action? onExit = null,
         Action<EndReason, string?>? onEnded = null)
@@ -85,7 +103,9 @@ internal sealed class PacketPump : IDisposable
         if (streams.Count == 0) throw new ArgumentException("at least one stream is needed", nameof(streams));
         _reader = reader;
         _lanes = streams.ToDictionary(s => s.Index, s => new Lane(s));
+        ArgumentOutOfRangeException.ThrowIfLessThan(overflowCeilingBytes, overflowLimitBytes);
         _overflowLimit = overflowLimitBytes;
+        _overflowCeiling = overflowCeilingBytes;
         _log = log;
         _onExit = onExit;
         _onEnded = onEnded;
@@ -103,6 +123,25 @@ internal sealed class PacketPump : IDisposable
 
     /// <summary>For <see cref="EndReason.SourceFailed"/>, why; else null.</summary>
     public string? EndDetail => Volatile.Read(ref _endDetail);
+
+    /// <summary>
+    /// Returns the queues and the per-stream end state to how they were at opening, for a seek: drops every queued
+    /// sample, zeroes the overflow, ends the soft-budget episode, forgets the timestamps and opens every ended lane
+    /// again. Waiting consumers stay waiting (for the samples after the seek). It does not touch a sample the pump
+    /// thread is holding in <see cref="Push"/>, nor the end of the whole pump: the seek itself must deal with those.
+    /// </summary>
+    internal void ResetForSeek()
+    {
+        lock (_gate)
+        {
+            foreach (var lane in _lanes.Values) lane.Reset();
+            _overflowBytes = 0;
+            _softBudgetExceeded = false;
+            _firstTimestamp = null;
+            _demuxPosition = null;
+            Monitor.PulseAll(_gate); // a pump waiting for room has it now
+        }
+    }
 
     public void Start()
     {
@@ -124,6 +163,7 @@ internal sealed class PacketPump : IDisposable
             {
                 if (lane.TryDequeue(ref _overflowBytes, out var sample))
                 {
+                    if (_overflowBytes <= _overflowLimit) _softBudgetExceeded = false; // the episode is over
                     Monitor.PulseAll(_gate); // room in this queue, budget back, or this queue now empty
                     return sample;
                 }
@@ -245,10 +285,16 @@ internal sealed class PacketPump : IDisposable
 
     /// <summary>
     /// Adds a sample, waiting while its queue is full unless the anti-deadlock rule allows overflow. False once disposed.
-    /// Waiting while another lane starves means the overflow budget is spent: the one way playback can hang here. That
-    /// is the pressure that may end the starving lane (see the class notes); if none can be ended, the stall is logged,
-    /// once per stall (one call of this method). Every wake-up (a consumer taking a sample or starting to wait)
-    /// re-checks both. Waiters are released and logs written outside the gate.
+    /// Waiting while another lane starves means the overflow budget is spent: the one way playback can hang here. In
+    /// that state, in order (see the class notes):
+    /// <list type="number">
+    /// <item>a starving lane more than <see cref="LaneEndAfter"/> stale is ended;</item>
+    /// <item>else, if a starving lane's consumer is waiting, the sample goes past the budget (the soft budget, logged
+    /// once per episode) up to the ceiling; at the ceiling, those waiting lanes are ended;</item>
+    /// <item>else the stall is logged, once per stall (one call of this method), and the pump waits.</item>
+    /// </list>
+    /// Every wake-up (a consumer taking a sample or starting to wait) re-checks. Waiters are released and logs written
+    /// outside the gate.
     /// </summary>
     private bool Push(Lane lane, PumpSample sample)
     {
@@ -257,6 +303,7 @@ internal sealed class PacketPump : IDisposable
         {
             TaskCompletionSource? waiter = null;
             string? stall = null;
+            string? soft = null;
             List<(TaskCompletionSource? Waiter, string Message)>? endedLanes = null;
             lock (_gate)
             {
@@ -271,9 +318,26 @@ internal sealed class PacketPump : IDisposable
                         lane.Waiter = null;
                         break;
                     }
-                    if (starving && EndStaleStarvingLanes(lane) is { } ended)
+                    if (starving && EndStaleStarvingLanes(lane) is { } stale)
                     {
-                        endedLanes = ended; // then re-evaluate: the ended lanes no longer count as starving
+                        endedLanes = stale; // then re-evaluate: the ended lanes no longer count as starving
+                        break;
+                    }
+                    if (starving && HasWaitingStarvingLane(lane))
+                    {
+                        if (_overflowBytes + sample.Data.Length <= _overflowCeiling)
+                        {
+                            if (!_softBudgetExceeded)
+                            {
+                                _softBudgetExceeded = true;
+                                soft = DescribeSoftBudget(lane, sample);
+                            }
+                            lane.Enqueue(sample, ref _overflowBytes); // no room, so into the overflow part
+                            waiter = lane.Waiter;
+                            lane.Waiter = null;
+                            break;
+                        }
+                        endedLanes = EndWaitingStarvingLanesAtCeiling(lane); // terminal: only a seek could resolve it
                         break;
                     }
                     if (starving && !stallReported)
@@ -295,13 +359,68 @@ internal sealed class PacketPump : IDisposable
                 }
                 continue;
             }
-            if (stall is null)
+            if (stall is not null)
             {
-                waiter?.TrySetResult();
-                return true;
+                Log(stall);
+                continue;
             }
-            Log(stall);
+            waiter?.TrySetResult();
+            if (soft is not null) Log(soft);
+            return true;
         }
+    }
+
+    /// <summary>Whether another lane is starving with its consumer waiting on it. Called under the gate.</summary>
+    private bool HasWaitingStarvingLane(Lane full)
+    {
+        foreach (var other in _lanes.Values)
+            if (other != full && !other.Ended && other.Count == 0 && other.Waiter is not null) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// The ceiling is reached while a consumer waits on an empty lane that is not stale enough to end by time. Nothing
+    /// but a seek can resolve that (the pump can't read on, the consumer can't get its sample), so those lanes are
+    /// ended: a picture without sound beats a frozen one. Called under the gate.
+    /// </summary>
+    private List<(TaskCompletionSource? Waiter, string Message)> EndWaitingStarvingLanesAtCeiling(Lane full)
+    {
+        var position = _demuxPosition ?? TimeSpan.Zero;
+        var ended = new List<(TaskCompletionSource?, string)>();
+        foreach (var other in _lanes.Values)
+        {
+            if (other == full || other.Ended || other.Count != 0 || other.Waiter is null) continue;
+            var last = other.LastTimestamp ?? _firstTimestamp ?? position;
+            var lastText = other.LastTimestamp is { } t ? t.ToString() : "none";
+            var message = string.Create(CultureInfo.InvariantCulture,
+                $"stream {other.Stream.Index} ended at the overflow ceiling: its consumer is waiting, but stream " +
+                $"{full.Stream.Index} is full with {_overflowBytes:N0} of {_overflowCeiling:N0} bytes of overflow " +
+                $"({(position - last).TotalSeconds:0.###} s since its last packet at {lastText}, demux at {position}); " +
+                $"playing on without it");
+            ended.Add(EndLane(other, message));
+        }
+        return ended;
+    }
+
+    /// <summary>Marks a lane ended and takes its waiter (to release outside the gate). Called under the gate.</summary>
+    private static (TaskCompletionSource? Waiter, string Message) EndLane(Lane lane, string message)
+    {
+        lane.Ended = true;
+        var w = lane.Waiter;
+        lane.Waiter = null;
+        return (w, message);
+    }
+
+    /// <summary>The soft-budget log line. Called under the gate.</summary>
+    private string DescribeSoftBudget(Lane full, PumpSample sample)
+    {
+        var waiting = string.Join(", ", _lanes.Values
+            .Where(l => l != full && !l.Ended && l.Count == 0 && l.Waiter is not null)
+            .Select(l => l.Stream.Index));
+        return string.Create(CultureInfo.InvariantCulture,
+            $"read-ahead going past the soft overflow budget ({_overflowBytes:N0} of {_overflowLimit:N0} bytes, next " +
+            $"sample {sample.Data.Length:N0} bytes; ceiling {_overflowCeiling:N0}): stream {full.Stream.Index} is full and " +
+            $"the consumer of stream {waiting} is waiting on it, not yet {LaneEndAfter.TotalSeconds:0} s behind the demux");
     }
 
     /// <summary>
@@ -321,15 +440,12 @@ internal sealed class PacketPump : IDisposable
             var last = other.LastTimestamp ?? _firstTimestamp ?? position;
             if (position - last <= LaneEndAfter) continue;
 
-            other.Ended = true;
-            var w = other.Waiter;
-            other.Waiter = null;
             var lastText = other.LastTimestamp is { } t ? t.ToString() : "none";
             var message = string.Create(CultureInfo.InvariantCulture,
                 $"stream {other.Stream.Index} ended: no packet while the demux position moved " +
                 $"{(position - last).TotalSeconds:0.###} s past its last one (last packet at {lastText}, demux at {position}), " +
                 $"and stream {full.Stream.Index} is full with the overflow budget spent");
-            (ended ??= []).Add((w, message));
+            (ended ??= []).Add(EndLane(other, message));
         }
         return ended;
     }
