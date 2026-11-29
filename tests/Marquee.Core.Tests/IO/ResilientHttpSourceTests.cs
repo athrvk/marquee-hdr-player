@@ -86,6 +86,27 @@ public class ResilientHttpSourceTests
         Assert.IsType<SourceState.Streaming>(states[^1]);
     }
 
+    [Fact]
+    public void Throwing_StateChanged_handler_does_not_corrupt_the_stream()
+    {
+        var data = RandomBytes(50_000);
+        var handler = new FakeHttpHandler(data, FakeStep.Refuse);
+        using var source = Create(handler);
+        source.StateChanged += _ => throw new InvalidOperationException("subscriber bug");
+
+        Assert.Equal(data, ReadAll(source));
+    }
+
+    [Fact]
+    public void Throwing_StateChanged_handler_does_not_replace_SourceFailedException()
+    {
+        var handler = new FakeHttpHandler(RandomBytes(1000), FakeStep.Status(HttpStatusCode.RequestedRangeNotSatisfiable));
+        using var source = Create(handler);
+        source.StateChanged += _ => throw new InvalidOperationException("subscriber bug");
+
+        Assert.Throws<SourceFailedException>(() => source.Read(new byte[100]));
+    }
+
     [Theory]
     [InlineData(HttpStatusCode.NotFound)]
     [InlineData(HttpStatusCode.ServiceUnavailable)]
@@ -123,6 +144,8 @@ public class ResilientHttpSourceTests
         sw.Stop();
 
         Assert.True(sw.Elapsed < Fast.GiveUpAfter + TimeSpan.FromMilliseconds(500), $"took {sw.Elapsed}");
+        Assert.True(sw.Elapsed >= Fast.GiveUpAfter - TimeSpan.FromMilliseconds(50), $"gave up too early: {sw.Elapsed}");
+        Assert.True(handler.RequestCount > 2, $"only {handler.RequestCount} requests");
         Assert.IsType<SourceState.Failed>(states[^1]);
         Assert.Throws<SourceFailedException>(() => source.Read(new byte[100]));
     }

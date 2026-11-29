@@ -42,6 +42,10 @@ public sealed class ResilientHttpSource : IByteSource
             : new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
+    /// <summary>
+    /// Raised on the thread that is executing Read/Seek/Length (a thread-pool thread, never the caller's
+    /// synchronization context). Handlers must be quick and thread-safe; exceptions they throw are swallowed.
+    /// </summary>
     public event Action<SourceState>? StateChanged;
 
     public long Length
@@ -305,7 +309,24 @@ public sealed class ResilientHttpSource : IByteSource
     private void SetState(SourceState state)
     {
         _state = state;
-        StateChanged?.Invoke(state);
+        var handlers = StateChanged;
+        if (handlers is null)
+        {
+            return;
+        }
+
+        // Subscribers must never be able to break reading: isolate each one's exceptions.
+        foreach (Action<SourceState> handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                handler(state);
+            }
+            catch (Exception)
+            {
+                // Intentionally swallowed.
+            }
+        }
     }
 
     private CancellationTokenSource StallToken()

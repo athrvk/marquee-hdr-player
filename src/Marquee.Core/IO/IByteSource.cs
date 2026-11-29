@@ -1,6 +1,10 @@
 namespace Marquee.Core.IO;
 
-/// <summary>Seekable-or-not byte stream that the demuxer reads through.</summary>
+/// <summary>
+/// Seekable-or-not byte stream that the demuxer reads through.
+/// Threading: a single consumer calls Read, Seek, Length and Position (no concurrent calls).
+/// Dispose may be called from another thread to abort a blocked Read.
+/// </summary>
 public interface IByteSource : IDisposable
 {
     /// <summary>Total length in bytes, or -1 when unknown.</summary>
