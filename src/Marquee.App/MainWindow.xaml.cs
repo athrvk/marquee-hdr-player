@@ -27,7 +27,7 @@ public sealed partial class MainWindow : Window
     StatusOverlay? _statusOverlay;
     readonly Stopwatch _seekClock = Stopwatch.StartNew();
     TimeSpan _lastSeekTarget;
-    long _lastSeekMs = long.MinValue;
+    TimeSpan? _lastSeek;
     DisplayTarget? _hdrTarget;
     bool? _contentIsHdr;
     bool _closed;
@@ -58,16 +58,12 @@ public sealed partial class MainWindow : Window
         ToggleFullscreen();
     }
 
-    void OnSkipBack(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(-SkipStep, e);
+    void OnSkipBack(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(-SkipPlanner.Step, e);
 
-    void OnSkipForward(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(SkipStep, e);
+    void OnSkipForward(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(SkipPlanner.Step, e);
 
-    static readonly TimeSpan SkipStep = TimeSpan.FromSeconds(10);
 
-    // A key repeat arrives before Media Foundation reports the new position: build on the pending target, not a stale position.
-    const long PendingSeekMs = 500;
-
-    /// <summary>← / →: skip by 10 s, clamped to [0, duration]. Only when the source can seek.</summary>
+    /// <summary>← / →: skip by 10 s (SkipPlanner). Only when the source can seek.</summary>
     void Skip(TimeSpan delta, KeyboardAcceleratorInvokedEventArgs e)
     {
         e.Handled = true;
@@ -75,14 +71,11 @@ public sealed partial class MainWindow : Window
         try
         {
             var session = _player.PlaybackSession;
-            var duration = session.NaturalDuration;
-            var now = _seekClock.ElapsedMilliseconds;
-            var from = now - _lastSeekMs < PendingSeekMs ? _lastSeekTarget : session.Position;
-            var target = from + delta;
-            if (target > duration) target = duration;
-            if (target < TimeSpan.Zero) target = TimeSpan.Zero;
+            var now = _seekClock.Elapsed;
+            var age = _lastSeek is { } last ? now - last : TimeSpan.Zero;
+            if (SkipPlanner.Next(session.Position, delta, session.NaturalDuration, _lastSeek is null ? null : _lastSeekTarget, age) is not { } target) return;
             _lastSeekTarget = target;
-            _lastSeekMs = now;
+            _lastSeek = now;
             _status.OnSeek();
             session.Position = target;
             AppLog.Info($"skip {delta.TotalSeconds:+0;-0} s -> {target:hh\\:mm\\:ss\\.f}");
@@ -117,7 +110,11 @@ public sealed partial class MainWindow : Window
             _source = source;
             source.Log += msg => AppLog.Info($"core: {msg}");
             source.SourceStateChanged += _status.OnSourceState;
-            source.Ended += _status.OnEnded;
+            source.Ended += (reason, detail) =>
+            {
+                if (reason == EndReason.SourceFailed) AppLog.Error($"source failed: {detail}"); // raw detail: log only
+                _status.OnEnded(reason, detail);
+            };
             // Both can have happened before we subscribed: they are not replayed.
             _status.OnSourceState(source.SourceState);
             if (source.EndedWith is { } ended) _status.OnEnded(ended, source.EndDetail);
@@ -236,7 +233,11 @@ public sealed partial class MainWindow : Window
         _player.MediaFailed += (_, e) =>
         {
             AppLog.Error($"MediaFailed error={e.Error} hr=0x{e.ExtendedErrorCode?.HResult:X8} msg={e.ErrorMessage}");
-            DispatcherQueue.TryEnqueue(() => ShowError($"Playback failed: {e.ErrorMessage}"));
+            // The raw HRESULT text stays in the log; a clean source error, if there is one, wins.
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_status.Error is null) ShowError("Playback failed");
+            });
         };
         _player.MediaEnded += (_, _) => AppLog.Info("MediaEnded");
         var session = _player.PlaybackSession;

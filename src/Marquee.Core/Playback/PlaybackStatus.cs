@@ -16,11 +16,11 @@ namespace Marquee.Core.Playback;
 public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
 {
     public static readonly TimeSpan BufferingDelay = TimeSpan.FromSeconds(1);
-    public const string DefaultError = "Stream stopped responding";
 
     private readonly object _gate = new();
     private bool _buffering, _retrying, _failed, _show;
-    private string? _error;
+    private string? _error, _rawDetail;
+    private bool _disposed;
     private ITimer? _timer;
     private int _epoch; // identifies the pending timer, so a stale callback does nothing
 
@@ -29,6 +29,9 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
 
     /// <summary>The one-line cause once the source failed for good, else null.</summary>
     public string? Error { get { lock (_gate) return _error; } }
+
+    /// <summary>The raw failure detail behind <see cref="Error"/>, for the log only (never the UI).</summary>
+    public string? RawErrorDetail { get { lock (_gate) return _rawDetail; } }
 
     public event Action? Changed;
 
@@ -53,7 +56,8 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
         {
             _failed = true;
             _retrying = false;
-            _error = OneLine(detail) ?? DefaultError;
+            _error = ErrorMessages.From(detail);
+            _rawDetail = detail;
         });
     }
 
@@ -64,6 +68,7 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
     {
         lock (_gate)
         {
+            _disposed = true;
             _epoch++;
             _timer?.Dispose();
             _timer = null;
@@ -77,6 +82,7 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
         bool changed;
         lock (_gate)
         {
+            if (_disposed) return;
             bool wasStarved = Starved, wasShown = _show, hadError = _error is not null;
             apply();
             bool starved = Starved;
@@ -100,7 +106,7 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
     {
         lock (_gate)
         {
-            if (epoch != _epoch || !Starved || _show) return;
+            if (_disposed || epoch != _epoch || !Starved || _show) return;
             _show = true;
         }
         Changed?.Invoke();
@@ -113,10 +119,4 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
         _timer = null;
     }
 
-    private static string? OneLine(string? detail)
-    {
-        if (string.IsNullOrWhiteSpace(detail)) return null;
-        var line = detail.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)[0].Trim();
-        return line.Length == 0 ? null : line;
-    }
 }

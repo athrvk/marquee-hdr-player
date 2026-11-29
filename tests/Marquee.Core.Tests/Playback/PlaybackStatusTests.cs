@@ -64,7 +64,7 @@ public class PlaybackStatusTests
         status.OnSourceState(new SourceState.Failed("gave up"));
         status.OnEnded(EndReason.SourceFailed, null);
 
-        Assert.Equal("Stream stopped responding", status.Error);
+        Assert.Equal(ErrorMessages.Stalled, status.Error);
         Assert.False(status.ShowBuffering);
     }
 
@@ -74,10 +74,11 @@ public class PlaybackStatusTests
         var (status, clock, _) = Create();
         status.OnSourceState(new SourceState.Retrying(9, "stalled"));
         status.OnSourceState(new SourceState.Failed("gave up"));
-        status.OnEnded(EndReason.SourceFailed, "Connection refused\r\nat somewhere");
+        status.OnEnded(EndReason.SourceFailed, "SocketException: Connection refused (10.0.0.5:8080)");
         clock.Advance(Second * 5);
         Assert.False(status.ShowBuffering);
-        Assert.Equal("Connection refused", status.Error);
+        Assert.Equal("Playback stopped unexpectedly", status.Error);
+        Assert.Contains("10.0.0.5", status.RawErrorDetail); // raw detail is for the log only
     }
 
     [Fact]
@@ -102,5 +103,50 @@ public class PlaybackStatusTests
         Assert.True(status.ShowBuffering);
         status.OnSourceState(new SourceState.Streaming());
         Assert.False(status.ShowBuffering);
+    }
+
+    [Fact]
+    public void Seek_restarts_the_wait_when_starved_and_not_yet_shown()
+    {
+        var (status, clock, _) = Create();
+        status.OnBufferingStarted();
+        clock.Advance(TimeSpan.FromSeconds(0.8));
+        status.OnSeek();
+        clock.Advance(TimeSpan.FromSeconds(0.8));
+        Assert.False(status.ShowBuffering);
+        clock.Advance(TimeSpan.FromSeconds(0.2));
+        Assert.True(status.ShowBuffering);
+    }
+
+    [Fact]
+    public void Seek_does_nothing_when_not_starved_or_already_showing()
+    {
+        var (status, clock, shown) = Create();
+        status.OnSeek();
+        clock.Advance(Second * 5);
+        Assert.False(status.ShowBuffering);
+        Assert.Empty(shown);
+
+        status.OnBufferingStarted();
+        clock.Advance(Second);
+        Assert.True(status.ShowBuffering);
+        status.OnSeek();
+        Assert.True(status.ShowBuffering);
+        Assert.Single(shown);
+    }
+
+    [Fact]
+    public void Nothing_happens_after_dispose()
+    {
+        var (status, clock, shown) = Create();
+        status.OnBufferingStarted();
+        status.Dispose();
+        clock.Advance(Second * 5);
+        status.OnBufferingStarted();
+        status.OnEnded(EndReason.SourceFailed, null);
+        clock.Advance(Second * 5);
+        Assert.False(status.ShowBuffering);
+        Assert.Null(status.Error);
+        Assert.Empty(shown);
     }
 }
