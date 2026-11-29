@@ -1,0 +1,68 @@
+---
+name: run-marquee
+description: Build and launch the Marquee player on a file, stream URL or .m3u; read its log; close it cleanly. Use to smoke-test a change in the real app, reproduce a playback bug, or prepare an owner check. Covers the --log, --overlay-check and --seek-test modes and generating a safe SDR test clip.
+---
+
+# Run Marquee
+
+## 1. Build
+
+```powershell
+dotnet build Marquee.sln -c Debug
+```
+
+Use an SDK-bearing `dotnet.exe` by its full path if the PATH one has no SDK. Expect 0 errors and 0 warnings.
+
+## 2. Pick a source
+
+- **Unattended runs: always use an SDR clip.** HDR or DV content makes auto-HDR switch the owner's display. Generate one into the temp folder:
+  ```powershell
+  $clip = Join-Path $env:TEMP "marquee_sdr.mp4"
+  ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=24 -f lavfi -i sine=frequency=440 -t 90 -g 48 -c:v libx264 -pix_fmt yuv420p -c:a aac $clip
+  ```
+  `-g 48` gives keyframes every 2 s at 24 fps, which matters for seek tests.
+- **Owner-attended runs:** use a local DV/Atmos file or a Stremio URL (`http://127.0.0.1:11470/<id>/<fileIdx>`) that the owner supplies.
+  **Never write those URLs into the repo.**
+
+## 3. Launch and read the log
+
+```powershell
+$exe = "src\Marquee.App\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64\Marquee.exe"
+$p = Start-Process -FilePath $exe -ArgumentList "`"$clip`" --log" -PassThru
+$log = Get-ChildItem "$env:LOCALAPPDATA\Marquee\logs\*.log" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+Get-Content $log.FullName -Tail 40
+```
+
+What to look for in the log:
+
+| Lines | What they tell you |
+|---|---|
+| `environment:` | Whether DV and the Dolby decoder were detected |
+| `streams:` | The codecs |
+| `hdr:` | Auto-HDR decisions |
+| `MediaOpened` | Playback opened |
+| `state=` | Playback state changes |
+| `source:` | Network retries |
+| `starvation: on/off`, `buffering line: shown/hidden` | Starvation and the buffering line |
+| `core: seek to …` | Seeks |
+| `skip ±10 s` | Skip-key presses |
+
+When checking a log entry from the owner's run, redact `DISPLAY#…` monitor paths before quoting it.
+
+## 4. Check modes
+
+| Flag | What it does |
+|---|---|
+| `--overlay-check` | Cycles 5 overlay phases, 10 s each, over the playing video, for the owner's DV-safety check |
+| `--seek-test` | Runs 20 seeded-random seeks after `MediaOpened`, logs target, actual, delta and latency, then a summary line. Takes about 2.5 min |
+
+## 5. Close cleanly
+
+```powershell
+$p.CloseMainWindow() | Out-Null; $p.WaitForExit(8000) | Out-Null; $p.HasExited
+```
+
+The process must exit within a few seconds. Auto-HDR restores on close. If it doesn't exit, that's a bug: investigate the teardown
+order in `MainWindow.OnClosed`, which restores HDR first and unbinds the `MediaPlayerElement` before disposing the player.
+
+Delete generated clips and logs afterwards; never commit them.

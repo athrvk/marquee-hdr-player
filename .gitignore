@@ -9,5 +9,8 @@ logs/
 media/
 *.log
 
-# Brainstorming mockups (local only)
+# Brainstorming mockups and agent scratch (local only)
 .superpowers/
+
+# Per-user Claude Code settings
+.claude/settings.local.json
