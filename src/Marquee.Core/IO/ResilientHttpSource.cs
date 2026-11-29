@@ -11,7 +11,7 @@ namespace Marquee.Core.IO;
 /// reissued from the current position with a Range header, with backoff, until
 /// <see cref="ResilienceOptions.GiveUpAfter"/> of continuous failure has elapsed.
 /// </summary>
-public sealed class ResilientHttpSource : IByteSource
+public sealed class ResilientHttpSource : IByteSource, ISourceHealth
 {
     private sealed class RetryableException(string reason) : Exception(reason);
 

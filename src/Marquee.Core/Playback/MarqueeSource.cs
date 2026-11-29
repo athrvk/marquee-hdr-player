@@ -33,6 +33,11 @@ public sealed class MarqueeSource : IDisposable
     private readonly PacketPump _pump;
     private readonly TimeSpan _frameDuration;
     private int _disposed;
+    private readonly ISourceHealth? _health;
+    private SourceState _sourceState = new SourceState.Streaming();
+    private Action<SourceState>? _sourceStateChanged;
+    private Action<EndReason, string?>? _ended;
+    private int _endedRaised;
     private int _started;
     private int _videoSamplesServed;
     private int _audioSamplesServed;
@@ -45,6 +50,11 @@ public sealed class MarqueeSource : IDisposable
         StreamInfo? audio, AudioEncodingProperties? audioProperties, PcmDecoder? pcm, IReadOnlyList<string> openNotes)
     {
         _source = source;
+        if (source is ISourceHealth health)
+        {
+            _health = health;
+            health.StateChanged += OnSourceState;
+        }
         _openNotes = openNotes;
         Video = video;
         Audio = audio;
@@ -88,7 +98,7 @@ public sealed class MarqueeSource : IDisposable
         {
             pcm?.Dispose();
             demuxer.Dispose();
-        });
+        }, onEnded: RaiseEnded);
         _pump.Start();
     }
 
@@ -118,6 +128,43 @@ public sealed class MarqueeSource : IDisposable
             lock (_logGate) _log -= value;
         }
     }
+
+    /// <summary>
+    /// The byte source's health, forwarded when it implements <see cref="ISourceHealth"/> (never raised otherwise).
+    /// Raised on a background thread (the one doing the network I/O), not the caller's; handlers must be quick and
+    /// thread-safe, and exceptions they throw are swallowed. A Retrying can be followed at once by Failed. Nothing is
+    /// raised after <see cref="Dispose"/>. States before anyone could subscribe are not replayed: read <see cref="SourceState"/>.
+    /// </summary>
+    public event Action<SourceState>? SourceStateChanged
+    {
+        add { lock (_logGate) _sourceStateChanged += value; }
+        remove { lock (_logGate) _sourceStateChanged -= value; }
+    }
+
+    /// <summary>The latest source state (Streaming until the source says otherwise).</summary>
+    public SourceState SourceState => Volatile.Read(ref _sourceState);
+
+    /// <summary>
+    /// Raised exactly once, on the pump thread, when the demuxer stops delivering on its own: <see cref="EndReason.EndOfMedia"/>,
+    /// or <see cref="EndReason.SourceFailed"/> with the one-line cause. Not raised when <see cref="Dispose"/> stops
+    /// playback first (<see cref="EndedWith"/> then stays null), and not replayed to late subscribers: read
+    /// <see cref="EndedWith"/> after subscribing. Handlers must be quick; exceptions they throw are swallowed.
+    /// <para>
+    /// EndOfMedia means the demuxer finished, which can be seconds before the queued samples finish playing: "finished"
+    /// UI must use the player's MediaEnded. SourceFailed is what drives the error line.
+    /// </para>
+    /// </summary>
+    public event Action<EndReason, string?>? Ended
+    {
+        add { lock (_logGate) _ended += value; }
+        remove { lock (_logGate) _ended -= value; }
+    }
+
+    /// <summary>How the source ended on its own, or null while running or if it was disposed first.</summary>
+    public EndReason? EndedWith => _pump.EndedWith;
+
+    /// <summary>For <see cref="EndReason.SourceFailed"/>, the one-line cause; else null.</summary>
+    public string? EndDetail => _pump.EndDetail;
 
     /// <summary>
     /// Where playback starts: the earliest first timestamp of the played streams (MPEG-TS files start well after 0),
@@ -211,6 +258,7 @@ public sealed class MarqueeSource : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (_health is not null) _health.StateChanged -= OnSourceState;
         _pump.Dispose();
         try
         {
@@ -221,6 +269,34 @@ public sealed class MarqueeSource : IDisposable
             RaiseLog($"disposing the source failed: {ex.GetType().Name}: {ex.Message}");
         }
         _pump.Exited.Wait(PumpExitWait);
+    }
+
+    private void OnSourceState(SourceState state)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        Volatile.Write(ref _sourceState, state);
+        Action<SourceState>? handlers;
+        lock (_logGate) handlers = _sourceStateChanged;
+        if (handlers is null) return;
+        foreach (Action<SourceState> handler in handlers.GetInvocationList())
+        {
+            try { handler(state); }
+            catch { /* a subscriber must not break the network thread */ }
+        }
+    }
+
+    private void RaiseEnded(EndReason reason, string? detail)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        if (Interlocked.Exchange(ref _endedRaised, 1) != 0) return;
+        Action<EndReason, string?>? handlers;
+        lock (_logGate) handlers = _ended;
+        if (handlers is null) return;
+        foreach (Action<EndReason, string?> handler in handlers.GetInvocationList())
+        {
+            try { handler(reason, detail); }
+            catch { /* a subscriber must not break the pump thread */ }
+        }
     }
 
     private static PumpSample Compressed(DemuxPacket p, byte[] data, bool isKeyframe) =>

@@ -1,5 +1,6 @@
 using System.Globalization;
 using Marquee.Core.Demux;
+using Marquee.Core.IO;
 
 namespace Marquee.Core.Playback;
 
@@ -43,6 +44,7 @@ internal sealed class PacketPump : IDisposable
     private readonly long _overflowLimit;
     private readonly Action<string>? _log;
     private readonly Action? _onExit;
+    private readonly Action<EndReason, string?>? _onEnded;
     private readonly Thread _thread;
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _gate = new();
@@ -51,13 +53,16 @@ internal sealed class PacketPump : IDisposable
     private bool _ended;         // guarded by _gate: EOF or failure, no more samples will be added
     private bool _stopping;      // guarded by _gate: disposed
     private int _started;
+    private int _endReason = -1; // an EndReason, or -1; set once, before the streams end; stays null if Dispose cut the pump short
+    private string? _endDetail;
 
     public PacketPump(
         PacketReader reader,
         IReadOnlyList<PumpStream> streams,
         long overflowLimitBytes = DefaultOverflowLimitBytes,
         Action<string>? log = null,
-        Action? onExit = null)
+        Action? onExit = null,
+        Action<EndReason, string?>? onEnded = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(streams);
@@ -67,11 +72,21 @@ internal sealed class PacketPump : IDisposable
         _overflowLimit = overflowLimitBytes;
         _log = log;
         _onExit = onExit;
+        _onEnded = onEnded;
         _thread = new Thread(Run) { IsBackground = true, Name = "Marquee packet pump" };
     }
 
     /// <summary>Completes when the pump thread has stopped and <c>onExit</c> has run.</summary>
     public Task Exited => _exited.Task;
+
+    /// <summary>
+    /// How the pump ended on its own: end of stream or the reader failing. Null while running, and for good if
+    /// <see cref="Dispose"/> stopped it first. Set before the streams end, so a consumer that gets a null sample can read it.
+    /// </summary>
+    public EndReason? EndedWith => Volatile.Read(ref _endReason) is var r and >= 0 ? (EndReason)r : null;
+
+    /// <summary>For <see cref="EndReason.SourceFailed"/>, why; else null.</summary>
+    public string? EndDetail => Volatile.Read(ref _endDetail);
 
     public void Start()
     {
@@ -128,6 +143,8 @@ internal sealed class PacketPump : IDisposable
 
     private void Run()
     {
+        EndReason? reason = null;
+        string? detail = null;
         try
         {
             while (!IsStopping())
@@ -135,6 +152,7 @@ internal sealed class PacketPump : IDisposable
                 if (!_reader(out var packet))
                 {
                     Log("end of stream");
+                    reason = EndReason.EndOfMedia;
                     break;
                 }
                 if (!_lanes.TryGetValue(packet.StreamIndex, out var lane)) continue; // not selected
@@ -156,11 +174,29 @@ internal sealed class PacketPump : IDisposable
         }
         catch (Exception ex)
         {
-            if (!IsStopping()) Log($"playback source failed: {ex.GetType().Name}: {ex.Message}");
+            if (!IsStopping())
+            {
+                Log($"playback source failed: {ex.GetType().Name}: {ex.Message}");
+                reason = EndReason.SourceFailed;
+                detail = ex is SourceFailedException ? ex.Message : $"{ex.GetType().Name}: {ex.Message}";
+            }
         }
         finally
         {
+            bool announce = false;
+            lock (_gate)
+            {
+                // Disposed first is not an ending: nobody is listening. Otherwise record it before the streams end.
+                if (reason is not null && !_stopping)
+                {
+                    Volatile.Write(ref _endDetail, detail);
+                    Volatile.Write(ref _endReason, (int)reason.Value);
+                    announce = true;
+                }
+            }
+
             EndAll();
+            if (announce) RaiseEnded(reason!.Value, detail); // outside the gate, and before onExit so Exited implies it
             Exit();
         }
     }
@@ -269,6 +305,18 @@ internal sealed class PacketPump : IDisposable
         finally
         {
             _exited.TrySetResult();
+        }
+    }
+
+    private void RaiseEnded(EndReason reason, string? detail)
+    {
+        try
+        {
+            _onEnded?.Invoke(reason, detail);
+        }
+        catch
+        {
+            // A throwing subscriber must not take the pump thread down.
         }
     }
 

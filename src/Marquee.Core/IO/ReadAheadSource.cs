@@ -20,7 +20,7 @@ namespace Marquee.Core.IO;
 /// </para>
 /// Threading: a single consumer calls Read/Seek/Length/Position; InterruptRead and Dispose may come from any thread.
 /// </summary>
-public sealed class ReadAheadSource : IByteSource
+public sealed class ReadAheadSource : IByteSource, ISourceHealth
 {
     private const int ChunkSize = 64 * 1024;
 
@@ -35,6 +35,7 @@ public sealed class ReadAheadSource : IByteSource
     private readonly object _gate = new();
     private readonly Queue<byte[]> _chunks = new();
     private readonly Thread _producer;
+    private readonly ISourceHealth? _health;
 
     private int _headOffset;
     private long _buffered;
@@ -64,7 +65,40 @@ public sealed class ReadAheadSource : IByteSource
         _inner = inner;
         _capacity = capacityBytes;
         _producer = new Thread(ProducerLoop) { IsBackground = true, Name = "ReadAheadSource" };
+        if (inner is ISourceHealth health)
+        {
+            _health = health;
+            health.StateChanged += RelayState;
+        }
+
         _producer.Start();
+    }
+
+    /// <summary>
+    /// The inner source's health events, relayed as they come (on whichever thread the inner raises them, in practice
+    /// the producer's), when the inner implements <see cref="ISourceHealth"/>; never raised otherwise.
+    /// </summary>
+    public event Action<SourceState>? StateChanged;
+
+    private void RelayState(SourceState state)
+    {
+        var handlers = StateChanged;
+        if (handlers is null)
+        {
+            return;
+        }
+
+        foreach (Action<SourceState> handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                handler(state);
+            }
+            catch (Exception)
+            {
+                // A subscriber must not break reading.
+            }
+        }
     }
 
     public long Length
@@ -252,6 +286,11 @@ public sealed class ReadAheadSource : IByteSource
             }
 
             _disposed = true;
+            if (_health is not null)
+            {
+                _health.StateChanged -= RelayState;
+            }
+
             if (_producerInInner)
             {
                 _inner.InterruptRead();
