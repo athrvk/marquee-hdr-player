@@ -7,6 +7,7 @@ public enum StreamKind { Video, Audio, Subtitle, Other }
 /// <see cref="Profile"/> is the FFmpeg codec profile (E-AC-3 Atmos = 30).
 /// <see cref="ColorTransfer"/>, <see cref="ColorPrimaries"/>, <see cref="ColorSpace"/> and
 /// <see cref="ColorRange"/> are FFmpeg enum values.
+/// <see cref="IsAttachedPicture"/> marks a video stream that is only a cover image (e.g. an MKV cover attachment).
 /// </summary>
 public sealed record StreamInfo(
     int Index,
@@ -32,4 +33,5 @@ public sealed record StreamInfo(
     int ColorSpace,
     int ColorRange,
     byte[] ExtraData,
-    DoviConfig? Dovi);
+    DoviConfig? Dovi,
+    bool IsAttachedPicture = false);

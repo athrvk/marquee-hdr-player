@@ -48,6 +48,45 @@ public static class SyntheticClips
         "-filter_complex \"[0:a]aformat=sample_fmts=fltp:channel_layouts=5.1(side)[a0]\" " +
         "-map \"[a0]\" -c:a eac3 -b:a 384k -metadata:s:a:0 language=eng -disposition:a:0 default -t 8"));
 
+    private const string HevcEncoder =
+        $"-c:v libx265 -preset ultrafast -pix_fmt yuv420p {GopEvery2s} " +
+        "-x265-params keyint=48:min-keyint=48:scenecut=0:open-gop=0:bframes=0:log-level=error";
+
+    private static readonly Lazy<string> ManyTracks = new(() => Generate("many-tracks.mkv", subs =>
+        $"{Video} {Sine440} -i \"{subs}\" " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=7[a0][a1][a2][a3][a4][a5][a6]\" " +
+        "-map 0:v -map \"[a0]\" -map \"[a1]\" -map \"[a2]\" -map \"[a3]\" -map \"[a4]\" -map \"[a5]\" -map \"[a6]\" " +
+        "-map 2:s -map 2:s -map 2:s -map 2:s -map 2:s " +
+        $"{HevcEncoder} " +
+        "-c:a:0 ac3 -c:a:1 aac -c:a:2 eac3 -c:a:3 eac3 -c:a:4 ac3 -c:a:5 aac -c:a:6 eac3 -b:a 128k -c:s srt " +
+        "-disposition:v:0 default " +
+        "-disposition:a:0 0 -disposition:a:1 0 -disposition:a:2 0 -disposition:a:3 default " +
+        "-disposition:a:4 0 -disposition:a:5 0 -disposition:a:6 0 " +
+        "-disposition:s:0 0 -disposition:s:1 0 -disposition:s:2 0 -disposition:s:3 0 -disposition:s:4 0 " +
+        "-t 8"));
+
+    // PCM in 4 s frames: each audio block holds 4 s of sound, so the file carries audio in 4 s chunks
+    // with 4 s of video between them.
+    private static readonly Lazy<string> PoorlyInterleaved = new(() => Generate("poorly-interleaved.mkv", _ =>
+        $"{Video} {Sine440} " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=s16:channel_layouts=stereo,asetnsamples=n=192000[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        $"{HevcEncoder} -c:a pcm_s16le " +
+        "-max_interleave_delta 0 -cluster_time_limit 4000 -cluster_size_limit 4M -t 8"));
+
+    private static readonly Lazy<string> Vp9 = new(() => Generate("vp9.mkv", _ =>
+        "-f lavfi -i testsrc2=size=320x240:rate=24:duration=1 " +
+        "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -t 1"));
+
+    private static readonly Lazy<string> CoverPng = new(() => Generate("cover.png", _ =>
+        "-f lavfi -i color=red:size=64x64 -frames:v 1"));
+
+    private static readonly Lazy<string> AudioWithCover = new(() => Generate("audio-with-cover.mkv", _ =>
+        $"{Sine440} " +
+        "-filter_complex \"[0:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map \"[a0]\" -c:a eac3 -b:a 192k " +
+        $"-attach \"{CoverPng.Value}\" -metadata:s:t mimetype=image/png -metadata:s:t filename=cover.png -t 8"));
+
     /// <summary>The resolved ffmpeg executable, or null when none is available.</summary>
     public static string? FfmpegPath => FfmpegPathLazy.Value;
 
@@ -59,6 +98,21 @@ public static class SyntheticClips
 
     /// <summary>E-AC-3 5.1(side) only, eng default, in MKV, 8 s.</summary>
     public static string Eac3OnlyMkv() => Eac3Only.Value;
+
+    /// <summary>
+    /// HEVC 320x240 24 fps + 7 stereo audio tracks (ac3, aac, eac3, eac3 default, ac3, aac, eac3) + 5 SRT tracks, 8 s.
+    /// Stream indices: video 0, audio 1-7 (the default is index 4), subtitles 8-12.
+    /// </summary>
+    public static string ManyTracksMkv() => ManyTracks.Value;
+
+    /// <summary>HEVC 320x240 24 fps + PCM s16le stereo in 4 s blocks (audio muxed in 4 s chunks), 8 s.</summary>
+    public static string PoorlyInterleavedMkv() => PoorlyInterleaved.Value;
+
+    /// <summary>VP9 320x240 24 fps in MKV, 1 s (a video codec Windows playback does not get from Marquee).</summary>
+    public static string Vp9Mkv() => Vp9.Value;
+
+    /// <summary>E-AC-3 stereo plus a PNG cover attachment (FFmpeg shows it as an attached-picture video stream), 8 s.</summary>
+    public static string AudioWithCoverMkv() => AudioWithCover.Value;
 
     private static string Generate(string fileName, Func<string, string> buildInputsAndOutputArgs)
     {

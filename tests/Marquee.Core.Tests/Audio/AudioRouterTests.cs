@@ -6,12 +6,12 @@ namespace Marquee.Core.Tests.Audio;
 
 public class AudioRouterTests(ITestOutputHelper output)
 {
-    static StreamInfo Audio(string codec, int channels = 6, int rate = 48000, long bitrate = 640_000) => new(
+    static StreamInfo Audio(string codec, int channels = 6, int rate = 48000, long bitrate = 640_000, byte[]? extraData = null) => new(
         Index: 1, Kind: StreamKind.Audio, CodecName: codec, Language: null, Title: null,
         IsDefault: true, IsForced: false, IsCommentary: false, IsHearingImpaired: false, IsVisualImpaired: false,
         Channels: channels, ChannelLayoutMask: 0, SampleRate: rate, BitRate: bitrate, Profile: 0,
         Width: 0, Height: 0, FrameRate: 0, ColorTransfer: 0, ColorPrimaries: 0, ColorSpace: 0, ColorRange: 0,
-        ExtraData: [], Dovi: null);
+        ExtraData: extraData ?? [], Dovi: null);
 
     [Theory]
     [InlineData("eac3", true, "Compressed")]
@@ -44,6 +44,30 @@ public class AudioRouterTests(ITestOutputHelper output)
             Subtype = "EAC3", ChannelCount = 6, SampleRate = 48000, Bitrate = 768_000,
         };
         Assert.Equal(reference.Properties.Keys.Order(), route.Properties.Properties.Keys.Order());
+    }
+
+    [Fact]
+    public void Raw_aac_carries_payload_type_0_and_the_audio_specific_config()
+    {
+        byte[] asc = [0x11, 0x90]; // AAC LC, 48 kHz, stereo
+        var route = Assert.IsType<AudioRoute.Compressed>(AudioRouter.Decide(Audio("aac", 2, 48000, 128_000, asc), false));
+
+        Assert.Equal("AAC", route.Properties.Subtype);
+        Assert.Equal(0u, route.Properties.Properties[AudioRouter.AacPayloadTypeAttribute]);
+        Assert.Equal(
+            new byte[] { 0, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x90 },
+            (byte[])route.Properties.Properties[AudioRouter.UserDataAttribute]);
+    }
+
+    [Fact]
+    public void Aac_without_extradata_is_treated_as_adts()
+    {
+        var route = Assert.IsType<AudioRoute.Compressed>(AudioRouter.Decide(Audio("aac", 2), false));
+
+        Assert.Equal(1u, route.Properties.Properties[AudioRouter.AacPayloadTypeAttribute]);
+        Assert.Equal(
+            new byte[] { 1, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+            (byte[])route.Properties.Properties[AudioRouter.UserDataAttribute]);
     }
 
     [Fact]

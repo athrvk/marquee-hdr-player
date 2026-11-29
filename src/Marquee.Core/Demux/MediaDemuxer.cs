@@ -118,7 +118,25 @@ public sealed unsafe class MediaDemuxer : IDisposable
     }
 
     /// <summary>
-    /// Reads the next packet that has a timestamp (packets with neither PTS nor DTS are skipped).
+    /// Makes only the given streams return packets: every other stream gets <c>AVDISCARD_ALL</c>, so FFmpeg
+    /// skips its data, and <see cref="TryReadPacket"/> also drops any of its packets FFmpeg had already buffered
+    /// (while probing). Throws <see cref="ArgumentOutOfRangeException"/> for an index that is not in <see cref="Streams"/>.
+    /// </summary>
+    public void SetActiveStreams(IReadOnlySet<int> streamIndices)
+    {
+        ObjectDisposedException.ThrowIf(_format == null, this);
+        ArgumentNullException.ThrowIfNull(streamIndices);
+        foreach (int index in streamIndices)
+            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)index, (uint)Streams.Count, nameof(streamIndices));
+
+        // Streams that appear after Open (not in Streams) are turned off too.
+        for (int i = 0; i < _format->nb_streams; i++)
+            _format->streams[i]->discard = streamIndices.Contains(i) ? AVDiscard.AVDISCARD_DEFAULT : AVDiscard.AVDISCARD_ALL;
+    }
+
+    /// <summary>
+    /// Reads the next packet that has a timestamp (packets with neither PTS nor DTS are skipped, and so are packets
+    /// of streams turned off by <see cref="SetActiveStreams"/>).
     /// Returns false at the end of the stream, and keeps returning false afterwards.
     /// </summary>
     public bool TryReadPacket(out DemuxPacket packet)
@@ -151,6 +169,7 @@ public sealed unsafe class MediaDemuxer : IDisposable
             try
             {
                 var stream = _format->streams[_packet->stream_index];
+                if (stream->discard >= AVDiscard.AVDISCARD_ALL) continue;
                 var created = CreatePacket(
                     _packet->stream_index,
                     new ReadOnlySpan<byte>(_packet->data, _packet->size),
@@ -293,7 +312,8 @@ public sealed unsafe class MediaDemuxer : IDisposable
             ColorSpace: (int)par->color_space,
             ColorRange: (int)par->color_range,
             ExtraData: extraData,
-            Dovi: ReadDovi(par));
+            Dovi: ReadDovi(par),
+            IsAttachedPicture: (disposition & ffmpeg.AV_DISPOSITION_ATTACHED_PIC) != 0);
     }
 
     /// <summary>

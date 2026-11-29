@@ -81,6 +81,39 @@ public class MediaDemuxerTests
     }
 
     [FfmpegFact]
+    public void Inactive_streams_return_no_packets()
+    {
+        using var source = new FileByteSource(SyntheticClips.ManyTracksMkv());
+        using var demuxer = MediaDemuxer.Open(source);
+
+        // Includes the packets find_stream_info buffered while probing all 13 streams.
+        demuxer.SetActiveStreams(new HashSet<int> { 0, 4 });
+        var indices = ReadAll(demuxer).Select(p => p.StreamIndex).Distinct().Order().ToArray();
+
+        Assert.Equal([0, 4], indices);
+    }
+
+    [FfmpegFact]
+    public void Cover_attachment_is_flagged_as_attached_picture()
+    {
+        using var source = new FileByteSource(SyntheticClips.AudioWithCoverMkv());
+        using var demuxer = MediaDemuxer.Open(source);
+
+        var cover = Assert.Single(demuxer.Streams, s => s.Kind == StreamKind.Video);
+        Assert.True(cover.IsAttachedPicture);
+        Assert.False(Assert.Single(demuxer.Streams, s => s.Kind == StreamKind.Audio).IsAttachedPicture);
+    }
+
+    [FfmpegFact]
+    public void SetActiveStreams_rejects_unknown_indices()
+    {
+        using var source = new FileByteSource(SyntheticClips.HevcEac3Mkv());
+        using var demuxer = MediaDemuxer.Open(source);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => demuxer.SetActiveStreams(new HashSet<int> { 0, 4 }));
+    }
+
+    [FfmpegFact]
     public void Seek_lands_on_keyframe_at_or_before_target()
     {
         using var source = new FileByteSource(SyntheticClips.HevcEac3Mkv());
