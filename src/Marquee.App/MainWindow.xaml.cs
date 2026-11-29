@@ -63,7 +63,7 @@ public sealed partial class MainWindow : Window
         try
         {
             AppLog.Info($"opening (overlayCheck={launch.OverlayCheck})");
-            var env = await PlaybackEnvironment.DetectAsync();
+            var env = await PlaybackEnvironment.DetectAsync(msg => AppLog.Warn($"environment: {msg}"));
             AppLog.Info($"environment: dolbyVisionInstalled={env.DolbyVisionInstalled} dolbyDecoderPresent={env.DolbyDecoderPresent}");
 
             // Opening reads the container synchronously (a network source can block for a long time): keep it off the UI thread.
@@ -158,10 +158,24 @@ public sealed partial class MainWindow : Window
         _hdr.MoveTo(t, contentIsHdr);
     }
 
-    static IByteSource CreateByteSource(string source) =>
-        Uri.TryCreate(source, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
-            ? new ReadAheadSource(new ResilientHttpSource(uri, ResilienceOptions.Default), ResilienceOptions.Default.ReadAheadBytes)
-            : new FileByteSource(Path.GetFullPath(source));
+    static IByteSource CreateByteSource(string source)
+    {
+        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            return new FileByteSource(Path.GetFullPath(source));
+
+        var http = new ResilientHttpSource(uri, ResilienceOptions.Default);
+        // Raised on the read-ahead thread: AppLog is lock-protected, and the source swallows a throwing handler.
+        http.StateChanged += state => AppLog.Info($"source: {Describe(state)}");
+        return new ReadAheadSource(http, ResilienceOptions.Default.ReadAheadBytes);
+    }
+
+    static string Describe(SourceState state) => state switch
+    {
+        SourceState.Retrying r => $"retrying (attempt {r.Attempt}): {r.Reason}",
+        SourceState.Failed f => $"gave up: {f.Reason}",
+        SourceState.Streaming => "streaming again",
+        _ => state.ToString(),
+    };
 
     static string Describe(StreamInfo? s) => s is null ? "none" : s.CodecName;
 
@@ -197,13 +211,26 @@ public sealed partial class MainWindow : Window
         _closed = true;
         AppLog.Info("window closed");
         // Restore first, so a teardown that hangs or throws can't leave HDR on. Runs even when playback never started;
-        // Dispose also blocks any later switch.
-        _hdr.Dispose();
-        AppLog.Info("hdr session disposed");
-        _overlayCheck?.Stop();
-        _player.Dispose();
-        AppLog.Info("player disposed");
-        _source?.Dispose();
-        AppLog.Info("source disposed");
+        // Dispose also blocks any later switch. Each step is guarded so one failure can't skip the rest.
+        Teardown("hdr session dispose", _hdr.Dispose);
+        Teardown("overlay check stop", () => _overlayCheck?.Stop());
+        // Unbind the player from the MediaPlayerElement before disposing it. Disposing a MediaPlayer the element still
+        // holds leaves the window undestroyed (still visible, Closed already raised), so the process never exits.
+        Teardown("player unbind", () => Player.SetMediaPlayer(null));
+        Teardown("player dispose", _player.Dispose);
+        Teardown("source dispose", () => _source?.Dispose());
+    }
+
+    static void Teardown(string what, Action step)
+    {
+        try
+        {
+            step();
+            AppLog.Info($"teardown: {what} done");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"teardown: {what} failed: {ex}");
+        }
     }
 }
