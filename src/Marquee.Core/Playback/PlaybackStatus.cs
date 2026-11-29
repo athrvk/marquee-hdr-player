@@ -7,8 +7,9 @@ namespace Marquee.Core.Playback;
 /// <see cref="BufferingDelay"/>, and a one-line error when the source failed for good.
 /// <para>
 /// Starved means the player is out of data while playing: Media Foundation reports buffering, or the source has a sample
-/// request waiting on the pump (<see cref="OnStarvation"/>), and playback is not paused. It counts from when the first of
-/// them starts until neither holds. A shorter blip never shows. The byte source retrying alone is not starvation (the
+/// request waiting on the pump or a seek in progress (<see cref="OnStarvation"/>), and playback is not paused. It counts
+/// from when the first of them starts until neither holds; a seek meanwhile doesn't restart the count (it doesn't end
+/// starvation). A shorter blip never shows. The byte source retrying alone is not starvation (the
 /// read-ahead keeps playing through an outage); only a failed source matters here, and it ends starvation for good.
 /// </para>
 /// Inputs may be called from any thread. <see cref="Changed"/> is raised on the calling thread (or the timer's), outside
@@ -63,9 +64,6 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
         });
     }
 
-    /// <summary>A seek restarts the 1 s wait if playback is starved but the line isn't showing yet.</summary>
-    public void OnSeek() => Update(() => { }, restartWait: true);
-
     public void Dispose()
     {
         lock (_gate)
@@ -79,7 +77,7 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
 
     private bool Starved => (_buffering || _starved) && !_paused && !_failed;
 
-    private void Update(Action apply, bool restartWait = false)
+    private void Update(Action apply)
     {
         bool changed;
         lock (_gate)
@@ -93,7 +91,7 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
                 CancelTimer();
                 _show = false;
             }
-            else if ((!wasStarved || restartWait) && !_show)
+            else if (!wasStarved && !_show)
             {
                 CancelTimer();
                 int epoch = _epoch;

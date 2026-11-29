@@ -26,9 +26,8 @@ public sealed partial class MainWindow : Window
     SeekTest? _seekTest;
     readonly PlaybackStatus _status = new(TimeProvider.System);
     StatusOverlay? _statusOverlay;
-    readonly Stopwatch _seekClock = Stopwatch.StartNew();
-    TimeSpan _lastSeekTarget;
-    TimeSpan? _lastSeek;
+    readonly SkipCoalescer _skips = new(TimeProvider.System, msg => AppLog.Warn($"skip: {msg}"));
+    readonly Microsoft.UI.Dispatching.DispatcherQueue _ui;
     DisplayTarget? _hdrTarget;
     bool? _contentIsHdr;
     bool _closed;
@@ -36,6 +35,7 @@ public sealed partial class MainWindow : Window
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr)
     {
         InitializeComponent();
+        _ui = DispatcherQueue;
         _launch = launch;
         _display = display;
         _hdr = hdr;
@@ -44,7 +44,9 @@ public sealed partial class MainWindow : Window
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1600, 900));
         Player.SetMediaPlayer(_player);
         _statusOverlay = new StatusOverlay(Root, _status, DispatcherQueue, ShowError);
-        _status.Changed += () => AppLog.Info($"buffering line: {(_status.ShowBuffering ? "shown" : "hidden")}");
+        // Changed can be raised under the source's starvation lock (on a Media Foundation thread): the file write is queued
+        // to the UI thread, with the time it happened.
+        _status.Changed += () => LogLater($"buffering line: {(_status.ShowBuffering ? "shown" : "hidden")}");
         Player.DoubleTapped += (_, _) => ToggleFullscreen();
         Closed += OnClosed;
         AppWindow.Changed += OnAppWindowChanged;
@@ -60,12 +62,14 @@ public sealed partial class MainWindow : Window
         ToggleFullscreen();
     }
 
-    void OnSkipBack(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(-SkipPlanner.Step, e);
+    void OnSkipBack(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(-SkipCoalescer.Step, e);
 
-    void OnSkipForward(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(SkipPlanner.Step, e);
+    void OnSkipForward(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(SkipCoalescer.Step, e);
 
-
-    /// <summary>← / →: skip by 10 s (SkipPlanner). Only when the source can seek.</summary>
+    /// <summary>
+    /// ← / →: skip by 10 s, only when the source can seek. While a seek is in flight (it can sit behind a network stall)
+    /// a press only moves the queued target (SkipCoalescer); the queued seek is set when the in-flight one lands.
+    /// </summary>
     void Skip(TimeSpan delta, KeyboardAcceleratorInvokedEventArgs e)
     {
         e.Handled = true;
@@ -73,19 +77,50 @@ public sealed partial class MainWindow : Window
         try
         {
             var session = _player.PlaybackSession;
-            var now = _seekClock.Elapsed;
-            var age = _lastSeek is { } last ? now - last : TimeSpan.Zero;
-            if (SkipPlanner.Next(session.Position, delta, session.NaturalDuration, _lastSeek is null ? null : _lastSeekTarget, age) is not { } target) return;
-            _lastSeekTarget = target;
-            _lastSeek = now;
-            _status.OnSeek();
-            session.Position = target;
-            AppLog.Info($"skip {delta.TotalSeconds:+0;-0} s -> {target:hh\\:mm\\:ss\\.f}");
+            if (_skips.Press(delta, session.Position, session.NaturalDuration) is { } target)
+            {
+                session.Position = target;
+                AppLog.Info($"skip {delta.TotalSeconds:+0;-0} s -> {Fmt(target)}");
+            }
+            else if (_skips.InFlight is { } flying)
+                AppLog.Info($"skip {delta.TotalSeconds:+0;-0} s queued: seek to {Fmt(flying)} in flight, then {(_skips.Queued is { } q ? Fmt(q) : "none")}");
         }
         catch (Exception ex)
         {
             AppLog.Warn($"skip failed: {ex.Message}");
+            _skips.Release("setting the position failed");
         }
+    }
+
+    /// <summary>A seek landed (on the source's thread): the queued skip, if any, is set on the UI thread.</summary>
+    void OnSeekLanded(TimeSpan target, TimeSpan actual)
+    {
+        if (_skips.OnLanded() is not { } next) return;
+        bool queued = DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_closed) return;
+            try
+            {
+                _player.PlaybackSession.Position = next;
+                AppLog.Info($"skip: queued seek -> {Fmt(next)} (the previous one landed at {Fmt(actual)})");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"skip: queued seek failed: {ex.Message}");
+                _skips.Release("setting the queued position failed");
+            }
+        });
+        if (!queued) _skips.Release("the window is closing");
+    }
+
+    static string Fmt(TimeSpan t) => t.ToString(@"hh\:mm\:ss\.f");
+
+    /// <summary>Logs from a thread that must not do file I/O (it holds a lock): queued to the UI thread, stamped now.</summary>
+    void LogLater(string message)
+    {
+        var at = DateTime.Now;
+        try { _ui.TryEnqueue(() => AppLog.Info($"{message} (at {at:HH:mm:ss.fff})")); }
+        catch { /* diagnostics only */ }
     }
 
     void ToggleFullscreen() =>
@@ -114,13 +149,19 @@ public sealed partial class MainWindow : Window
             source.SourceStateChanged += _status.OnSourceState;
             source.StarvationChanged += s =>
             {
-                AppLog.Info($"starvation: {(s ? "on" : "off")}");
                 _status.OnStarvation(s);
-            }; // a sample request waiting on the pump; the 1 s rule is in the model
+                // Raised under the source's starvation lock on a Media Foundation thread: no file I/O here.
+                LogLater($"starvation: {(s ? "on" : "off")}");
+            }; // a sample request waiting on the pump or a seek in progress; the 1 s rule is in the model
+            source.SeekLanded += OnSeekLanded;
             _status.OnStarvation(source.IsStarved);
             source.Ended += (reason, detail) =>
             {
-                if (reason == EndReason.SourceFailed) AppLog.Error($"source failed: {detail}"); // raw detail: log only
+                if (reason == EndReason.SourceFailed)
+                {
+                    AppLog.Error($"source failed: {detail}"); // raw detail: log only
+                    _skips.Release("the source failed");
+                }
                 _status.OnEnded(reason, detail);
             };
             // Both can have happened before we subscribed: they are not replayed.
@@ -243,7 +284,7 @@ public sealed partial class MainWindow : Window
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     if (_closed || _seekTest is not null) return;
-                    _seekTest = new SeekTest(this, _player, _source!, DispatcherQueue, duration, _status);
+                    _seekTest = new SeekTest(this, _player, _source!, DispatcherQueue, duration);
                     _seekTest.Start();
                 });
             }
@@ -253,6 +294,7 @@ public sealed partial class MainWindow : Window
         _player.MediaFailed += (_, e) =>
         {
             _seekTest?.Abort("MediaFailed");
+            _skips.Release("MediaFailed");
             AppLog.Error($"MediaFailed error={e.Error} hr=0x{e.ExtendedErrorCode?.HResult:X8} msg={e.ErrorMessage}");
             // The raw HRESULT text stays in the log; a clean source error, if there is one, wins.
             DispatcherQueue.TryEnqueue(() =>
@@ -299,6 +341,11 @@ public sealed partial class MainWindow : Window
         Teardown("hdr session dispose", _hdr.Dispose);
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
         Teardown("seek test stop", () => _seekTest?.Stop());
+        Teardown("skips release", () =>
+        {
+            if (_source is not null) _source.SeekLanded -= OnSeekLanded;
+            _skips.Release("window closed");
+        });
         Teardown("status overlay close", () => _statusOverlay?.Close());
         Teardown("status dispose", _status.Dispose);
         // Unbind the player from the MediaPlayerElement before disposing it. Disposing a MediaPlayer the element still

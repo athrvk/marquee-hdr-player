@@ -140,33 +140,31 @@ public class PlaybackStatusTests
     }
 
     [Fact]
-    public void Seek_restarts_the_wait_when_starved_and_not_yet_shown()
+    public void Seeks_during_starvation_do_not_delay_the_line()
     {
+        // ← / → pressed during a freeze: a seek doesn't end starvation (its pending Starting deferral counts as starved),
+        // so the line still shows 1 s after the freeze began, however many seeks come meanwhile.
         var (status, clock, _) = Create();
         status.OnBufferingStarted();
-        clock.Advance(TimeSpan.FromSeconds(0.8));
-        status.OnSeek();
-        clock.Advance(TimeSpan.FromSeconds(0.8));
+        for (int i = 0; i < 4; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(0.2));
+            Seek(status);
+        }
         Assert.False(status.ShowBuffering);
         clock.Advance(TimeSpan.FromSeconds(0.2));
         Assert.True(status.ShowBuffering);
+        Seek(status);
+        clock.Advance(Second * 5);
+        Assert.True(status.ShowBuffering);
     }
 
-    [Fact]
-    public void Seek_does_nothing_when_not_starved_or_already_showing()
+    /// <summary>What a seek stuck behind the network produces: its deferral is starvation, and Media Foundation's buffering churns.</summary>
+    private static void Seek(PlaybackStatus status)
     {
-        var (status, clock, shown) = Create();
-        status.OnSeek();
-        clock.Advance(Second * 5);
-        Assert.False(status.ShowBuffering);
-        Assert.Empty(shown);
-
+        status.OnStarvation(true);
+        status.OnBufferingEnded();
         status.OnBufferingStarted();
-        clock.Advance(Second);
-        Assert.True(status.ShowBuffering);
-        status.OnSeek();
-        Assert.True(status.ShowBuffering);
-        Assert.Single(shown);
     }
 
     [Fact]

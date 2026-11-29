@@ -495,6 +495,88 @@ public class SeekTests
     }
 
     [FfmpegFact]
+    public async Task Skips_during_a_stalled_seek_coalesce_into_one_seek_to_the_cumulative_target()
+    {
+        // → presses (spaced, then a held-key burst) while the server is stalled behind the first seek: Media Foundation
+        // serialises Starting behind the outstanding deferral. The presses only move the queued target; once the in-flight
+        // seek lands, one seek goes to the cumulative target. (Media Foundation happens to collapse queued Position sets
+        // itself today; the coalescer doesn't rely on it, and sets one Position instead of one per press.)
+        var env = await PlaybackEnvironment.DetectAsync();
+        var file = new StallableSource(SyntheticClips.HevcEac3LongMkv());
+        using var source = MarqueeSource.Open(file, env);
+        var starts = new ConcurrentQueue<(long Tick, TimeSpan Start)>();
+        var landings = new ConcurrentQueue<(long Tick, TimeSpan Target, TimeSpan Actual, TimeSpan Position)>();
+        source.StartReported = t => starts.Enqueue((Environment.TickCount64, t - source.StartPosition));
+        using var session = new Session(source);
+        var positions = new ConcurrentQueue<string>();
+        session.PlaybackSession.SeekCompleted += (s, _) => positions.Enqueue($"{Environment.TickCount64}:SeekCompleted pos={s.Position.TotalSeconds:0.###}");
+
+        var sets = new ConcurrentQueue<(long Tick, TimeSpan Target)>();
+        void SetPosition(TimeSpan target)
+        {
+            sets.Enqueue((Environment.TickCount64, target));
+            session.PlaybackSession.Position = target;
+        }
+
+        // --- the skip driver under test: MainWindow's, a press on this thread, the queued seek set from the landing ---
+        var skips = new SkipCoalescer(TimeProvider.System);
+        void Press(TimeSpan delta)
+        {
+            var ps = session.PlaybackSession;
+            if (skips.Press(delta, ps.Position, ps.NaturalDuration) is { } target) SetPosition(target);
+        }
+        source.SeekLanded += (t, a) =>
+        {
+            landings.Enqueue((Environment.TickCount64, t, a, session.PlaybackSession.Position));
+            if (skips.OnLanded() is { } next) _ = Task.Run(() => SetPosition(next)); // MainWindow marshals it to the UI thread
+        };
+        // --- end of the driver ---
+
+        await session.PlayAsync();
+        await Task.Delay(1000);
+        file.Stalled = true;
+        await Task.Delay(300);
+        var baseline = session.Position;
+        var step = TimeSpan.FromSeconds(10);
+        Press(step);
+        for (int i = 0; i < 3; i++)
+        {
+            await Task.Delay(700); // further apart than any "recent press" window
+            Press(step);
+        }
+        for (int i = 0; i < 10; i++) // a burst like held keys (auto-repeat), netting zero
+        {
+            Press(step);
+            await Task.Delay(30);
+            Press(-step);
+            await Task.Delay(30);
+        }
+        var cumulative = baseline + step * 4;
+        await Task.Delay(500);
+        Assert.Empty(starts); // still stalled: nothing reported yet
+        // While the seek is in flight a press sets no new Position: only the first press did.
+        Assert.True(sets.Count == 1, $"{sets.Count} Position sets while the first seek was in flight: [{Describe()}]");
+
+        file.Stalled = false; // the server is back
+        Assert.True(await session.WaitUntilAsync(() => landings.Any(l => (cumulative - l.Actual) is var d && d >= -TimeSpan.FromSeconds(0.5) && d <= Gop), Wait),
+            $"no landing within one GOP of {cumulative}: landings [{Describe()}]: {session}");
+        await Task.Delay(1500); // nothing replayed late
+        Assert.True(starts.Count <= 2, $"{starts.Count} seeks after the stall, expected the in-flight one and at most one more: [{Describe()}]");
+        var last = landings.Last();
+        Assert.True(last.Actual >= cumulative - Gop && last.Actual <= cumulative + TimeSpan.FromSeconds(0.5),
+            $"the last landing {last.Actual} is not within one GOP of {cumulative}: [{Describe()}]");
+        int frames = session.Frames;
+        Assert.True(await session.WaitUntilAsync(() => session.Frames >= frames + 10, Wait), $"no frames after the stall: {session}");
+        Assert.InRange(session.Position, cumulative - Gop, cumulative + TimeSpan.FromSeconds(3));
+        Assert.True(session.Failure is null, session.ToString());
+
+        string Describe() =>
+            $"baseline {baseline}; starts {string.Join(", ", starts.Select(s => $"{s.Tick}:{s.Start.TotalSeconds:0.###}"))}; " +
+            $"landings {string.Join(", ", landings.Select(l => $"{l.Tick}:{l.Target.TotalSeconds:0.###}->{l.Actual.TotalSeconds:0.###} pos={l.Position.TotalSeconds:0.###}"))}; " +
+            $"{string.Join(", ", positions)}; sets {string.Join(", ", sets.Select(x => $"{x.Tick}:{x.Target.TotalSeconds:0.###}"))}";
+    }
+
+    [FfmpegFact]
     public async Task A_seek_stuck_behind_a_stalled_source_counts_as_starvation()
     {
         // Media Foundation waits on the Starting deferral during such a seek and asks for no samples: starvation must

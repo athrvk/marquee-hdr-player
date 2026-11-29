@@ -32,7 +32,6 @@ sealed class SeekTest
     readonly Window _window;
     readonly MediaPlayer _player;
     readonly MarqueeSource _source;
-    readonly PlaybackStatus _status;
     readonly DispatcherQueue _queue;
     readonly DispatcherQueueTimer _timer;
     readonly TimeSpan[] _targets = new TimeSpan[Count];
@@ -49,13 +48,12 @@ sealed class SeekTest
     int _landedFor = -1;
     TimeSpan _landedActual, _landedAtRaw;
 
-    public SeekTest(Window window, MediaPlayer player, MarqueeSource source, DispatcherQueue queue, TimeSpan duration, PlaybackStatus status)
+    public SeekTest(Window window, MediaPlayer player, MarqueeSource source, DispatcherQueue queue, TimeSpan duration)
     {
         _window = window;
         _player = player;
         _source = source;
         _queue = queue;
-        _status = status;
         var rng = new Random(Seed);
         var span = (duration - Tail).TotalSeconds;
         for (var i = 0; i < Count; i++) _targets[i] = TimeSpan.FromSeconds(rng.NextDouble() * span);
@@ -171,7 +169,6 @@ sealed class SeekTest
         _issuedAt = now;
         _landedAt = _baseAt = _baseline = default;
         _window.Title = $"Seek test {_n + 1}/{Count}";
-        _status.OnSeek();
         _phase = Phase.WaitLanded;
         session.Position = _targets[_n];
         AppLog.Info($"seek {_n + 1}/{Count}: target={Fmt(_targets[_n])}");
