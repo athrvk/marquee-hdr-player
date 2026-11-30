@@ -2,7 +2,8 @@
 
 How Marquee works, for contributors and curious users. Diagrams come first; the text explains them. Type names point into
 `src/Marquee.Core` and `src/Marquee.App`. [AGENTS.md](../AGENTS.md) is the rulebook, and the binding design is
-[docs/superpowers/specs/2026-11-29-marquee-playback-design.md](superpowers/specs/2026-11-29-marquee-playback-design.md).
+[the playback design](design/playback-design.md). The Dolby Vision and Atmos recipe it follows is in
+[dolby-vision-and-atmos.md](dolby-vision-and-atmos.md).
 
 ## 1. The big picture
 
@@ -140,7 +141,7 @@ sequenceDiagram
 
 ## 3. Dolby Vision
 
-Marquee follows the recipe in [dv-spike/FINDINGS.md](../dv-spike/FINDINGS.md) exactly: compressed HEVC in Annex-B to a
+Marquee follows the recipe in [dolby-vision-and-atmos.md](dolby-vision-and-atmos.md) exactly: compressed HEVC in Annex-B to a
 `MediaStreamSource`, with two extra attributes on the video descriptor.
 
 ```mermaid

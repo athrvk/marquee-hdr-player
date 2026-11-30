@@ -3,7 +3,7 @@
 Date: 2026-11-30. Status: **approved by the owner** (2026-11-30). The builder check is done, and its answers are folded in.
 
 This document refines milestone 3 of the binding design,
-[2026-11-29-marquee-playback-design.md](2026-11-29-marquee-playback-design.md). That design keeps its authority: its conventions
+[playback-design.md](playback-design.md) (2026-11-29). That design keeps its authority: its conventions
 (language, audio ranking, the subtitle rule) are restated here only where M3 needs more detail. If the two disagree, the binding
 design wins. Record the conflict.
 
@@ -130,7 +130,7 @@ flowchart LR
   panel's tick moves at once.)*
 - **The spike's recipe (b):** Media Foundation drives the switch itself once the app sets the selected audio track. It runs two
   Startings at the current position, with `SwitchStreamsRequested` between them, and the lane swaps in the second. So step 3 ("the app
-  re-seeks") isn't needed: setting `Position` to itself is a no-op. See `docs/superpowers/m3-spike.md`.
+  re-seeks") isn't needed: setting `Position` to itself is a no-op. See [m3-audio-switch-spike.md](m3-audio-switch-spike.md).
 - **A switch during a network stall** behaves like a seek during a stall (M2).
 - **Open question for the builder's first task (a spike):** how Media Foundation behaves when the selected audio track of a
   `MediaStreamSource` changes.

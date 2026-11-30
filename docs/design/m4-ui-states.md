@@ -1,7 +1,7 @@
 # Marquee M4: UI states design
 
 Date: 2026-11-30. **Status: approved by the owner (2026-11-30)**, with approach A, the owner rulings below, and the picks marked in
-"Settled questions" at the end. It refines the binding spec [2026-11-29-marquee-playback-design.md](2026-11-29-marquee-playback-design.md) ("UI
+"Settled questions" at the end. It refines the binding spec [playback-design.md](playback-design.md) ("UI
 (intermission design)", "Keys", milestone 4). Where they differ, the binding spec wins unless this document records an owner ruling.
 
 ## Intent

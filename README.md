@@ -98,10 +98,13 @@ Milestones 1 to 4 are built: the engine, resilience and seeking, tracks and subt
 ## Documentation
 
 - [Architecture](docs/architecture.md): how Marquee works, with diagrams.
-- [Dolby Vision and Atmos findings](dv-spike/FINDINGS.md): the recipe the player follows.
-- [Dolby Atmos playback on Windows](reports/Dolby%20Atmos%20playback%20on%20Windows.md): why most players only get the 5.1 bed.
-- [Playback design](docs/superpowers/specs/2026-11-29-marquee-playback-design.md): the binding design.
-- [AGENTS.md](AGENTS.md): the rules for contributors (human or AI).
+- [Design](docs/design/): the binding [playback design](docs/design/playback-design.md), and the milestone designs that refine it.
+- [Dolby Vision and Atmos findings](docs/dolby-vision-and-atmos.md): the recipe the player follows.
+- [Research](docs/research/): [Dolby Atmos playback on Windows](docs/research/atmos-on-windows.md), why most players only get the
+  5.1 bed, and the notes behind it.
+- [Acceptance](docs/acceptance/): the hands-on check results for each milestone (Dolby Vision, Atmos, overlays, seeking, stalls).
+- [Open items](docs/open-items.md): known gaps and deferred work.
+- [CONTRIBUTING.md](CONTRIBUTING.md): build, test and commit rules. [AGENTS.md](AGENTS.md) has the full rulebook (human or AI).
 
 ## Principles
 

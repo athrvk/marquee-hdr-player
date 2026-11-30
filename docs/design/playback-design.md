@@ -24,7 +24,7 @@ The look follows Apple TV's player: nothing on screen but the picture until you 
 Marquee picks the audio track, subtitles, picture mode and output by itself. Settings may come later, and only where a convention
 proves wrong.
 
-`dv-spike/` proved the hard parts. [`dv-spike/FINDINGS.md`](../../../dv-spike/FINDINGS.md) is the **normative recipe** for Dolby Vision
+`dv-spike/` proved the hard parts. [Dolby Vision and Atmos: findings](../dolby-vision-and-atmos.md) is the **normative recipe** for Dolby Vision
 and Atmos. Follow it exactly.
 
 ## Goals
@@ -101,7 +101,7 @@ flowchart LR
   codec parameters and side data (DOVI config record, HDR mastering metadata).
 - **One `MediaStreamSource`** carries video and audio, as in the spike (`MssSpike.cs`, `AudioFeed.cs`):
   - Video: compressed HEVC/H.264/AV1 to Windows. HEVC is converted to Annex-B with the VPS/SPS/PPS sequence header.
-  - DV attributes are set on the descriptor at creation, using the minimal recipe from FINDINGS.
+  - DV attributes are set on the descriptor at creation, using the minimal recipe from the DV and Atmos findings.
   - Audio: compressed E-AC-3/AC-3 when the Dolby decoder MFT is present (checked with `CodecQuery`), otherwise decoded by FFmpeg to
     float PCM with the correct channel mask. AAC and MP3 go to Windows compressed. Everything else is decoded by FFmpeg.
 - **Subtitles.** Text subtitle packets go to a `TimedMetadataTrack` (`TimedTextCue`) on the `MediaPlaybackItem`. They're rendered by
@@ -272,7 +272,7 @@ Visual reference: mockup C from the 2026-11-29 session. All text is white at rou
 - Home: undo resume.
 
 M4 changed these keys by owner ruling (`A` / `S` / `C` cycle tracks, `T` opens the panel, ← 5 s / → 10 s): see "Owner rulings" in
-[2026-11-30-marquee-m4-ui-states-design.md](2026-11-30-marquee-m4-ui-states-design.md).
+[the M4 design](m4-ui-states.md).
 
 **Milestone 1 risk check:** check every kind of drawing over DV video:
 - the paused dim layer and card;
@@ -303,7 +303,7 @@ facts are known. *(Builder-check answer.)*
   - Demux tests on tiny synthetic clips that ffmpeg generates during test setup (colour bars + tones, MKV and MP4, laced audio).
 - **Human-only:** these can't be automated.
   - The DV logo on the monitor's OSD.
-  - The Atmos object check by ear (Dolby's JOC test file: patterned noise vs flat static, see FINDINGS).
+  - The Atmos object check by ear (Dolby's JOC test file: patterned noise vs flat static, see the DV and Atmos findings).
   - The stall test against the real Stremio server.
   - The overlay brightness check.
 - **Never commit** Dolby's test files, stream content, logs, stream URLs, infohashes or release names.
