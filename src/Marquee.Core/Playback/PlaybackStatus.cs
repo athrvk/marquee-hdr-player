@@ -64,6 +64,19 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
         });
     }
 
+    /// <summary>
+    /// Starts afresh for a new pipeline (Retry): clears the failure, the error and starvation, and cancels the pending
+    /// buffering timer. The pause stays (the player reports it). <see cref="Changed"/> fires for a cleared error or line.
+    /// </summary>
+    public void Reset() => Update(() =>
+    {
+        _failed = false;
+        _error = null;
+        _rawDetail = null;
+        _buffering = false;
+        _starved = false;
+    });
+
     public void Dispose()
     {
         lock (_gate)

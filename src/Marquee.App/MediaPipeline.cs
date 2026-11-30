@@ -1,0 +1,288 @@
+using System.Globalization;
+using Marquee.Core.IO;
+using Marquee.Core.Playback;
+using Marquee.Core.Subtitles;
+using Marquee.Core.Tracks;
+using Microsoft.UI.Dispatching;
+using Windows.Media.Core;
+using Windows.Media.Playback;
+using AudioTrack = Marquee.Core.Tracks.AudioTrack;
+
+namespace Marquee.App;
+
+/// <summary>The window's handlers for one source's events (see <see cref="MediaPipeline.Subscribe"/>).</summary>
+sealed record SourceHandlers(
+    Action<string> Log,
+    Action<SourceState> SourceStateChanged,
+    Action<bool> StarvationChanged,
+    Action<TimeSpan, TimeSpan> SeekLanded,
+    Action<TimeSpan> SeekFailed,
+    Action<AudioTrack> AudioSwitched,
+    Action<EndReason, string?> Ended);
+
+/// <summary>A track choice carried from one pipeline to the next (Retry), matched by stream index in the new one.</summary>
+sealed record TrackCarry(AudioTrack? Audio, SubtitleTrack? Subtitle, bool SubtitleExplicit, SubtitleTrack? LastSubtitle)
+{
+    public static TrackCarry From(TrackSelection selection) =>
+        new(selection.Audio, selection.Subtitle, selection.SubtitleExplicit, selection.LastSubtitle);
+}
+
+/// <summary>
+/// Everything below the <see cref="MediaPlayer"/> for one open of the media: the <see cref="MarqueeSource"/> (with its
+/// <c>MediaStreamSource</c>), the <see cref="MediaPlaybackItem"/> with its subtitle cue tracks, the cue router and the
+/// track selection, and the subscriptions to the source. The window keeps the player, the screen and the HDR session;
+/// Retry throws a pipeline away and opens a new one.
+/// <para>
+/// Threads: <see cref="Open"/> runs on a worker (MTA) thread. The router and the selection are used on the UI thread only
+/// (they are handed over by the await that follows the open). Cues come from the pump thread; cue enter and exit from
+/// Media Foundation threads, which only queue to the UI thread.
+/// </para>
+/// </summary>
+sealed class MediaPipeline : IDisposable
+{
+    /// <summary>Ends the id of a cue that came without a duration (the next cue on its track replaces it, see <see cref="CueRouter.Enter"/>).</summary>
+    const string OpenEndedMark = ":open";
+
+    readonly DispatcherQueue _ui;
+    readonly Func<MediaPipeline, bool> _isCurrent;
+    readonly Action<SubtitleCue> _cueHandler;
+    SourceHandlers? _handlers;
+    Action<string?>? _textShown;
+    int _cueCount;
+    int _disposed;
+
+    MediaPipeline(
+        MarqueeSource source, MediaPlaybackItem item, Dictionary<int, TimedMetadataTrack> tracks, CueRouter router,
+        TrackSelection selection, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent)
+    {
+        Source = source;
+        Item = item;
+        Router = router;
+        Selection = selection;
+        _ui = ui;
+        _isCurrent = isCurrent;
+        _cueHandler = cue => AddCue(tracks, cue);
+    }
+
+    public MarqueeSource Source { get; }
+
+    /// <summary>The <see cref="RetryPoint"/> epoch this pipeline was opened in: its failures are captured with it.</summary>
+    public int RetryEpoch { get; set; }
+
+    public MediaPlaybackItem Item { get; }
+
+    /// <summary>Which subtitle track's cues reach the screen (UI thread).</summary>
+    public CueRouter Router { get; }
+
+    /// <summary>The audio and subtitle choice (UI thread).</summary>
+    public TrackSelection Selection { get; }
+
+    /// <summary>
+    /// On a worker (MTA) thread: opens the source, builds the media source with one subtitle track per text subtitle track
+    /// (app-presented once opened), then the playback item, then subscribes to the cues. That is the order, and the kind of
+    /// thread, the M3 spike proved: tracks added to <c>ExternalTimedMetadataTracks</c> before the item is built, and
+    /// <c>AddCue</c> from MTA threads other than the creating one. Tracks created on the UI (STA) thread instead could make
+    /// <c>AddCue</c> marshal to the UI thread from the pump while it holds the source's cue lock. The cues raised so far are
+    /// replayed to the handler here, on this thread; later ones come on the pump thread.
+    /// <para>
+    /// <paramref name="carry"/> (Retry) puts the carried audio stream first and restores the subtitle choice; without it the
+    /// audio is the ranked pick and the subtitles follow the rule. <paramref name="isCurrent"/> tells a cue that reaches the
+    /// UI thread whether this pipeline is still the window's.
+    /// </para>
+    /// </summary>
+    public static MediaPipeline Open(
+        string location, PlaybackEnvironment env, TrackCarry? carry, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent)
+    {
+        var source = carry?.Audio is { } audio
+            ? MarqueeSource.Open(CreateByteSource(location), env, audio.StreamIndex)
+            : MarqueeSource.Open(CreateByteSource(location), env);
+        try
+        {
+            // Set below, before any cue can enter (cues enter only once the item plays).
+            MediaPipeline? pipeline = null;
+            var media = MediaSource.CreateFromMediaStreamSource(source.Mss);
+            var tracks = new Dictionary<int, TimedMetadataTrack>();
+            foreach (var sub in source.Tracks.Subtitles)
+            {
+                var track = new TimedMetadataTrack(
+                    sub.StreamIndex.ToString(CultureInfo.InvariantCulture), LanguageTag.Primary(sub.Language) ?? "und", TimedMetadataKind.Subtitle)
+                {
+                    Label = sub.Label,
+                };
+                int stream = sub.StreamIndex;
+                track.CueEntered += (_, e) => pipeline?.OnCueEntered(stream, e.Cue);
+                track.CueExited += (_, e) => pipeline?.OnCueExited(stream, e.Cue);
+                media.ExternalTimedMetadataTracks.Add(track);
+                tracks.Add(stream, track);
+            }
+            var item = new MediaPlaybackItem(media);
+            var selection = carry is null
+                ? new TrackSelection(source.Tracks, env.PreferredLanguage, source.SelectedAudio)
+                : new TrackSelection(
+                    source.Tracks, env.PreferredLanguage, source.SelectedAudio, carry.Subtitle, carry.SubtitleExplicit, carry.LastSubtitle);
+            pipeline = new MediaPipeline(source, item, tracks, new CueRouter(source.Tracks.Subtitles), selection, ui, isCurrent);
+            source.SubtitleCueReady += pipeline._cueHandler;
+            return pipeline;
+        }
+        catch
+        {
+            source.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Subscribes the window's handlers to the source's events (UI thread); <see cref="Dispose"/> unsubscribes them.</summary>
+    public void Subscribe(SourceHandlers handlers)
+    {
+        _handlers = handlers;
+        Source.Log += handlers.Log;
+        Source.SourceStateChanged += handlers.SourceStateChanged;
+        Source.StarvationChanged += handlers.StarvationChanged;
+        Source.SeekLanded += handlers.SeekLanded;
+        Source.SeekFailed += handlers.SeekFailed;
+        Source.AudioSwitched += handlers.AudioSwitched;
+        Source.Ended += handlers.Ended;
+    }
+
+    /// <summary>Draws the router's text with <paramref name="show"/> (the subtitle line); unwired by <see cref="Dispose"/>.</summary>
+    public void ShowSubtitlesWith(Action<string?> show)
+    {
+        _textShown = show;
+        Router.TextChanged += show;
+    }
+
+    /// <summary>
+    /// Unsubscribes what this pipeline wired: the window's handlers but the log (so the source's teardown is still logged;
+    /// <see cref="Dispose"/> drops it after), the cue handler and the subtitle line. The source stays open
+    /// (<see cref="Dispose"/> closes it); a second call does nothing.
+    /// </summary>
+    public void Unsubscribe()
+    {
+        if (_handlers is { } h)
+        {
+            Source.SourceStateChanged -= h.SourceStateChanged;
+            Source.StarvationChanged -= h.StarvationChanged;
+            Source.SeekLanded -= h.SeekLanded;
+            Source.SeekFailed -= h.SeekFailed;
+            Source.AudioSwitched -= h.AudioSwitched;
+            Source.Ended -= h.Ended;
+        }
+        Source.SubtitleCueReady -= _cueHandler;
+        if (_textShown is { } show)
+        {
+            Router.TextChanged -= show;
+            _textShown = null;
+        }
+    }
+
+    /// <summary>
+    /// Unsubscribes (<see cref="Unsubscribe"/>), then disposes the source, which stops the pump and ends any pending sample
+    /// request. Take the item off the player first (<c>Source = null</c>), so Media Foundation stops asking for samples.
+    /// </summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Unsubscribe();
+        Source.Dispose();
+        if (_handlers is { } h) Source.Log -= h.Log;
+        _handlers = null;
+    }
+
+    /// <summary>
+    /// At MediaOpened (on a Media Foundation thread): every subtitle track becomes app-presented, so every track's cues enter
+    /// and exit, and switching is only <see cref="CueRouter.Show"/>. The spike set the mode after MediaOpened.
+    /// </summary>
+    public void PresentSubtitleTracks()
+    {
+        try
+        {
+            var list = Item.TimedMetadataTracks;
+            for (uint i = 0; i < list.Count; i++)
+                list.SetPresentationMode(i, TimedMetadataTrackPresentationMode.ApplicationPresented);
+            var modes = Enumerable.Range(0, list.Count).Select(i => list.GetPresentationMode((uint)i));
+            AppLog.Info($"subtitle tracks: {list.Count} presented by the app [{string.Join(", ", modes)}]");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"subtitle tracks: setting the presentation mode failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// A cue from the source, on the pump thread (or the subscribing worker, for the replay), under the source's cue lock: it
+    /// must be quick and do no file I/O (its log lines are queued to the UI thread). A cue that began before the 0-based origin
+    /// is shown from 0, or dropped when it ended by then.
+    /// </summary>
+    void AddCue(IReadOnlyDictionary<int, TimedMetadataTrack> tracks, SubtitleCue raw)
+    {
+        if (CueRouter.ClampToOrigin(raw) is not { } cue)
+        {
+            LogLater($"subtitle cue dropped: stream {raw.StreamIndex} ended before the start ({raw.Start.TotalSeconds:0.###} s +{raw.Duration.TotalSeconds:0.###} s)");
+            return;
+        }
+        if (!tracks.TryGetValue(cue.StreamIndex, out var track)) return;
+        var id = $"{cue.StreamIndex}:{cue.Start.Ticks}:{Interlocked.Increment(ref _cueCount)}{(cue.OpenEnded ? OpenEndedMark : "")}";
+        try
+        {
+            var timed = new TimedTextCue { Id = id, StartTime = cue.Start, Duration = cue.Duration };
+            foreach (var line in cue.Text.Split('\n')) timed.Lines.Add(new TimedTextLine { Text = line });
+            track.AddCue(timed);
+            LogLater($"subtitle cue added: {id} ({cue.Start.TotalSeconds:0.###} s +{cue.Duration.TotalSeconds:0.###} s)");
+        }
+        catch (Exception ex)
+        {
+            LogLater($"subtitle cue {id} not added: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>On a Media Foundation thread: reads the cue here, then hands plain values to the UI thread (never waits for it).</summary>
+    void OnCueEntered(int stream, IMediaCue cue)
+    {
+        var id = cue.Id;
+        var text = cue is TimedTextCue timed ? string.Join("\n", timed.Lines.Select(l => l.Text)) : "";
+        _ui.TryEnqueue(() =>
+        {
+            if (!_isCurrent(this)) return;
+            Router.Enter(stream, id, text, replacedByNext: id.EndsWith(OpenEndedMark, StringComparison.Ordinal));
+            AppLog.Info($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
+        });
+    }
+
+    void OnCueExited(int stream, IMediaCue cue)
+    {
+        var id = cue.Id;
+        _ui.TryEnqueue(() =>
+        {
+            if (!_isCurrent(this)) return;
+            Router.Exit(stream, id);
+            AppLog.Info($"subtitle cue exited: {id}");
+        });
+    }
+
+    /// <summary>Logs from a thread that must not do file I/O (it holds a lock): queued to the UI thread, stamped now.</summary>
+    void LogLater(string message)
+    {
+        var at = DateTime.Now;
+        try { _ui.TryEnqueue(() => AppLog.Info($"{message} (at {at:HH:mm:ss.fff})")); }
+        catch { /* diagnostics only */ }
+    }
+
+    static IByteSource CreateByteSource(string source)
+    {
+        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            return new FileByteSource(Path.GetFullPath(source));
+
+        var http = new ResilientHttpSource(uri, ResilienceOptions.Default);
+        // Raised on the read-ahead thread: AppLog is lock-protected, and the source swallows a throwing handler.
+        http.StateChanged += state => AppLog.Info($"source: {Describe(state)}");
+        return new ReadAheadSource(http, ResilienceOptions.Default.ReadAheadBytes);
+    }
+
+    internal static string Describe(SourceState state) => state switch
+    {
+        SourceState.Retrying r => $"retrying (attempt {r.Attempt}): {r.Reason}",
+        SourceState.Failed f => $"gave up: {f.Reason}",
+        SourceState.Streaming => "streaming again",
+        _ => state.ToString(),
+    };
+}

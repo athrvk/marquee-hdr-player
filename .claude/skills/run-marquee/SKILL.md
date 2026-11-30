@@ -44,8 +44,32 @@ What to look for in the log:
 | `state=` | Playback state changes |
 | `source:` | Network retries |
 | `starvation: on/off`, `buffering line: shown/hidden` | Starvation and the buffering line |
-| `core: seek to …` | Seeks |
-| `skip ±10 s` | Skip-key presses |
+| `core: seek to …` | Seeks (`… retargeted to …` when a scrub moved a seek in flight) |
+| `skip -5 s`, `skip +10 s` | Skip-key presses (and `queued` while a seek or an audio switch is in flight) |
+| `scrub: seek to …`, `watch again: seek to …` | Scrubs on the bar's line and Watch again: set now, retargeted, or queued |
+| `key A:`, `key S:`, `key C:`, `key: m`, `key: up/down` | Track and volume keys |
+| `screen:` | The card, the bar, the cursor and the notice line |
+
+## Keys and mouse (M4)
+
+| Input | What it does |
+|---|---|
+| Space, or a click on the picture | Pause / play. On the error card, Retry; on the Finished card, Watch again |
+| ← / → | Back 5 s / forward 10 s (queued while a seek is in flight) |
+| `A` | Next audio track (wraps); queued while an audio switch or a skip is in flight |
+| `S` | Next subtitle track, then Off, then wraps |
+| `C` | Subtitles off, or back on (the last track shown, else the first) |
+| `T`, or the bar's button | Opens and closes the audio & subtitles panel; ↑ / ↓ move and Enter picks while it's open |
+| `F`, or a double-click on the picture | Full screen on and off |
+| Esc | Closes the panel, else leaves full screen |
+| `M` | Mute on and off |
+| ↑ / ↓ (panel closed) | Volume ±5 % on the perceptual curve |
+| Enter | Picks in the panel; else Retry (error card) or Watch again (Finished card) |
+| Mouse move | Shows the bar and the cursor; both fade after 2 s still (the bar stays while paused or with the pointer on it) |
+| Hover / click / drag on the bar's line | Thicker line with a time label; a click seeks at once; a drag seeks on release |
+| Click on the bar's right time | Remaining ↔ total |
+
+Unattended runs can't press keys or move the mouse (no input injection): hover, clicks, drags and keys are owner checks.
 
 When checking a log entry from the owner's run, redact `DISPLAY#…` monitor paths before quoting it.
 
@@ -53,7 +77,8 @@ When checking a log entry from the owner's run, redact `DISPLAY#…` monitor pat
 
 | Flag | What it does |
 |---|---|
-| `--overlay-check` | Cycles 5 overlay phases, 10 s each, over the playing video, for the owner's DV-safety check |
+| `--overlay-check` | Cycles 9 overlay phases, 10 s each, over the playing video, for the owner's DV-safety check: none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, finished, error |
+| `--volume-check` | After `MediaOpened`, cycles 6 s volume phases (100%, 40%, 100%, muted, unmuted) for the owner's ear; the `core: audio routes:` line says which route each track takes |
 | `--seek-test` | Runs 20 seeded-random seeks after `MediaOpened`, logs target, actual, delta and latency, then a summary line. Takes about 2.5 min |
 
 ## 5. Close cleanly

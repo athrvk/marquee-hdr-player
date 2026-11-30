@@ -1,0 +1,255 @@
+using Marquee.Core.Screen;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Input;
+
+namespace Marquee.App;
+
+/// <summary>
+/// Applies the <see cref="ScreenModel"/>'s <see cref="ScreenState"/> to the views (design "The screen"): the intermission card
+/// and its dim, the buffering line, the subtitle line's lift, the notice line, the bottom bar and its times, and the cursor.
+/// It also feeds the model the pointer moves and the pointer over the bar. The views are created here in their z-order: the
+/// dim directly above the picture, then the buffering line and the subtitle line (z 0, in that order), the notice line (10),
+/// the bar (20) and the card (30); the panel (100) is added after.
+/// <para>
+/// <see cref="ScreenModel.Changed"/> arrives on any thread: a render is always queued to the UI thread and reads the state
+/// there, so a render never runs inside another (hiding the bar raises <see cref="BottomBar.PointerOverChanged"/>, which
+/// changes the model again). The card is rebuilt only when its kind or content changes, never on the 250 ms time tick, so
+/// a click on it is never lost to a rebuild.
+/// </para>
+/// <para>
+/// Not live (<c>--overlay-check</c>): only the subtitle overlay is made, for the check's own phases. The model is still fed and
+/// <see cref="ErrorShown"/> still raised, but nothing else is drawn and the cursor is left alone, so the DV check sees exactly
+/// one overlay kind at a time. UI thread only, apart from the model's events.
+/// </para>
+/// </summary>
+sealed class ScreenView
+{
+    static readonly TimeSpan TimesInterval = TimeSpan.FromMilliseconds(250);
+
+    readonly ScreenModel _model;
+    readonly CursorGrid _root;
+    readonly DispatcherQueue _queue;
+    readonly bool _live;
+    readonly bool _canRetry;
+    readonly Func<(TimeSpan Position, TimeSpan Duration)?> _times;
+    readonly Func<IReadOnlyList<Chip>> _chips;
+    readonly IntermissionCard? _card;
+    readonly FrameworkElement? _bufferingLine;
+    readonly NoticeLine? _notice;
+    readonly BottomBar? _bar;
+    readonly DispatcherQueueTimer _tick;
+    int _renderQueued;
+    bool _closed;
+    bool _showTotal;
+    ScreenState? _last;
+    // What the card shows now: rebuilt only when one of these changes.
+    Card _cardKind = Card.None;
+    IReadOnlyList<Chip> _cardChips = [];
+    string? _cardError;
+    bool _cardRetrying;
+    (string? Text, bool BelowCard) _shownNotice;
+    Windows.Foundation.Point? _lastPointer;
+
+    /// <param name="times">The position to show (a pending seek's target) and the duration, or null before the media opens.</param>
+    /// <param name="chips">The paused card's chips for the current selection.</param>
+    /// <param name="canRetry">False when there is nothing to reopen (no media was given): the error card has no Retry.</param>
+    public ScreenView(CursorGrid root, ScreenModel model, DispatcherQueue queue, bool live,
+        Func<(TimeSpan Position, TimeSpan Duration)?> times, Func<IReadOnlyList<Chip>> chips, bool canRetry)
+    {
+        _root = root;
+        _model = model;
+        _queue = queue;
+        _live = live;
+        _canRetry = canRetry;
+        _times = times;
+        _chips = chips;
+        if (live)
+        {
+            _card = new IntermissionCard(root); // first: its dim goes directly above the picture
+            _bufferingLine = StatusOverlay.BuildBufferingLine();
+            _bufferingLine.Visibility = Visibility.Collapsed;
+            root.Children.Add(_bufferingLine);
+        }
+        Subtitles = new SubtitleOverlay(root, queue); // above the buffering line (same z-index, added later)
+        if (live)
+        {
+            _notice = new NoticeLine(root);
+            _bar = new BottomBar(root);
+            _bar.PointerOverChanged += over => _model.SetPointerOverBar(over);
+            _bar.PanelButtonClicked += () => PanelButtonClicked?.Invoke();
+            _bar.RightTimeClicked += OnRightTimeClicked;
+            _bar.FullscreenButtonClicked += () => FullscreenButtonClicked?.Invoke();
+            _bar.ScrubHover += OnScrubHover;
+            _bar.ScrubCommit += OnScrubCommit;
+            _card!.ChipClicked += chip => ChipClicked?.Invoke(chip);
+            _card.WatchAgainClicked += () => WatchAgainClicked?.Invoke();
+            _card.RetryClicked += () => RetryClicked?.Invoke();
+            _card.CloseClicked += () => CloseClicked?.Invoke();
+        }
+
+        _tick = queue.CreateTimer();
+        _tick.Interval = TimesInterval;
+        _tick.IsRepeating = true;
+        _tick.Tick += (_, _) => UpdateTimes();
+
+        root.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnPointerMoved), handledEventsToo: true);
+        model.Changed += QueueRender;
+    }
+
+    /// <summary>The subtitle line (made here for its z-order; the window wires it to the cue router or the overlay check).</summary>
+    public SubtitleOverlay Subtitles { get; }
+
+    public event Action? PanelButtonClicked;
+    public event Action? FullscreenButtonClicked;
+
+    /// <summary>The window is (true) or isn't full screen: the bar's full-screen button follows.</summary>
+    public void SetFullscreen(bool fullscreen) => _bar?.SetFullscreen(fullscreen);
+    public event Action<Chip>? ChipClicked;
+    public event Action? WatchAgainClicked;
+    public event Action? RetryClicked;
+    public event Action? CloseClicked;
+
+    /// <summary>A scrub on the bar's line (a click, or a drag's release): the position to seek to. Never for an unknown duration.</summary>
+    public event Action<TimeSpan>? ScrubCommitted;
+
+    /// <summary>A new error line reached the screen (also when not live), on the UI thread.</summary>
+    public event Action<string>? ErrorShown;
+
+    /// <summary>Re-renders from the current state, for a change outside the model (the selection behind the paused card's chips).</summary>
+    public void Refresh() => QueueRender();
+
+    public void Close()
+    {
+        if (_closed) return;
+        _closed = true;
+        _model.Changed -= QueueRender;
+        _tick.Stop();
+        Subtitles.Close();
+    }
+
+    void OnPointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (_closed) return;
+        // XAML can raise a move with no motion (an element appearing under a still pointer, a layout pass): only a real move
+        // counts, or the bar and cursor would never hide.
+        // The first event only records where the pointer is: the window appearing under a still pointer raises one.
+        var at = e.GetCurrentPoint(_root).Position;
+        var last = _lastPointer;
+        _lastPointer = at;
+        if (last is null || last == at) return;
+        _model.PointerMoved();
+    }
+
+    void QueueRender()
+    {
+        if (_closed || Interlocked.Exchange(ref _renderQueued, 1) == 1) return;
+        if (!_queue.TryEnqueue(Render)) Interlocked.Exchange(ref _renderQueued, 0);
+    }
+
+    void Render()
+    {
+        Interlocked.Exchange(ref _renderQueued, 0);
+        if (_closed) return;
+        var state = _model.State;
+        var previous = _last;
+        _last = state;
+        // The reconnecting line is no error: the title and the log's "error card" line are for real errors (a repeat of the
+        // same error after a Retry is new again, since the reconnecting line came between).
+        if (!state.Retrying && state.ErrorMessage is { } error && error != previous?.ErrorMessage) ErrorShown?.Invoke(error);
+        if (!_live) return;
+
+        if (state != previous)
+            AppLog.Info($"screen: card={state.Card} bar={(state.BarVisible ? "shown" : "hidden")} " +
+                $"cursor={(state.CursorVisible ? "shown" : "hidden")} buffering={(state.BufferingLine ? "shown" : "hidden")}" +
+                $"{(state.Retrying ? " retrying (Retry disabled)" : "")}" +
+                $"{(state.Notice is { } n ? $" notice=\"{n}\"" : "")}");
+
+        RenderCard(state);
+        _bufferingLine!.Visibility = state.BufferingLine ? Visibility.Visible : Visibility.Collapsed;
+
+        _bar!.Show(state.BarVisible);
+        Subtitles.SetBottomOffset(state.BarVisible ? BottomBar.ControlsHeight : 0);
+        if (state.BarVisible)
+        {
+            if (previous is not { BarVisible: true }) UpdateTimes();
+            _tick.Start();
+        }
+        else _tick.Stop();
+
+        var notice = (state.Notice, BelowCard: state.Card == Card.Paused || state.BufferingLine);
+        if (notice != _shownNotice)
+        {
+            _shownNotice = notice;
+            _notice!.Show(notice.Notice, notice.BelowCard);
+        }
+
+        _root.SetCursorVisible(state.CursorVisible);
+    }
+
+    void RenderCard(ScreenState state)
+    {
+        var chips = state.Card == Card.Paused ? _chips() : [];
+        var error = state.Card == Card.Error ? state.ErrorMessage : null;
+        bool retrying = state.Card == Card.Error && state.Retrying;
+        if (state.Card == _cardKind && error == _cardError && retrying == _cardRetrying && chips.SequenceEqual(_cardChips)) return;
+        _cardKind = state.Card;
+        _cardChips = chips;
+        _cardError = error;
+        _cardRetrying = retrying;
+        switch (state.Card)
+        {
+            case Card.Paused:
+                _card!.ShowPaused(chips);
+                AppLog.Info($"screen: paused card [{string.Join(" | ", chips.Select(c => c.Text + (c.OpensPanel ? " (opens the panel)" : "")))}]");
+                break;
+            case Card.Finished: _card!.ShowFinished(); break;
+            case Card.Error:
+                _card!.ShowError(error ?? "", !_canRetry ? RetryButton.Hidden : retrying ? RetryButton.Disabled : RetryButton.Enabled);
+                break;
+            default: _card!.Hide(); break;
+        }
+    }
+
+    void OnRightTimeClicked()
+    {
+        _showTotal = !_showTotal;
+        AppLog.Info($"bar: right time shows the {(_showTotal ? "total" : "remaining")} time");
+        UpdateTimes();
+    }
+
+    /// <summary>The duration when known (the line exists), else null.</summary>
+    TimeSpan? KnownDuration() => _times() is { Duration: var d } && d > TimeSpan.Zero ? d : null;
+
+    static TimeSpan At(double fraction, TimeSpan duration) => TimeSpan.FromTicks((long)(duration.Ticks * fraction));
+
+    /// <summary>The line thickens with a thumb and the hovered (or dragged-to) time above it; null ends the preview.</summary>
+    void OnScrubHover(double? fraction)
+    {
+        if (_closed || _bar is null) return;
+        if (fraction is not { } f || KnownDuration() is not { } duration)
+        {
+            _bar.SetScrubPreview(null, null);
+            return;
+        }
+        _bar.SetScrubPreview(f, CardModel.Elapsed(At(f, duration), duration));
+    }
+
+    void OnScrubCommit(double fraction)
+    {
+        if (_closed || KnownDuration() is not { } duration) return;
+        ScrubCommitted?.Invoke(At(fraction, duration));
+    }
+
+    /// <summary>The bar's times and line, from the window's position (a pending seek's target) and duration.</summary>
+    void UpdateTimes()
+    {
+        if (_closed || _bar is null || _times() is not { } t) return;
+        var (position, duration) = t;
+        bool known = duration > TimeSpan.Zero;
+        _bar.SetTimes(
+            CardModel.Elapsed(position, duration),
+            _showTotal ? CardModel.Total(duration) : CardModel.Remaining(position, duration),
+            known ? position.TotalSeconds / duration.TotalSeconds : double.NaN);
+    }
+}

@@ -1,0 +1,213 @@
+using Marquee.Core.Screen;
+using Microsoft.UI;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.UI;
+
+namespace Marquee.App;
+
+/// <summary>The error card's Retry: live, drawn disabled (a Retry is reconnecting), or left out (nothing to reopen).</summary>
+enum RetryButton { Enabled, Disabled, Hidden }
+
+/// <summary>
+/// The intermission card (design "Paused", "Finished", "Error card"): the 45% black dim over the frame plus the card at the
+/// top-left, in the look the owner approved over Dolby Vision in the M1 overlay check (margin 72,64; 14 px semi-bold caption;
+/// chips as 1 px white bordered rounded boxes, 13 px semi-bold). Variants: Paused ("PAUSED" and the chips; the language chip
+/// opens the panel), Finished ("Finished", Watch again, Close) and Error (the friendly cause, Retry, Close). The buttons are
+/// drawn like the chips; they are not XAML Buttons, so they never take keyboard focus (or Space and Enter) from the window.
+/// <para>
+/// Two layers: the dim goes directly above the video layer (the root's child that is or holds the
+/// <see cref="MediaPlayerElement"/>), under the buffering and subtitle lines, and is never hit-testable; the card's text and
+/// buttons sit above the bottom bar (<see cref="ZIndex"/>) and take clicks, so a click on the card never reaches the picture. No title text before M5. UI thread only.
+/// </para>
+/// </summary>
+sealed class IntermissionCard
+{
+    /// <summary>The card's text and buttons: above the bottom bar, below the panel (100).</summary>
+    public const int ZIndex = 30;
+
+    readonly Border _dim;
+    readonly StackPanel _card;
+
+    public IntermissionCard(Grid root)
+    {
+        _dim = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0x73, 0, 0, 0)), // 45% of 255
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+        };
+        // Directly above the picture, so the buffering and subtitle lines (added later at the default z-index) draw over it.
+        var video = root.Children.FirstOrDefault(c =>
+            c is MediaPlayerElement || c is Panel panel && panel.Children.OfType<MediaPlayerElement>().Any());
+        root.Children.Insert(video is null ? 0 : root.Children.IndexOf(video) + 1, _dim);
+
+        _card = new StackPanel
+        {
+            Spacing = 10,
+            Margin = new Thickness(72, 64, 72, 0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = new SolidColorBrush(Colors.Transparent), // the card's own area takes the click, not the picture
+            Visibility = Visibility.Collapsed,
+        };
+        Canvas.SetZIndex(_card, ZIndex);
+        root.Children.Add(_card);
+    }
+
+    /// <summary>A chip that opens the panel (the language chip) was clicked.</summary>
+    public event Action<Chip>? ChipClicked;
+
+    public event Action? WatchAgainClicked;
+
+    public event Action? RetryClicked;
+
+    public event Action? CloseClicked;
+
+    public bool IsShown => _card.Visibility == Visibility.Visible;
+
+    public void ShowPaused(IReadOnlyList<Chip> chips)
+    {
+        Begin();
+        _card.Children.Add(Caption("PAUSED"));
+        if (chips.Count > 0)
+        {
+            var row = Row();
+            foreach (var chip in chips) row.Children.Add(BuildChip(chip));
+            _card.Children.Add(row);
+        }
+    }
+
+    public void ShowFinished()
+    {
+        Begin();
+        _card.Children.Add(Heading("Finished"));
+        _card.Children.Add(Actions(("Watch again", () => WatchAgainClicked?.Invoke()), ("Close", () => CloseClicked?.Invoke())));
+    }
+
+    /// <summary>
+    /// The friendly one-line cause (never an exception type name), with Retry and Close. While a Retry reconnects, the line
+    /// is "Reconnecting…" and Retry is drawn disabled (dimmed, takes no click); with nothing to reopen it is left out. Close
+    /// is always live.
+    /// </summary>
+    public void ShowError(string message, RetryButton retry)
+    {
+        Begin();
+        var line = Heading(message);
+        line.TextWrapping = TextWrapping.Wrap;
+        line.MaxWidth = 900;
+        _card.Children.Add(line);
+        var row = Row();
+        if (retry == RetryButton.Enabled) row.Children.Add(Button("Retry", () => RetryClicked?.Invoke()));
+        else if (retry == RetryButton.Disabled)
+        {
+            var disabled = Box("Retry", 14, ButtonPadding);
+            HoverStyle.Disable(disabled); // takes no click: the card's own area does, so it never reaches the picture
+            row.Children.Add(disabled);
+        }
+        row.Children.Add(Button("Close", () => CloseClicked?.Invoke()));
+        _card.Children.Add(row);
+    }
+
+    public void Hide()
+    {
+        _card.Children.Clear();
+        _card.Visibility = Visibility.Collapsed;
+        _dim.Visibility = Visibility.Collapsed;
+    }
+
+    void Begin()
+    {
+        _card.Children.Clear();
+        _dim.Visibility = Visibility.Visible;
+        _card.Visibility = Visibility.Visible;
+    }
+
+    static Brush White => new SolidColorBrush(Colors.White);
+    static Brush Outline => new SolidColorBrush(Color.FromArgb(0x9E, 255, 255, 255)); // 62% white: the outline recedes, the label leads
+    const string TextFont = "Segoe UI Variable Text"; // the optical sizes: Text for 13-14 px, Display for the 22 px line
+    const string DisplayFont = "Segoe UI Variable Display";
+
+    /// <summary>The M1 caption: 14 px semi-bold, 80% opacity.</summary>
+    static TextBlock Caption(string text) => new()
+    {
+        Text = text,
+        FontFamily = new FontFamily(TextFont),
+        FontSize = 14,
+        FontWeight = FontWeights.SemiBold,
+        CharacterSpacing = 80,
+        Foreground = White,
+        Opacity = 0.8,
+    };
+
+    /// <summary>The card's one line for Finished and Error: the M1 card's 22 px line, semi-bold, in the Display optical size.</summary>
+    static TextBlock Heading(string text) => new()
+    {
+        Text = text,
+        FontFamily = new FontFamily(DisplayFont),
+        FontSize = 22,
+        FontWeight = FontWeights.SemiBold,
+        Foreground = White,
+    };
+
+    static StackPanel Row() => new() { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 6, 0, 0) };
+
+    /// <summary>A chip as in the M1 card; the one that opens the panel takes clicks, drawn in the screen's <see cref="HoverStyle"/>.</summary>
+    Border BuildChip(Chip chip)
+    {
+        var box = Box(chip.Text, 13, new Thickness(10, 4, 10, 4));
+        if (!chip.OpensPanel)
+        {
+            box.IsHitTestVisible = false;
+            return box;
+        }
+        Clickable(box, () => ChipClicked?.Invoke(chip));
+        return box;
+    }
+
+    static StackPanel Actions(params (string Text, Action Click)[] actions)
+    {
+        var row = Row();
+        foreach (var (text, click) in actions) row.Children.Add(Button(text, click));
+        return row;
+    }
+
+    static readonly Thickness ButtonPadding = new(16, 6, 16, 6);
+
+    static Border Button(string text, Action click)
+    {
+        var box = Box(text, 14, ButtonPadding);
+        Clickable(box, click);
+        return box;
+    }
+
+    static Border Box(string text, double size, Thickness padding) => new()
+    {
+        BorderBrush = Outline,
+        BorderThickness = new Thickness(1),
+        CornerRadius = HoverStyle.Corner,
+        Padding = padding,
+        Child = new TextBlock
+        {
+            Text = text,
+            FontFamily = new FontFamily(TextFont),
+            FontSize = size,
+            FontWeight = FontWeights.SemiBold,
+            CharacterSpacing = 20,
+            Foreground = White,
+        },
+    };
+
+    /// <summary>Takes clicks and draws itself in the screen's <see cref="HoverStyle"/>, as the bar's buttons.</summary>
+    static void Clickable(Border box, Action click)
+    {
+        HoverStyle.Attach(box);
+        box.Tapped += (_, e) =>
+        {
+            e.Handled = true;
+            click();
+        };
+    }
+}

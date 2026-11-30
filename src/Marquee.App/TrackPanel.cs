@@ -162,7 +162,7 @@ sealed class TrackPanel
     {
         _focus = focus;
         for (int i = 0; i < _rowElements.Count; i++)
-            _rowElements[i].Row.Background = i == focus ? FocusBrush : Transparent;
+            HoverStyle.Draw(_rowElements[i].Row, i == focus ? HoverStyle.Look.Hover : HoverStyle.Look.Rest);
     }
 
     void BringFocusIntoView()
@@ -171,8 +171,6 @@ sealed class TrackPanel
     }
 
     static Brush White => new SolidColorBrush(Colors.White);
-    static Brush Transparent => new SolidColorBrush(Colors.Transparent);
-    static Brush FocusBrush => new SolidColorBrush(Color.FromArgb(0x29, 255, 255, 255)); // 16% white: a soft highlight, not a glow
 
     /// <summary>The section caption, in the paused card's caption style (14 px semi-bold, 80% opacity).</summary>
     static TextBlock Caption(string text, bool first) => new()
@@ -206,7 +204,8 @@ sealed class TrackPanel
             FontSize = row.Label == PanelModel.PictureSubtitlesLabel ? 18 : 20, // the one muted line is a note, not a choice
             FontWeight = row.Ticked ? FontWeights.SemiBold : FontWeights.Normal,
             Foreground = White,
-            Opacity = row.Enabled ? 1 : 0.45,
+            // A disabled row is 45% white in all: its row (never focused) rests at the style's rest opacity around it.
+            Opacity = row.Enabled ? 1 : HoverStyle.DisabledOpacity / HoverStyle.RestOpacity,
             TextTrimming = TextTrimming.CharacterEllipsis,
             TextWrapping = TextWrapping.NoWrap,
             VerticalAlignment = VerticalAlignment.Center,
@@ -214,19 +213,24 @@ sealed class TrackPanel
         Grid.SetColumn(label, 1);
         grid.Children.Add(tick);
         grid.Children.Add(label);
+        // Drawn in the screen's one HoverStyle, but its highlight is the focus (the pointer moves it, and so do ↑ / ↓), so
+        // only a press is drawn from the pointer here: leaving a row keeps its focus highlight.
         var border = new Border
         {
             Child = grid,
-            CornerRadius = new CornerRadius(8),
             Padding = new Thickness(14, 10, 14, 10),
-            Background = Transparent,
         };
+        HoverStyle.Prepare(border);
         if (row.Enabled)
         {
             border.PointerEntered += (_, _) =>
             {
                 if (IsOpen) SetFocus(index);
             };
+            border.PointerPressed += (_, _) => HoverStyle.Draw(border, HoverStyle.Look.Press);
+            border.PointerReleased += (_, _) => SetFocus(_focus);
+            border.PointerExited += (_, _) => SetFocus(_focus);
+            border.PointerCanceled += (_, _) => SetFocus(_focus);
             border.Tapped += (_, e) =>
             {
                 e.Handled = true;

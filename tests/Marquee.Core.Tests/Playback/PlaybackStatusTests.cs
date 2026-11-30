@@ -168,6 +168,54 @@ public class PlaybackStatusTests
     }
 
     [Fact]
+    public void Reset_after_a_failure_clears_the_error_and_shows_buffering_again_after_1_s_of_starvation()
+    {
+        // Retry: the failure flag was sticky (a failed source ends starvation for good); Reset starts afresh for the new
+        // pipeline, and the cleared error raises Changed so the view hears of it.
+        var (status, clock, _) = Create();
+        int changes = 0;
+        status.Changed += () => changes++;
+        status.OnStarvation(true);
+        status.OnSourceState(new SourceState.Failed("gave up"));
+        status.OnEnded(EndReason.SourceFailed, "gave up after 90 s");
+        Assert.Equal(ErrorMessages.Stalled, status.Error);
+        int before = changes;
+
+        status.Reset();
+
+        Assert.Null(status.Error);
+        Assert.Null(status.RawErrorDetail);
+        Assert.False(status.ShowBuffering);
+        Assert.True(changes > before, "Reset raised no Changed for the cleared error");
+        // The old starvation was cleared too: nothing shows until the new pipeline starves.
+        clock.Advance(Second * 5);
+        Assert.False(status.ShowBuffering);
+
+        status.OnStarvation(true);
+        clock.Advance(TimeSpan.FromSeconds(0.9));
+        Assert.False(status.ShowBuffering);
+        clock.Advance(TimeSpan.FromSeconds(0.1));
+        Assert.True(status.ShowBuffering);
+
+        // And a second failure shows its error again.
+        status.OnEnded(EndReason.SourceFailed, "HTTP 503");
+        Assert.Equal("Server returned an error (HTTP 503)", status.Error);
+        Assert.False(status.ShowBuffering);
+    }
+
+    [Fact]
+    public void Reset_cancels_a_pending_buffering_line()
+    {
+        var (status, clock, shown) = Create();
+        status.OnBufferingStarted();
+        clock.Advance(TimeSpan.FromSeconds(0.9));
+        status.Reset();
+        clock.Advance(Second * 5);
+        Assert.False(status.ShowBuffering);
+        Assert.DoesNotContain(true, shown);
+    }
+
+    [Fact]
     public void Nothing_happens_after_dispose()
     {
         var (status, clock, shown) = Create();

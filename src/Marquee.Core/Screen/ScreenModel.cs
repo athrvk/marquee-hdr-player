@@ -1,0 +1,251 @@
+namespace Marquee.Core.Screen;
+
+public enum Card { None, Paused, Finished, Error }
+
+/// <param name="Retrying">
+/// A Retry is reopening the media: the error card stays with <see cref="ScreenModel.ReconnectingLine"/> as its line and its
+/// Retry disabled (Close stays live), until the new media attaches or fails.
+/// </param>
+public sealed record ScreenState(
+    Card Card, bool Dim, bool BarVisible, bool CursorVisible, bool BufferingLine, string? Notice, string? ErrorMessage,
+    bool Retrying = false);
+
+public enum TapResult { None, TogglePlay, ClosePanel }
+
+public sealed record DoubleTapResult(bool ToggleFullscreen, bool UndoPlayToggle);
+
+/// <summary>
+/// What the playback screen shows, derived from a handful of inputs: the card (Error &gt; Finished &gt; Paused &gt; None), the
+/// dim, the bottom bar, the cursor, the buffering line and a short-lived notice. Pure logic with no UI types.
+/// <para>
+/// Thread-safe like <see cref="Playback.PlaybackStatus"/>: one lock, timers from the injected clock, and a per-timer epoch so
+/// a stale callback does nothing. <see cref="Changed"/> is raised on the calling thread (or the timer's), outside the lock,
+/// only when <see cref="State"/> actually changed; handlers must be quick and marshal to the UI themselves.
+/// </para>
+/// </summary>
+public sealed class ScreenModel(TimeProvider clock) : IDisposable
+{
+    public static readonly TimeSpan IdleHide = TimeSpan.FromSeconds(2);
+    public static readonly TimeSpan NoticeLife = TimeSpan.FromSeconds(1.5);
+    public static readonly TimeSpan PlayerErrorDelay = TimeSpan.FromSeconds(1);
+
+    /// <summary>The error card's line while a Retry reopens the media (never the buffering line: that is for real starvation).</summary>
+    public const string ReconnectingLine = "Reconnecting…";
+
+    private readonly object _gate = new();
+    private bool _paused, _started, _userPaused, _buffering, _ended;
+    private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying;
+    private string? _notice, _error, _pendingPlayerError;
+    private ITimer? _idleTimer, _noticeTimer, _errorTimer;
+    private int _idleEpoch, _noticeEpoch, _errorEpoch;
+
+    public ScreenState State { get { lock (_gate) return Compute(); } }
+
+    public event Action? Changed;
+
+    /// <summary>
+    /// The player reports Paused (true) or any other state (false). Opening passes through Paused before the first Playing:
+    /// until <see cref="OnPlaying"/> or <see cref="UserPaused"/>, that is not shown as a pause.
+    /// </summary>
+    public void SetPaused(bool paused) => Update(() => _paused = paused);
+
+    public void SetBufferingLine(bool show) => Update(() => _buffering = show);
+
+    public void OnEnded() => Update(() => _ended = true);
+
+    /// <summary>Playback is Playing: the opening is over (a Paused from now on is a pause), and Watch again's card clears.</summary>
+    public void OnPlaying() => Update(() =>
+    {
+        _ended = false;
+        _started = true;
+    });
+
+    /// <summary>
+    /// The user asked for a pause (Space or a click). Before the first Playing it makes the Paused state count, so a pause
+    /// during a slow opening shows the paused card instead of a screen that looks frozen. Call it before pausing the player.
+    /// </summary>
+    public void UserPaused() => Update(() => _userPaused = true);
+
+    /// <summary>
+    /// The source failed for good: shown at once, and replaces a pending player error. It also ends a Retry's reconnecting
+    /// state: the new error shows with Retry enabled.
+    /// </summary>
+    public void OnSourceError(string message) => Update(() =>
+    {
+        CancelError();
+        _error = message;
+        _retrying = false;
+    });
+
+    /// <summary>
+    /// Media Foundation reported a failure. Shown after <see cref="PlayerErrorDelay"/> so a source error, which usually
+    /// follows within moments with a better message, replaces it. Ignored while an error is already showing or pending.
+    /// </summary>
+    public void OnPlayerError(string message) => Update(() =>
+    {
+        if (_error is not null || _pendingPlayerError is not null) return;
+        _pendingPlayerError = message;
+        int epoch = ++_errorEpoch;
+        _errorTimer = clock.CreateTimer(_ => OnPlayerErrorDelayElapsed(epoch), null, PlayerErrorDelay, Timeout.InfiniteTimeSpan);
+    });
+
+    /// <summary>Drops the shown error and any pending player error.</summary>
+    public void ClearError() => Update(() =>
+    {
+        CancelError();
+        _error = null;
+    });
+
+    /// <summary>
+    /// A Retry is reopening the media (true): the shown error and any pending player error go, and the error card stays with
+    /// <see cref="ReconnectingLine"/> and its Retry disabled, however long the open takes (no timer). False when the new media
+    /// has attached: the card goes, unless an error came first. It never touches an error: one that arrived (it ends the
+    /// reconnecting state itself) stays.
+    /// </summary>
+    public void Retrying(bool retrying) => Update(() =>
+    {
+        if (retrying)
+        {
+            CancelError();
+            _error = null;
+        }
+        _retrying = retrying;
+    });
+
+    /// <summary>
+    /// A new item is opening on the player (Retry): its opening passes through Paused before the first Playing again, which
+    /// is no pause, so the opening rule starts afresh (as for the first item). The Finished state goes too.
+    /// </summary>
+    public void Reopening() => Update(() =>
+    {
+        _started = false;
+        _userPaused = false;
+        _ended = false;
+    });
+
+    public void PointerMoved() => Update(() =>
+    {
+        _pointerActive = true;
+        Restart(ref _idleTimer, ref _idleEpoch, IdleHide, OnIdleElapsed);
+    });
+
+    public void SetPointerOverBar(bool over) => Update(() => _overBar = over);
+
+    public void SetPanelOpen(bool open) => Update(() => _panelOpen = open);
+
+    public void ShowNotice(string text) => Update(() =>
+    {
+        _notice = text;
+        Restart(ref _noticeTimer, ref _noticeEpoch, NoticeLife, OnNoticeElapsed);
+    });
+
+    /// <summary>A single click. A double-click may still undo a toggle (see <see cref="DoubleTap"/>).</summary>
+    public TapResult Tap()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return TapResult.None;
+            TapResult result;
+            if (_panelOpen) result = TapResult.ClosePanel;
+            else if (Compute().Card is Card.Finished or Card.Error) result = TapResult.None;
+            else result = TapResult.TogglePlay;
+            _lastTapToggled = result == TapResult.TogglePlay;
+            return result;
+        }
+    }
+
+    /// <summary>A double click: always toggles fullscreen, and undoes the play toggle its first click made, once.</summary>
+    public DoubleTapResult DoubleTap()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return new DoubleTapResult(false, false);
+            bool undo = _lastTapToggled;
+            _lastTapToggled = false;
+            return new DoubleTapResult(true, undo);
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+            _idleEpoch++;
+            _noticeEpoch++;
+            _errorEpoch++;
+            _idleTimer?.Dispose();
+            _noticeTimer?.Dispose();
+            _errorTimer?.Dispose();
+            _idleTimer = _noticeTimer = _errorTimer = null;
+        }
+    }
+
+    private ScreenState Compute()
+    {
+        // Opening passes through Paused before the first Playing: that is a pause only when the user asked for one.
+        bool paused = _paused && (_started || _userPaused);
+        Card card = _error is not null || _retrying ? Card.Error
+            : _ended ? Card.Finished
+            : paused ? Card.Paused
+            : Card.None;
+        bool bar = (_pointerActive || paused || _overBar || _panelOpen) && card is not (Card.Finished or Card.Error);
+        // The cursor shows wherever there is something to click: the cards' buttons, the open panel, the bar under the pointer.
+        bool cursor = _pointerActive || card != Card.None || _panelOpen || _overBar;
+        return new ScreenState(card, card != Card.None, bar, cursor, _buffering && card == Card.None, _notice,
+            _retrying ? ReconnectingLine : _error, _retrying);
+    }
+
+    private void Update(Action apply)
+    {
+        bool changed;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            var before = Compute();
+            apply();
+            changed = before != Compute();
+        }
+        if (changed) Changed?.Invoke();
+    }
+
+    private void Restart(ref ITimer? timer, ref int epoch, TimeSpan due, Action<int> onElapsed)
+    {
+        timer?.Dispose();
+        int mine = ++epoch;
+        timer = clock.CreateTimer(_ => onElapsed(mine), null, due, Timeout.InfiniteTimeSpan);
+    }
+
+    private void CancelError()
+    {
+        _errorEpoch++;
+        _errorTimer?.Dispose();
+        _errorTimer = null;
+        _pendingPlayerError = null;
+    }
+
+    private void OnIdleElapsed(int epoch) => Fire(() => epoch == _idleEpoch, () => _pointerActive = false);
+
+    private void OnNoticeElapsed(int epoch) => Fire(() => epoch == _noticeEpoch, () => _notice = null);
+
+    private void OnPlayerErrorDelayElapsed(int epoch) =>
+        Fire(() => epoch == _errorEpoch && _pendingPlayerError is not null, () =>
+        {
+            _error = _pendingPlayerError;
+            _pendingPlayerError = null;
+            _retrying = false;
+        });
+
+    private void Fire(Func<bool> current, Action apply)
+    {
+        bool changed;
+        lock (_gate)
+        {
+            if (_disposed || !current()) return;
+            var before = Compute();
+            apply();
+            changed = before != Compute();
+        }
+        if (changed) Changed?.Invoke();
+    }
+}

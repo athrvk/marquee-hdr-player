@@ -39,7 +39,8 @@ namespace Marquee.Core.Playback;
 /// the pump thread, and a read stuck behind a network stall is interrupted) and reports the actual start, the
 /// keyframe the video starts from. A sample from before a seek is never served, also not to a request that was
 /// pending across it: samples carry their pump generation, checked under <c>_serveGate</c>, the lock the seek's
-/// generation bump is taken under.
+/// generation bump is taken under. A seek still waiting for its start can be retargeted (<see cref="TryRetargetSeek"/>,
+/// M4): the same deferral then reports the new target's start, under the new generation.
 /// </para>
 /// <para>
 /// Threading: only the pump thread calls the demuxer and decoders. <see cref="Open"/> reads the container header
@@ -72,6 +73,11 @@ public sealed class MarqueeSource : IDisposable
     private Action<ServedSample>? _sampleServed;
     private Action<TimeSpan>? _startReported;
     private readonly bool _canSeek;
+
+    // False until the first demuxer seek has returned, for a container that reads its index then (Matroska's Cues at the
+    // tail): interrupting that seek can lose the index for the session, so no retarget interrupts it. Written once, false
+    // to true, on the pump thread; read anywhere.
+    private volatile bool _indexReady;
     private readonly TimeSpan _duration;
 
     // Pairs the pump generation check with serving a sample, and a seek's generation bump with it (see the class notes).
@@ -80,6 +86,22 @@ public sealed class MarqueeSource : IDisposable
     // Completes when the latest seek's start was reported: samples of the new generation wait for it, so none is
     // served before Media Foundation has the start position. Guarded by _serveGate.
     private Task _startReportedTask = Task.CompletedTask;
+
+    /// <summary>
+    /// A seek whose Starting deferral is open: the target (in the streams' timestamps) and pump generation its report uses,
+    /// which <see cref="TryRetargetSeek"/> moves, and whether its start has been taken for the report. All fields are
+    /// guarded by <c>_serveGate</c>.
+    /// </summary>
+    private sealed class OpenSeek(TimeSpan target, int generation, bool switches)
+    {
+        public TimeSpan Target = target;
+        public int Generation = generation;
+        public readonly bool Switches = switches; // a switch's seek (Starting #2): never retargeted
+        public bool Reported;
+    }
+
+    // The latest seek whose Starting deferral is open, until its start is taken for the report. Guarded by _serveGate.
+    private OpenSeek? _openSeek;
     private readonly IReadOnlyList<string> _openNotes;
     private readonly object _logGate = new();
     private Action<string>? _log;
@@ -208,6 +230,7 @@ public sealed class MarqueeSource : IDisposable
 
         _duration = demuxer.Duration;
         _canSeek = CanSeekWith(source, demuxer);
+        _indexReady = !demuxer.LoadsIndexOnFirstSeek;
         Mss = new MediaStreamSource(descriptors[0])
         {
             CanSeek = _canSeek,
@@ -236,6 +259,7 @@ public sealed class MarqueeSource : IDisposable
                 ? target =>
                 {
                     demuxer.Seek(target);
+                    _indexReady = true; // the index (if this seek had to read it) is loaded: a retarget may interrupt now
                     _pumpAudio?.Option.Pcm?.Flush(); // the track the lane plays now (after a swap, the new one)
                     foreach (var decoder in _subtitleDecoders) decoder.Flush();
                     videoDts?.Reset();
@@ -343,9 +367,9 @@ public sealed class MarqueeSource : IDisposable
 
     /// <summary>
     /// Raised once per real seek (never for the initial start or a resume), right after the actual start was reported to
-    /// Media Foundation, with the requested target (clamped to [0, Duration - 1 s]) and the actual start, both on
-    /// Media Foundation's 0-based timeline. Raised on a background thread; handlers must be quick, and exceptions they
-    /// throw are swallowed.
+    /// Media Foundation, with the requested target (clamped to [0, Duration - 1 s]; after a <see cref="TryRetargetSeek"/>,
+    /// the retargeted one) and the actual start, both on Media Foundation's 0-based timeline. Raised on a background
+    /// thread; handlers must be quick, and exceptions they throw are swallowed.
     /// </summary>
     public event Action<TimeSpan, TimeSpan>? SeekLanded
     {
@@ -356,8 +380,9 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>
     /// Raised instead of <see cref="SeekLanded"/> when a seek's Starting request failed: its start was never reported (the
     /// deferral is completed anyway, so Media Foundation goes on from the requested position). Raised at most once per seek,
-    /// with the requested position on Media Foundation's timeline, on a Media Foundation or background thread; handlers must
-    /// be quick, and exceptions they throw are swallowed. Every real seek raises exactly one of SeekLanded and SeekFailed.
+    /// with the requested position on Media Foundation's timeline (after a <see cref="TryRetargetSeek"/>, the retargeted
+    /// one), on a Media Foundation or background thread; handlers must be quick, and exceptions they throw are swallowed.
+    /// Every real seek raises exactly one of SeekLanded and SeekFailed.
     /// </summary>
     public event Action<TimeSpan>? SeekFailed
     {
@@ -459,6 +484,9 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>Test hook: see <see cref="PacketPump.IsIdle"/>.</summary>
     internal bool IsPumpIdle => _pump.IsIdle;
 
+    /// <summary>Test hook: the pump's generation (see <see cref="PacketPump.Generation"/>).</summary>
+    internal int PumpGeneration => _pump.Generation;
+
     /// <summary>Test hook: the samples the pump has queued for a played stream (video, or the live audio track) and not yet handed out.</summary>
     internal int QueuedSamples(int streamIndex) =>
         _pump.QueuedCount(streamIndex != Video?.Index && streamIndex == Audio?.Index ? _audioLaneKey : streamIndex);
@@ -523,13 +551,23 @@ public sealed class MarqueeSource : IDisposable
         Open(source, env, audio => new PcmDecoder(audio));
 
     /// <summary>
-    /// <see cref="Open(IByteSource, PlaybackEnvironment)"/> with the PCM decoder factory and the pump's overflow budget
+    /// <see cref="Open(IByteSource, PlaybackEnvironment)"/> with a carried audio choice (Retry): the audio stream
+    /// <paramref name="preferredAudioStream"/> goes first among the playable tracks, so it is <see cref="SelectedAudio"/>
+    /// (the first descriptor, which Media Foundation selects). When it isn't playable (missing, not audio, or its decoder
+    /// can't open), the tracks rank as before.
+    /// </summary>
+    public static MarqueeSource Open(IByteSource source, PlaybackEnvironment env, int? preferredAudioStream) =>
+        Open(source, env, audio => new PcmDecoder(audio), preferredAudioStream: preferredAudioStream);
+
+    /// <summary>
+    /// <see cref="Open(IByteSource, PlaybackEnvironment, int?)"/> with the PCM decoder factory and the pump's overflow budget
     /// and ceiling replaceable, for tests (a small clip needs a small budget to reproduce what 64 MB does to a large one).
     /// </summary>
     internal static MarqueeSource Open(
         IByteSource source, PlaybackEnvironment env, Func<StreamInfo, PcmDecoder> createPcmDecoder,
         long overflowLimitBytes = PacketPump.DefaultOverflowLimitBytes,
-        long overflowCeilingBytes = PacketPump.DefaultOverflowCeilingBytes)
+        long overflowCeilingBytes = PacketPump.DefaultOverflowCeilingBytes,
+        int? preferredAudioStream = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(env);
@@ -556,7 +594,12 @@ public sealed class MarqueeSource : IDisposable
             var notes = new List<string>();
             var playable = new List<AudioOption>();
             (StreamInfo Stream, Exception Error)? topFailure = null;
-            foreach (var track in TrackRanking.RankAudio(catalog.Audio, env.PreferredLanguage))
+            var ranked = TrackRanking.RankAudio(catalog.Audio, env.PreferredLanguage);
+            // A carried choice (Retry) goes first; the rest keep their ranked order. If it can't be played, the loop
+            // leaves it out and the ranked order decides, as without it.
+            if (preferredAudioStream is { } preferred && ranked.FirstOrDefault(a => a.StreamIndex == preferred) is { } carried)
+                ranked = [carried, .. ranked.Where(a => a.StreamIndex != preferred)];
+            foreach (var track in ranked)
             {
                 if (!canSeek && playable.Count > 0) break;
                 var stream = streams.First(s => s.Index == track.StreamIndex);
@@ -586,6 +629,9 @@ public sealed class MarqueeSource : IDisposable
                         $"Audio codec '{failure.Stream.CodecName}' can't be decoded and there is no video: {failure.Error.Message}");
                 notes.Add("no audio stream can be decoded, playing video only");
             }
+            if (playable.Count > 0)
+                notes.Add("audio routes: " + string.Join(", ", playable.Select(o =>
+                    $"stream {o.Stream.Index} ({o.Stream.CodecName}) {(o.Pcm is null ? "compressed" : "PCM")}")));
 
             // Every text subtitle track gets its decoder now (this thread; the pump thread owns them from then on). A track
             // whose decoder can't open is left out.
@@ -918,7 +964,7 @@ public sealed class MarqueeSource : IDisposable
             AdjustWaiting(+1);
             waiting = true;
             Task<TimeSpan> seek;
-            int generation;
+            OpenSeek open;
             AudioEntry? switching;
             lock (_serveGate)
             {
@@ -931,11 +977,12 @@ public sealed class MarqueeSource : IDisposable
                 // From the generation bump on nothing older is served, and the new generation waits for `reported`.
                 _startReportedTask = reported.Task;
                 seek = _pump.SeekAsync(target);
-                generation = _pump.Generation;
+                // Only once the seek is under way: TryRetargetSeek may move it from now until its start is taken.
+                _openSeek = open = new OpenSeek(target, _pump.Generation, switches: switching is not null);
             }
             handedOff = true; // ReportStartAsync releases all three from here on
             CheckSelectedDescriptor(position, switching);
-            _ = ReportStartAsync(request, deferral, target, seek, reported, generation, switching?.Option.Track);
+            _ = ReportStartAsync(request, deferral, open, seek, reported, switching?.Option.Track);
         }
         catch (Exception ex)
         {
@@ -951,6 +998,70 @@ public sealed class MarqueeSource : IDisposable
         }
     }
 
+    /// <summary>
+    /// Moves the seek in flight to <paramref name="position"/> (Media Foundation's timeline, clamped like a Starting
+    /// request's) instead of letting it land on its old target first: for a scrub while a seek is stuck behind the
+    /// network. It succeeds only while a seek's Starting deferral is open, its start not yet taken for the report, and it
+    /// isn't a switch's seek (Starting #2), and then only if the pump can retarget it (<see cref="PacketPump.TryRetarget"/>:
+    /// its start still unknown, not a resume seek). It is also refused until the session's first demuxer seek has returned
+    /// on a container that reads its index then (Matroska, WebM: <see cref="MediaDemuxer.LoadsIndexOnFirstSeek"/>):
+    /// interrupting that seek could lose the index for the session. Then the same deferral reports the new target's start: Media Foundation
+    /// sees one Starting and one start, <see cref="SeekLanded"/> (or <see cref="SeekFailed"/>) carries the new target, and
+    /// nothing of the old target's generation is served. The starvation state is untouched (the deferral stays open
+    /// throughout). False changes nothing: the caller seeks anew once the seek in flight has landed. Callable from any
+    /// thread; never throws.
+    /// <para>
+    /// <paramref name="expectedFrom"/> is the target the caller believes is in flight (Media Foundation's timeline, clamped
+    /// like <paramref name="position"/>): the open seek is moved only when it is that seek. A seek the caller didn't issue
+    /// (a Retry's start, a Starting of Media Foundation's own) is refused, logged, and left alone, so a retarget never moves
+    /// a seek whose landing the caller isn't waiting for while its own seek still waits behind it.
+    /// </para>
+    /// </summary>
+    public bool TryRetargetSeek(TimeSpan position, TimeSpan expectedFrom)
+    {
+        if (!_canSeek || Volatile.Read(ref _disposed) != 0) return false;
+        if (!_indexReady)
+        {
+            RaiseLog("a retarget was refused: the first seek is still reading the container's index");
+            return false;
+        }
+        var target = ClampSeekTarget(position) + StartPosition; // in the streams' timestamps
+        var expected = ClampSeekTarget(expectedFrom) + StartPosition;
+        TimeSpan from;
+        bool retargeted = false, notTheCallers;
+        Exception? error = null;
+        lock (_serveGate)
+        {
+            if (_openSeek is not { Reported: false, Switches: false } open) return false;
+            from = open.Target;
+            notTheCallers = from != expected; // not the seek the caller issued: left alone (logged below, outside the lock)
+            if (!notTheCallers)
+            {
+                int before = _pump.Generation;
+                try
+                {
+                    // Under _serveGate, like a seek's generation bump: a request that sees the new generation sees the new target.
+                    retargeted = _pump.TryRetarget(target);
+                }
+                catch (Exception ex)
+                {
+                    // Only the source's interrupt can throw, after the pending seek was replaced: the report must follow it.
+                    error = ex;
+                    retargeted = _pump.Generation != before;
+                }
+                if (retargeted)
+                {
+                    open.Target = target;
+                    open.Generation = _pump.Generation;
+                }
+            }
+        }
+        if (notTheCallers) RaiseLog($"a retarget to {target} was refused: the open seek is to {from}, not the expected {expected}");
+        if (error is not null) RaiseLog($"retargeting the seek to {from}: {error.GetType().Name}: {error.Message}");
+        if (retargeted) RaiseLog($"seek to {from} retargeted to {target}");
+        return retargeted;
+    }
+
     /// <summary>Clamps a requested position (Media Foundation's timeline) to [0, Duration − 1 s].</summary>
     internal TimeSpan ClampSeekTarget(TimeSpan requested)
     {
@@ -959,15 +1070,21 @@ public sealed class MarqueeSource : IDisposable
         return requested < TimeSpan.Zero ? TimeSpan.Zero : requested > last ? last : requested;
     }
 
-    /// <summary>Waits for the pump's actual start and reports it; never throws (it runs unobserved).</summary>
+    /// <summary>
+    /// Waits for the pump's actual start and reports it, for the seek's latest target and generation (a retarget moves them:
+    /// <see cref="TryRetargetSeek"/>); never throws (it runs unobserved).
+    /// </summary>
     private async Task ReportStartAsync(
-        MediaStreamSourceStartingRequest request, MediaStreamSourceStartingRequestDeferral deferral, TimeSpan target,
-        Task<TimeSpan> seek, TaskCompletionSource reported, int generation, AudioTrack? switchedTo)
+        MediaStreamSourceStartingRequest request, MediaStreamSourceStartingRequestDeferral deferral, OpenSeek open,
+        Task<TimeSpan> seek, TaskCompletionSource reported, AudioTrack? switchedTo)
     {
         bool landed = false;
+        TimeSpan target = default;
         try
         {
             var actual = await seek.ConfigureAwait(false); // never faults (PacketPump.SeekAsync)
+            // The task has the start of the seek's latest target: a retarget that came too late found no start waiting.
+            (target, int generation) = TakeOpenSeek(open);
             var onTimeline = actual - StartPosition;
             request.SetActualStartPosition(onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
             RaiseLog(switchedTo is null
@@ -984,11 +1101,25 @@ public sealed class MarqueeSource : IDisposable
         }
         finally
         {
+            (target, _) = TakeOpenSeek(open); // already taken, unless the wait itself failed
             reported.TrySetResult();
             AdjustWaiting(-1);
             try { deferral.Complete(); } catch { /* the source was closed meanwhile */ }
             if (!landed) RaiseSeekFailed(target - StartPosition);
             if (switchedTo is not null) RaiseAudioSwitched(switchedTo); // the lane was swapped either way
+        }
+    }
+
+    /// <summary>
+    /// Takes an open seek's target and generation for its report, and closes it to <see cref="TryRetargetSeek"/>. Idempotent.
+    /// </summary>
+    private (TimeSpan Target, int Generation) TakeOpenSeek(OpenSeek open)
+    {
+        lock (_serveGate)
+        {
+            open.Reported = true;
+            if (ReferenceEquals(_openSeek, open)) _openSeek = null;
+            return (open.Target, open.Generation);
         }
     }
 

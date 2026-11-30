@@ -1,18 +1,14 @@
 using System.Diagnostics;
-using System.Globalization;
 using Marquee.Core;
 using Marquee.Core.Demux;
 using Marquee.Core.Display;
-using Marquee.Core.IO;
 using Marquee.Core.Playback;
-using Marquee.Core.Subtitles;
+using Marquee.Core.Screen;
 using Marquee.Core.Tracks;
-using Marquee.Core.Video;
 using Microsoft.Graphics.Display;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
-using Windows.Media.Core;
 using Windows.Media.Playback;
 using AudioTrack = Marquee.Core.Tracks.AudioTrack;
 
@@ -25,21 +21,32 @@ public sealed partial class MainWindow : Window
     readonly IHdrDisplay _display;
     readonly HdrSession _hdr;
     readonly IntPtr _hwnd;
-    MarqueeSource? _source;
+    // The per-source part (source, item, cue tracks, router, selection, subscriptions); set on the UI thread once opened,
+    // and replaced by Retry. Read from other threads only to tell whether a callback's pipeline is still the current one.
+    volatile MediaPipeline? _pipeline;
+    // Retry (M4): where it starts, the track choice it carries, whether an open is under way (UI thread), and its new item's
+    // start until that item has opened (read at MediaOpened). The player is hooked (and auto-HDR prepared) once only.
+    readonly RetryPoint _retryPoint = new();
+    TrackCarry? _carry;
+    bool _opening, _playerHooked;
+    volatile PendingStart? _pendingStart;
+    // The pipeline whose item is on the player (set just before the item is), so Media Foundation's failures are tied to it.
+    volatile MediaPipeline? _onPlayer;
     OverlayCheck? _overlayCheck;
     SeekTest? _seekTest;
+    VolumeCheck? _volumeCheck;
     readonly PlaybackStatus _status = new(TimeProvider.System);
-    StatusOverlay? _statusOverlay;
+    readonly StatusOverlay _statusOverlay;
+    // The screen (M4): one model, rendered by the view on the UI thread. Errors reach the screen only through it.
+    readonly ScreenModel _screen = new(TimeProvider.System);
+    readonly ScreenView _view;
+    readonly VolumeKeys _volume;
+    PlaybackEnvironment? _env;
     readonly SubtitleOverlay _subtitleOverlay;
     readonly TrackPanel _panel;
     // Set (on the UI thread) the first time playback is Playing: audio picks are taken only from then on.
     bool _playedOnce;
-    // Subtitles (M3). The router and the selection live on the UI thread; the cue handler runs on the pump thread.
-    MediaPlaybackItem? _item;
-    CueRouter? _cueRouter;
-    TrackSelection? _selection;
-    Action<SubtitleCue>? _cueHandler;
-    int _cueCount;
+    readonly AudioCycle _audioCycle = new();
     readonly SkipCoalescer _skips = new(TimeProvider.System, msg => AppLog.Warn($"skip: {msg}"));
     readonly Microsoft.UI.Dispatching.DispatcherQueue _ui;
     DisplayTarget? _hdrTarget;
@@ -55,19 +62,57 @@ public sealed partial class MainWindow : Window
         _hdr = hdr;
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         Title = "Marquee";
+        SetWindowIcon();
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1600, 900));
         Player.SetMediaPlayer(_player);
-        _statusOverlay = new StatusOverlay(Root, _status, DispatcherQueue, ShowError);
-        // Constructed after the status overlay and before the panel: its element sits between them in z-order.
-        _subtitleOverlay = new SubtitleOverlay(Root, DispatcherQueue);
+        // The screen's views come first (the card's dim goes directly above the picture), then the panel above them all. In
+        // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
+        // A launch-argument error has nothing to reopen: its error card has no Retry.
+        _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
+            canRetry: launch is not null);
+        _subtitleOverlay = _view.Subtitles;
+        _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowError);
         _panel = new TrackPanel(Root);
         _panel.Picked += OnPanelPicked;
         _skips.AudioSwitchEnded += OnAudioSwitchHoldEnded;
-        Player.Tapped += (_, _) => ClosePanel("a click outside it");
+        _volume = new VolumeKeys(new PlayerVolume(_player));
+        _view.PanelButtonClicked += () => TogglePanel("the bar's button");
+        _view.FullscreenButtonClicked += () =>
+        {
+            AppLog.Info("full screen: the bar's button");
+            ToggleFullscreen();
+        };
+        _view.ChipClicked += chip => OpenPanel($"the {chip.Text} chip");
+        _view.WatchAgainClicked += () => WatchAgain("the card's button");
+        _view.RetryClicked += () => Retry("the card's button");
+        _view.ScrubCommitted += target =>
+        {
+            if (PlaybackReady) SeekTo(target, "scrub");
+        };
+        _view.CloseClicked += () =>
+        {
+            AppLog.Info("card: Close");
+            Close();
+        };
+        _view.ErrorShown += message =>
+        {
+            Title = $"Marquee: {message}";
+            AppLog.Info($"error card: {message}");
+        };
+        // The video layer takes the clicks on the picture and on the letterbox (the player inside it is scaled in a window).
+        VideoHost.Tapped += OnPlayerTapped;
+        VideoHost.DoubleTapped += OnPlayerDoubleTapped;
+        // The player has the monitor's size; the window's size only changes how it is scaled (SizeVideoToMonitor, PlaceVideo).
+        VideoHost.SizeChanged += (_, _) => PlaceVideo();
+        Root.Loaded += (_, _) =>
+        {
+            Root.XamlRoot.Changed += (_, _) => SizeVideoToMonitor(); // a scale change (and every resize: then a no-op)
+            SizeVideoToMonitor();
+        };
+        _player.PlaybackSession.NaturalVideoSizeChanged += (_, _) => _ui.TryEnqueue(PlaceVideo);
         // Changed can be raised under the source's starvation lock (on a Media Foundation thread): the file write is queued
         // to the UI thread, with the time it happened.
         _status.Changed += () => LogLater($"buffering line: {(_status.ShowBuffering ? "shown" : "hidden")}");
-        Player.DoubleTapped += (_, _) => ToggleFullscreen();
         Closed += OnClosed;
         AppWindow.Changed += OnAppWindowChanged;
         ToggleFullscreen();
@@ -76,55 +121,305 @@ public sealed partial class MainWindow : Window
         else _ = StartAsync();
     }
 
+    /// <summary>
+    /// The bar's times: a pending seek's target (queued, else in flight; else a Retry's start until its item has opened) or
+    /// the position, and the duration.
+    /// </summary>
+    (TimeSpan Position, TimeSpan Duration)? ShownTimes()
+    {
+        if (_closed || _pipeline is null) return null;
+        try
+        {
+            var session = _player.PlaybackSession;
+            return (_skips.Queued ?? _skips.InFlight ?? _pendingStart?.Start ?? session.Position, session.NaturalDuration);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"bar: reading the position failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>The paused card's chips for the current selection.</summary>
+    IReadOnlyList<Chip> PausedChips() =>
+        _pipeline is { } p && _env is { } env
+            ? CardModel.Chips(p.Source.Video, env.DolbyVisionInstalled, p.Selection.Audio, p.Selection.Subtitle)
+            : [];
+
+    /// <summary>The title bar and taskbar icon, from the copy next to the exe (the exe's own icon is set at build time).</summary>
+    void SetWindowIcon()
+    {
+        var icon = Path.Combine(AppContext.BaseDirectory, "Assets", "Marquee.ico");
+        try { AppWindow.SetIcon(icon); }
+        catch (Exception ex) { AppLog.Warn($"window icon not set: {ex.Message}"); }
+    }
+
+    // ---- Keys and clicks (design "Other keys and mouse"). Playback keys are no-ops before the media opens and after
+    // teardown has started; F, Esc and double-click (full screen) work from the start, so a slow or failed open never traps
+    // the user in full screen. ----
+
+    bool PlaybackReady => !_closed && _pipeline is not null;
+
+    /// <summary>Esc: closes the panel, else leaves full screen, else nothing.</summary>
     void OnEscape(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
         e.Handled = true;
+        if (_closed) return;
         if (_panel.IsOpen) ClosePanel("Esc");
-        else ToggleFullscreen();
+        else if (AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen)
+        {
+            AppLog.Info("key: esc -> leave full screen");
+            ToggleFullscreen();
+        }
+    }
+
+    /// <summary>F: toggles full screen.</summary>
+    void OnFullscreenKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        e.Handled = true;
+        if (_closed) return;
+        AppLog.Info("key: f -> toggle full screen");
+        ToggleFullscreen();
     }
 
     /// <summary>
-    /// Space: pause while Playing, Buffering or Opening, otherwise play (Paused, None, after the end). It is the same
-    /// <c>Play()</c> Windows' media controls end in, so a paused audio pick applies on it. Ignored (handled) before the media
-    /// has opened and after teardown has started; it works with the panel open and leaves the panel alone.
+    /// Space: Retry while the error card shows (also when the open failed, so nothing is playing; nothing while a Retry is
+    /// reconnecting); Watch again while the Finished card shows; otherwise pause/play (<see cref="TogglePlay"/>). It works
+    /// with the panel open and leaves the panel alone.
     /// </summary>
     void OnPlayPause(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
         e.Handled = true;
-        if (_closed || _source is null || _item is null) return;
+        if (_closed) return;
+        var state = _screen.State;
+        if (state.Card == Card.Error)
+        {
+            if (!state.Retrying) Retry("space");
+            return;
+        }
+        if (!PlaybackReady) return;
+        if (_screen.State.Card == Card.Finished) WatchAgain("space");
+        else TogglePlay("space");
+    }
+
+    /// <summary>
+    /// Pause while Playing, Buffering or Opening, otherwise play (Paused, None, after the end). It is the same <c>Play()</c>
+    /// Windows' media controls end in, so a paused audio pick applies on it. A no-op before the media has opened.
+    /// </summary>
+    void TogglePlay(string why)
+    {
+        if (!PlaybackReady) return;
         try
         {
             switch (_player.PlaybackSession.PlaybackState)
             {
                 case MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening:
-                    AppLog.Info("key: space -> pause");
+                    AppLog.Info($"{why} -> pause");
+                    _screen.UserPaused(); // first: a pause during the opening shows the paused card too
                     _player.Pause();
                     break;
                 default:
-                    AppLog.Info("key: space -> play");
+                    AppLog.Info($"{why} -> play");
                     _player.Play();
                     break;
             }
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"key: space failed: {ex.Message}");
+            AppLog.Warn($"{why}: pause/play failed: {ex.Message}");
         }
     }
 
-    void OnSkipBack(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(-SkipCoalescer.Step, e);
+    /// <summary>
+    /// A click on the picture (the bar, its button, the cards and the panel take their own clicks): the model decides. A click
+    /// while the panel is open only closes it; on the Finished and error cards it does nothing.
+    /// </summary>
+    void OnPlayerTapped(object sender, TappedRoutedEventArgs e)
+    {
+        if (_closed) return;
+        switch (_screen.Tap())
+        {
+            case TapResult.TogglePlay: TogglePlay("click"); break;
+            case TapResult.ClosePanel: ClosePanel("a click outside it"); break;
+        }
+    }
 
-    void OnSkipForward(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(SkipCoalescer.Step, e);
+    /// <summary>A double-click: full screen, and the play toggle its first click made is undone (so it doesn't pause).</summary>
+    void OnPlayerDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if (_closed) return;
+        var result = _screen.DoubleTap();
+        if (result.ToggleFullscreen)
+        {
+            AppLog.Info("double-click -> toggle full screen");
+            ToggleFullscreen();
+        }
+        if (result.UndoPlayToggle) TogglePlay("double-click undoes the click");
+    }
+
+    /// <summary>M: mutes and unmutes, with a notice ("Muted", or the volume).</summary>
+    void OnMuteKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        e.Handled = true;
+        if (!PlaybackReady) return;
+        try
+        {
+            var notice = _volume.ToggleMute();
+            AppLog.Info($"key: m -> {notice}");
+            _screen.ShowNotice(notice);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"key: m failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>↑ / ↓: move in the panel while it is open, else volume ±5% on the curve (unmutes, with a notice).</summary>
+    void OnUpKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => UpDown(e, -1, +1);
+
+    void OnDownKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => UpDown(e, +1, -1);
+
+    void UpDown(KeyboardAcceleratorInvokedEventArgs e, int panelMove, int volumeStep)
+    {
+        e.Handled = true;
+        if (_closed) return;
+        if (_panel.IsOpen)
+        {
+            PanelKey(() => _panel.Move(panelMove));
+            return;
+        }
+        if (!PlaybackReady) return;
+        try
+        {
+            var notice = _volume.Step(volumeStep);
+            AppLog.Info($"key: {(volumeStep > 0 ? "up" : "down")} -> {notice} (player volume {_player.Volume:0.000})");
+            _screen.ShowNotice(notice);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"key: volume failed: {ex.Message}");
+        }
+    }
 
     /// <summary>
-    /// ← / →: skip by 10 s, only when the source can seek. While a seek is in flight (it can sit behind a network stall)
+    /// Enter: picks in the open panel; else Retry while the error card shows (nothing while a Retry is reconnecting); else
+    /// Watch again while the Finished card shows; else it is left alone.
+    /// </summary>
+    void OnEnterKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        if (_closed) return;
+        var state = _screen.State;
+        if (_panel.IsOpen)
+        {
+            e.Handled = true;
+            PanelKey(_panel.PickFocused);
+        }
+        else if (state.Card == Card.Error)
+        {
+            e.Handled = true;
+            if (!state.Retrying) Retry("enter");
+        }
+        else if (PlaybackReady && _screen.State.Card == Card.Finished)
+        {
+            e.Handled = true;
+            WatchAgain("enter");
+        }
+    }
+
+    /// <summary>Watch again (the Finished card): a seek to 0 on the same source, then Play. The card stays until Playing.</summary>
+    void WatchAgain(string why)
+    {
+        if (!PlaybackReady) return;
+        AppLog.Info($"watch again ({why})");
+        SeekTo(TimeSpan.Zero, "watch again");
+        try { _player.Play(); }
+        catch (Exception ex) { AppLog.Warn($"watch again: play failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// The one absolute-seek path (scrubs and Watch again; UI thread), through the skip coalescer (<see cref="SkipCoalescer.Scrub"/>):
+    /// <list type="bullet">
+    /// <item>Idle: the position is set now (the seek is in flight).</item>
+    /// <item>A seek in flight (a skip, or an earlier scrub, maybe stalled behind the network): the target replaces any queued
+    /// skip, and the source is asked to move the open seek there (<see cref="MarqueeSource.TryRetargetSeek"/>), so it lands
+    /// once, on the newest target. Refused (its start was already taken, it is not open yet, Matroska's first seek is reading
+    /// its index), the target stays queued and is set when the seek in flight lands.</item>
+    /// <item>An audio switch: queued, and set once the switch is in effect.</item>
+    /// </list>
+    /// The target is clamped to [0, duration − 1 s] first, the source's own clamp, so the target the source reports at the
+    /// landing is exactly the coalescer's (its "already landed" match). With an unknown duration the coalescer takes no
+    /// scrub; Watch again then sets the position as before, untracked, when nothing is in flight or held.
+    /// </summary>
+    internal void SeekTo(TimeSpan target, string why)
+    {
+        if (_closed || _pipeline is not { Source: var source } || !source.Mss.CanSeek)
+        {
+            AppLog.Info($"{why}: seek to {Fmt(target)} ignored, the source can't seek");
+            return;
+        }
+        var session = _player.PlaybackSession;
+        try
+        {
+            var duration = session.NaturalDuration;
+            if (duration <= TimeSpan.Zero)
+            {
+                if (_skips.InFlight is null && _skips.Queued is null && !_skips.AudioSwitchInFlight)
+                {
+                    session.Position = target;
+                    AppLog.Info($"{why}: seek to {Fmt(target)} (unknown duration)");
+                }
+                else AppLog.Info($"{why}: seek to {Fmt(target)} ignored, unknown duration and a seek or an audio switch in flight");
+                return;
+            }
+            var last = duration - TimeSpan.FromSeconds(1);
+            if (last < TimeSpan.Zero) last = TimeSpan.Zero;
+            target = target < TimeSpan.Zero ? TimeSpan.Zero : target > last ? last : target;
+            switch (_skips.Scrub(target, duration))
+            {
+                case ScrubAction.SetNow:
+                    session.Position = target;
+                    AppLog.Info($"{why}: seek to {Fmt(target)}");
+                    break;
+                case ScrubAction.TryRetarget:
+                    // Only the seek the coalescer has in flight may move: the source refuses any other open seek.
+                    if (_skips.InFlight is { } flying && source.TryRetargetSeek(target, expectedFrom: flying))
+                    {
+                        _skips.OnRetargeted(target);
+                        AppLog.Info($"{why}: seek to {Fmt(target)}, the seek in flight was retargeted");
+                    }
+                    else
+                        AppLog.Info($"{why}: seek to {Fmt(target)} queued: the seek in flight could not be retargeted, it follows the landing");
+                    break;
+                case ScrubAction.Queued:
+                    AppLog.Info($"{why}: seek to {Fmt(target)} queued behind the audio switch");
+                    break;
+                default:
+                    AppLog.Info($"{why}: seek to {Fmt(target)}: already the seek in flight");
+                    break;
+            }
+            RefreshPanel(); // a scrub with the panel open: its audio rows are disabled while the seek is in flight
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"{why}: seek to {Fmt(target)} failed: {ex.Message}");
+            _skips.Release("setting the position failed");
+            _ui.TryEnqueue(AfterSeekIdle); // idle again: a queued A press goes now
+        }
+    }
+
+    void OnSkipBack(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(-SkipCoalescer.BackStep, e);
+
+    void OnSkipForward(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => Skip(SkipCoalescer.ForwardStep, e);
+
+    /// <summary>
+    /// ← / →: back 5 s, forward 10 s (owner ruling 4), only when the source can seek. While a seek is in flight (it can sit behind a network stall)
     /// a press only moves the queued target (SkipCoalescer); the queued seek is set when the in-flight one lands.
     /// </summary>
     void Skip(TimeSpan delta, KeyboardAcceleratorInvokedEventArgs e)
     {
         e.Handled = true;
         if (_panel.IsOpen) return; // the panel swallows ← / →
-        if (_closed || _source is not { Mss.CanSeek: true }) return;
+        if (_closed || _pipeline is not { Source.Mss.CanSeek: true }) return;
         try
         {
             var session = _player.PlaybackSession;
@@ -142,29 +437,49 @@ public sealed partial class MainWindow : Window
         {
             AppLog.Warn($"skip failed: {ex.Message}");
             _skips.Release("setting the position failed");
+            _ui.TryEnqueue(AfterSeekIdle); // idle again: a queued A press goes now
         }
     }
 
     /// <summary>
-    /// A seek landed (on the source's thread), a skip's or one of an audio switch's own seeks:
+    /// A seek landed (on the source's thread), a skip's, one of an audio switch's own seeks, or a Retry's start:
     /// <list type="bullet">
+    /// <item>A Retry's start is no longer pending (<see cref="RetryPoint.StartLanded"/>).</item>
     /// <item>The current subtitle cues are cleared on the UI thread, so no stale line stays on screen; Media Foundation
     /// re-enters the cues active at the new start. The clear is queued here, synchronously: the source raises SeekLanded
     /// before it completes the seek's deferral, so the clear is queued before Media Foundation can resume and re-enter a cue.</item>
-    /// <item>The queued skip, if any, is set on the UI thread. During an audio switch the coalescer ignores the landing (it
-    /// is the switch's), and a queued skip waits for <see cref="OnAudioSwitched"/>.</item>
+    /// <item>The queued skip or scrub, if any and not the <paramref name="target"/> that just landed, is set on the UI thread.
+    /// During an audio switch the coalescer ignores the landing (it is the switch's), and a queued one waits for
+    /// <see cref="OnAudioSwitched"/>. When nothing follows, a queued <c>A</c> press goes now, and an open panel's audio rows
+    /// are enabled again (<see cref="AfterSeekIdle"/>).</item>
     /// </list>
     /// </summary>
-    void OnSeekLanded(TimeSpan target, TimeSpan actual)
+    void OnSeekLanded(MediaPipeline pipeline, TimeSpan target, TimeSpan actual)
     {
+        _retryPoint.StartLanded(); // the player's position shows where playback is again (a Retry's start seek, say)
         _ui.TryEnqueue(() =>
         {
-            if (_closed || _cueRouter is not { } router) return;
+            if (!IsCurrent(pipeline)) return;
+            var router = pipeline.Router;
             bool showing = router.Text is not null;
             router.ClearCurrent();
             AppLog.Info($"subtitles: current cues cleared, the seek landed at {Fmt(actual)}{(showing ? " (a line was showing)" : "")}");
         });
-        if (_skips.OnLanded() is { } next) SetQueuedSkip(next, $"the previous one landed at {Fmt(actual)}");
+        // A queued target equal to the landed one (a retargeted seek that landed before OnRetargeted) is not set again.
+        if (_skips.OnLanded(target) is { } next) SetQueuedSkip(next, $"the previous one landed at {Fmt(actual)}");
+        else _ui.TryEnqueue(AfterSeekIdle); // idle again: a queued A press goes now, as one switch
+    }
+
+    /// <summary>
+    /// No skip or scrub seek is in flight any more (it landed, or it was released: its start failed, setting the position
+    /// failed). UI thread: a queued <c>A</c> press goes now, and an open panel's audio rows (disabled while the seek was in
+    /// flight) are refreshed.
+    /// </summary>
+    void AfterSeekIdle()
+    {
+        if (_closed) return;
+        ApplyPendingAudio();
+        RefreshPanel();
     }
 
     /// <summary>Sets a skip the coalescer queued (from any thread; the position is set on the UI thread).</summary>
@@ -182,6 +497,7 @@ public sealed partial class MainWindow : Window
             {
                 AppLog.Warn($"skip: queued seek failed: {ex.Message}");
                 _skips.Release("setting the queued position failed");
+                AfterSeekIdle(); // on the UI thread already: a queued A press goes now
             }
         });
         if (!queued) _skips.Release("the window is closing");
@@ -196,7 +512,7 @@ public sealed partial class MainWindow : Window
         var next = _skips.EndAudioSwitch();
         LogLater($"audio switched to stream {track.StreamIndex} ({track.Label})");
         if (next is { } target) SetQueuedSkip(target, "queued during the audio switch");
-        _ui.TryEnqueue(RefreshPanel);
+        _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); });
     }
 
     /// <summary>
@@ -204,28 +520,103 @@ public sealed partial class MainWindow : Window
     /// read of <see cref="SkipCoalescer.AudioSwitchInFlight"/>): an open panel's audio rows are refreshed, queued so it never
     /// re-enters a refresh in progress.
     /// </summary>
-    void OnAudioSwitchHoldEnded() => _ui.TryEnqueue(RefreshPanel);
+    void OnAudioSwitchHoldEnded() => _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); });
 
-    // ---- The audio and subtitles panel (A) ----
+    // ---- Track keys A, S, C (design "Track keys"). No-ops before the source opens, after teardown, and in the overlay check
+    // (where real subtitles stay off, as for the panel's picks). ----
+
+    bool TrackKeysLive => PlaybackReady && _launch is not { OverlayCheck: true };
+
+    /// <summary>A: the next audio track in the panel's order. Applied through the panel's <see cref="PickAudio"/> when a
+    /// switch can start now, else queued and applied when the switch in flight (or the start of playback) lets it.</summary>
+    void OnAudioKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        e.Handled = true;
+        if (!TrackKeysLive || _pipeline is not { } p) return;
+        var tracks = p.Source.Tracks.Audio;
+        if (tracks.Count == 0) return;
+        if (!p.Source.Mss.CanSeek && tracks.Count > 1)
+        {
+            AppLog.Info("key A: ignored, this source can't switch audio (no seeking)");
+            return;
+        }
+        var press = _audioCycle.Press(tracks, p.Selection.Audio, CanSwitchAudioNow);
+        if (press.Target is not { } target) return;
+        _screen.ShowNotice(Notices.Audio(target, onlyTrack: tracks.Count == 1));
+        AppLog.Info($"key A: audio -> {target.Label} ({(press.ApplyNow ? "now" : "queued")})");
+        if (press.ApplyNow)
+        {
+            if (target.StreamIndex != p.Selection.Audio?.StreamIndex) PickAudio(p, target);
+            _view.Refresh();
+            RefreshPanel();
+        }
+    }
+
+    /// <summary>A switches audio now only when nothing else is seeking: no audio switch and no ← / → seek in flight.</summary>
+    bool CanSwitchAudioNow => AudioCycle.CanSwitchNow(CanSwitchAudio, _skips.InFlight is not null);
+
+    /// <summary>Applies the track A queued while a switch could not start (UI thread), if a switch can start now.</summary>
+    void ApplyPendingAudio()
+    {
+        if (!TrackKeysLive || !CanSwitchAudioNow || _audioCycle.Pending is null) return;
+        if (_pipeline is not { } p) return;
+        if (_audioCycle.TakePending(p.Selection.Audio) is not { } target) return;
+        AppLog.Info($"key A: queued audio -> {target.Label} applied");
+        PickAudio(p, target);
+        _view.Refresh();
+        RefreshPanel();
+    }
+
+    void OnSubtitleKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        e.Handled = true;
+        SubtitleKey("S", (tracks, sel) => TrackCycle.NextSubtitle(tracks, sel.Subtitle));
+    }
+
+    void OnCaptionsKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        e.Handled = true;
+        SubtitleKey("C", (tracks, sel) => TrackCycle.ToggleCaptions(tracks, sel.Subtitle, sel.LastSubtitle));
+    }
+
+    void SubtitleKey(string key, Func<IReadOnlyList<SubtitleTrack>, TrackSelection, SubtitleTrack?> choose)
+    {
+        if (!TrackKeysLive || _pipeline is not { Selection: var selection, Router: var router } p) return;
+        var tracks = p.Source.Tracks.Subtitles;
+        if (tracks.Count == 0)
+        {
+            _screen.ShowNotice(Notices.NoSubtitles);
+            AppLog.Info($"key {key}: no text subtitle tracks");
+            return;
+        }
+        var next = choose(tracks, selection);
+        selection.PickSubtitle(next);
+        router.Show(next?.StreamIndex);
+        _screen.ShowNotice(Notices.Subtitles(next));
+        AppLog.Info($"key {key}: subtitles -> {next?.Label ?? "off"}{(next is null ? "" : $" (stream {next.StreamIndex})")}");
+        _view.Refresh();
+        RefreshPanel();
+    }
+
+    // ---- The audio and subtitles panel (T, the bar's button, the paused card's language chip) ----
 
     void OnTogglePanel(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
         e.Handled = true;
-        if (_panel.IsOpen) ClosePanel("A");
-        else OpenPanel();
+        TogglePanel("T");
     }
 
-    void OnPanelUp(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => PanelKey(e, () => _panel.Move(-1));
+    void TogglePanel(string why)
+    {
+        if (_closed) return;
+        if (_panel.IsOpen) ClosePanel(why);
+        else OpenPanel(why);
+    }
 
-    void OnPanelDown(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => PanelKey(e, () => _panel.Move(+1));
-
-    void OnPanelEnter(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e) => PanelKey(e, _panel.PickFocused);
-
-    /// <summary>↑, ↓ and Enter act only while the panel is open; otherwise they are left alone.</summary>
-    void PanelKey(KeyboardAcceleratorInvokedEventArgs e, Action action)
+    /// <summary>↑, ↓ and Enter in the open panel.</summary>
+    void PanelKey(Action action)
     {
         if (!_panel.IsOpen) return;
-        e.Handled = true;
         RefreshPanel(); // the rows as of now: a switch hold that just timed out re-enables the audio rows
         action();
     }
@@ -235,21 +626,26 @@ public sealed partial class MainWindow : Window
     /// and not while a switch is in flight (Media Foundation's seeks for it have not all landed).
     /// </summary>
     bool CanSwitchAudio =>
-        !_closed && _playedOnce && _source is { Mss.CanSeek: true } && _item is not null && !_skips.AudioSwitchInFlight;
+        !_closed && _playedOnce && _pipeline is { Source.Mss.CanSeek: true } && !_skips.AudioSwitchInFlight;
 
+    /// <summary>
+    /// The panel's rows. Its audio rows are enabled only when a switch can start now (<see cref="CanSwitchAudioNow"/>): also
+    /// not while a skip or scrub seek is in flight, so a panel pick never overlaps one. They are refreshed when it lands.
+    /// </summary>
     IReadOnlyList<PanelRow>? PanelRows() =>
-        _source is { } source && _selection is { } selection ? PanelModel.Rows(source.Tracks, selection, CanSwitchAudio) : null;
+        _pipeline is { } p ? PanelModel.Rows(p.Source.Tracks, p.Selection, CanSwitchAudioNow) : null;
 
-    void OpenPanel()
+    void OpenPanel(string why)
     {
-        if (_closed) return;
+        if (_closed || _panel.IsOpen) return;
         if (PanelRows() is not { } rows)
         {
-            AppLog.Info("panel: not opened, the source is not open yet");
+            AppLog.Info($"panel: not opened ({why}), the source is not open yet");
             return;
         }
         _panel.Open(rows);
-        AppLog.Info($"panel: opened, audio switchable={CanSwitchAudio}: " +
+        _screen.SetPanelOpen(true);
+        AppLog.Info($"panel: opened ({why}), audio switchable={CanSwitchAudioNow}: " +
             string.Join(" | ", rows.Select(r => $"{r.Section} {r.Label}{(r.Ticked ? " [ticked]" : "")}{(r.Enabled ? "" : " (disabled)")}")));
     }
 
@@ -257,6 +653,7 @@ public sealed partial class MainWindow : Window
     {
         if (!_panel.IsOpen) return;
         _panel.Close();
+        _screen.SetPanelOpen(false);
         AppLog.Info($"panel: closed ({why})");
     }
 
@@ -266,18 +663,27 @@ public sealed partial class MainWindow : Window
         _panel.Refresh(rows);
     }
 
-    /// <summary>A pick (Enter or a click). Every pick closes the panel; picking the current choice does nothing else.</summary>
+    /// <summary>
+    /// A pick (Enter or a click). Every pick closes the panel; picking the current choice does nothing else. An audio pick,
+    /// the current track's too, is the newest intent: a queued <c>A</c> press is dropped, so it can't override the pick when
+    /// the switch in flight lands.
+    /// </summary>
     void OnPanelPicked(PanelRow row)
     {
-        if (_closed || _source is not { } source || _selection is not { } selection || _cueRouter is not { } router) return;
+        if (_closed || _pipeline is not { Selection: var selection, Router: var router } p) return;
         ClosePanel("a pick");
+        if (row.Section == PanelModel.AudioSection && _audioCycle.Pending is { } dropped)
+        {
+            _audioCycle.Clear();
+            AppLog.Info($"panel: the queued A press ({dropped.Label}) is dropped, the pick wins");
+        }
         if (row.Ticked)
         {
             AppLog.Info($"panel: picked the current choice ({row.Section} {row.Label}), nothing to do");
             return;
         }
         if (row.Section == PanelModel.AudioSection && row.Choice is AudioTrack audio)
-            PickAudio(source, selection, router, audio);
+            PickAudio(p, audio);
         else if (row.Section == PanelModel.SubtitlesSection && row.Enabled)
         {
             var subtitle = row.Choice as SubtitleTrack; // null: Off
@@ -286,6 +692,7 @@ public sealed partial class MainWindow : Window
             AppLog.Info($"panel: subtitles -> {subtitle?.Label ?? "off"}" +
                 $"{(subtitle is null ? "" : $" (stream {subtitle.StreamIndex})")}");
         }
+        _view.Refresh(); // the paused card's chips follow the selection
     }
 
     /// <summary>
@@ -293,11 +700,17 @@ public sealed partial class MainWindow : Window
     /// runs the seeks and the source swaps the lane. While paused the switch waits for Play; the tick moves at once. Then the
     /// subtitle rule re-runs (unless the user picked a subtitle), and its answer is shown at once.
     /// </summary>
-    void PickAudio(MarqueeSource source, TrackSelection selection, CueRouter router, AudioTrack audio)
+    void PickAudio(MediaPipeline pipeline, AudioTrack audio)
     {
-        if (!CanSwitchAudio || _item is not { } item) return;
+        // The one gate for every audio pick (A, a queued A, the panel): never overlapping a switch or a skip seek in flight.
+        if (!CanSwitchAudioNow)
+        {
+            AppLog.Info($"audio -> {audio.Label} ignored: a switch or a seek is in flight");
+            return;
+        }
+        var (item, selection, router) = (pipeline.Item, pipeline.Selection, pipeline.Router);
         int index;
-        try { index = source.AudioDescriptorIndex(audio.StreamIndex); }
+        try { index = pipeline.Source.AudioDescriptorIndex(audio.StreamIndex); }
         catch (ArgumentException ex)
         {
             AppLog.Warn($"panel: audio {audio.Label} can't be selected: {ex.Message}");
@@ -323,8 +736,15 @@ public sealed partial class MainWindow : Window
             $"{(selection.SubtitleExplicit ? " (the user's pick sticks)" : " (the rule)")}");
     }
 
-    /// <summary>A seek's start request failed (no landing will come): ← / → start afresh instead of waiting out the timeout.</summary>
-    void OnSeekFailed(TimeSpan requested) => _skips.Release($"the start request for {Fmt(requested)} failed");
+    /// <summary>
+    /// A seek's start request failed (no landing will come): ← / → start afresh instead of waiting out the timeout, and a
+    /// queued <c>A</c> press goes now.
+    /// </summary>
+    void OnSeekFailed(TimeSpan requested)
+    {
+        _skips.Release($"the start request for {Fmt(requested)} failed");
+        _ui.TryEnqueue(AfterSeekIdle);
+    }
 
     static string Fmt(TimeSpan t) => t.ToString(@"hh\:mm\:ss\.f");
 
@@ -341,208 +761,365 @@ public sealed partial class MainWindow : Window
             ? AppWindowPresenterKind.Default
             : AppWindowPresenterKind.FullScreen);
 
-    async Task StartAsync()
+    // ---- Full screen without a video surface rebuild (design "Other keys and mouse"). With Stretch=Uniform the
+    // MediaPlayerElement sizes the video swap chain to itself: whenever its own size changes, WinUI calls
+    // MediaPlayer.SetSurfaceSize and the picture freezes while Media Foundation rebuilds its output (100-175 ms measured on a
+    // full-screen toggle). A render transform is not part of that size. So the player always has the monitor's size and, in a
+    // window, is scaled down by its transform; a toggle then changes only the transform. ----
+
+    /// <summary>
+    /// The player takes the pixel size of the window's monitor, in DIPs at the window's scale: at the start, when the window
+    /// moves to a monitor with another resolution or scale, and when the scale changes. Those are the only times its video
+    /// surface is resized. A no-op otherwise. UI thread.
+    /// </summary>
+    void SizeVideoToMonitor()
     {
-        var launch = _launch!;
+        if (_closed || Root.XamlRoot is not { } xamlRoot) return;
+        double scale = xamlRoot.RasterizationScale;
+        var monitor = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).OuterBounds;
+        if (!(scale > 0 && monitor.Width > 0 && monitor.Height > 0)) return;
+        double width = monitor.Width / scale, height = monitor.Height / scale;
+        if (width == Player.Width && height == Player.Height) return;
+        Player.Width = width;
+        Player.Height = height;
+        PlaceVideo();
+    }
+
+    /// <summary>
+    /// Places the monitor-sized player in the window. Full screen: the identity. In a window: the picture inside the player
+    /// (letterboxed there by Stretch=Uniform) is scaled uniformly and centred to fit the window, where Stretch=Uniform on a
+    /// window-sized player would have put it; the player's own letterbox may reach past the window's edges. The overlays lay
+    /// out against the window, never against the player. UI thread.
+    /// </summary>
+    void PlaceVideo()
+    {
+        if (_closed) return;
+        double mw = Player.Width, mh = Player.Height, ww = VideoHost.ActualWidth, wh = VideoHost.ActualHeight;
+        if (!(mw > 0 && mh > 0 && ww > 0 && wh > 0)) return;
+        if (AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen)
+        {
+            SetVideoTransform(1, 0, 0);
+            return;
+        }
+        double pw = mw, ph = mh; // the picture's rectangle in the player (the whole player until the media has a size)
         try
         {
-            AppLog.Info($"opening (overlayCheck={launch.OverlayCheck})");
-            var env = await PlaybackEnvironment.DetectAsync(msg => AppLog.Warn($"environment: {msg}"));
-            AppLog.Info($"environment: dolbyVisionInstalled={env.DolbyVisionInstalled} dolbyDecoderPresent={env.DolbyDecoderPresent}");
+            var session = _player.PlaybackSession;
+            double nw = session.NaturalVideoWidth, nh = session.NaturalVideoHeight;
+            if (nw > 0 && nh > 0)
+            {
+                double fit = Math.Min(mw / nw, mh / nh);
+                pw = nw * fit;
+                ph = nh * fit;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"video placement: reading the video size failed: {ex.Message}");
+        }
+        double k = Math.Min(ww / pw, wh / ph);
+        SetVideoTransform(k, (ww - mw * k) / 2, (wh - mh * k) / 2);
+    }
+
+    void SetVideoTransform(double scale, double x, double y)
+    {
+        VideoTransform.ScaleX = scale;
+        VideoTransform.ScaleY = scale;
+        VideoTransform.TranslateX = x;
+        VideoTransform.TranslateY = y;
+    }
+
+    /// <summary>The first open. Retry waits for it (a source can fail while auto-HDR is still being prepared).</summary>
+    async Task StartAsync()
+    {
+        AppLog.Info($"opening (overlayCheck={_launch!.OverlayCheck} volumeCheck={_launch.VolumeCheck})");
+        _opening = true;
+        try { await OpenAsync(TimeSpan.Zero, carry: null); }
+        finally { _opening = false; }
+    }
+
+    /// <summary>
+    /// Opens a pipeline on the launch's media and plays it: the start, and every Retry.
+    /// <list type="bullet">
+    /// <item>The first successful open prepares the display (auto-HDR) and hooks the player, then plays from the start, as
+    /// before M4. A Retry after a failed first open is that first open.</item>
+    /// <item>Later (Retry) the player, the window and the HDR session are left as they are: no second auto-HDR, so Windows
+    /// HDR is never toggled. The new item plays from <paramref name="start"/>, set once it has opened (see
+    /// <see cref="PlayRetried"/>), with the <paramref name="carry"/>'d track choice.</item>
+    /// <item>A failure shows the error card (never a type name) and keeps the start for the next Retry.</item>
+    /// </list>
+    /// </summary>
+    async Task OpenAsync(TimeSpan start, TrackCarry? carry)
+    {
+        var launch = _launch!;
+        // The epoch of this open: its pipeline's failures, and its own, record where the next Retry starts.
+        int epoch = _retryPoint.Epoch;
+        try
+        {
+            if (_env is not { } env)
+            {
+                env = await PlaybackEnvironment.DetectAsync(msg => AppLog.Warn($"environment: {msg}"));
+                AppLog.Info($"environment: dolbyVisionInstalled={env.DolbyVisionInstalled} dolbyDecoderPresent={env.DolbyDecoderPresent}");
+                _env = env;
+            }
 
             // Opening reads the container synchronously (a network source can block for a long time): keep it off the UI thread.
-            // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see OpenOnWorker).
-            var (source, item, cueHandler) = await Task.Run(() => OpenOnWorker(launch.Source, env));
+            // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see MediaPipeline.Open).
+            var pipeline = await Task.Run(() => MediaPipeline.Open(launch.Source, env, carry, _ui, IsCurrent));
             if (_closed)
             {
-                source.Dispose();
+                pipeline.Dispose();
                 return;
             }
-            _source = source;
-            _item = item;
-            _cueHandler = cueHandler;
-            source.Log += msg => AppLog.Info($"core: {msg}");
-            source.SourceStateChanged += _status.OnSourceState;
-            source.StarvationChanged += s =>
-            {
-                _status.OnStarvation(s);
-                // Raised under the source's starvation lock on a Media Foundation thread: no file I/O here.
-                LogLater($"starvation: {(s ? "on" : "off")}");
-            }; // a sample request waiting on the pump or a seek in progress; the 1 s rule is in the model
-            source.SeekLanded += OnSeekLanded;
-            source.SeekFailed += OnSeekFailed;
-            source.AudioSwitched += OnAudioSwitched;
-            _status.OnStarvation(source.IsStarved);
-            source.Ended += (reason, detail) =>
-            {
-                if (reason == EndReason.SourceFailed)
-                {
-                    AppLog.Error($"source failed: {detail}"); // raw detail: log only
-                    _skips.Release("the source failed");
-                }
-                _status.OnEnded(reason, detail);
-            };
-            // Both can have happened before we subscribed: they are not replayed.
-            _status.OnSourceState(source.SourceState);
-            if (source.EndedWith is { } ended) _status.OnEnded(ended, source.EndDetail);
-            AppLog.Info($"streams: video={Describe(source.Video)} audio={Describe(source.Audio)}");
+            pipeline.RetryEpoch = epoch;
+            Attach(pipeline, launch.OverlayCheck);
 
-            // The initial subtitle pick (the panel switches it with CueRouter.Show).
-            _selection = new TrackSelection(source.Tracks, env.PreferredLanguage, source.SelectedAudio);
-            _cueRouter = new CueRouter(source.Tracks.Subtitles);
-            if (launch.OverlayCheck)
+            if (_playerHooked)
             {
-                // The overlay check ties a DV dropout to exactly one overlay kind: real subtitles stay off for the whole run.
-                // The overlay is never wired to the router, so a later Show (the panel) can't draw them either.
-                _cueRouter.Show(null);
-                AppLog.Info($"subtitles: text tracks={source.Tracks.Subtitles.Count} image tracks={source.Tracks.ImageSubtitleCount} " +
-                    $"off (overlay check; the pick would be {_selection.Subtitle?.Label ?? "off"})");
-            }
-            else
-            {
-                _cueRouter.TextChanged += _subtitleOverlay.Show;
-                _cueRouter.Show(_selection.Subtitle?.StreamIndex);
-                AppLog.Info($"subtitles: text tracks={source.Tracks.Subtitles.Count} image tracks={source.Tracks.ImageSubtitleCount} " +
-                    $"initial={_selection.Subtitle?.Label ?? "off"} (audio {source.SelectedAudio?.Label ?? "none"})");
+                // Retry: the item opens paused; PlayRetried sets the start and plays once it has opened.
+                _pendingStart = new PendingStart(pipeline, start);
+                _player.AutoPlay = false;
+                _onPlayer = pipeline;
+                _player.Source = pipeline.Item;
+                AppLog.Info($"retry: new item set, it starts at {Fmt(start)} once opened");
+                return;
             }
 
             // Auto-HDR: the display must be in HDR before the video opens, or Dolby Vision never engages.
-            await PrepareDisplayAsync(HdrContent.IsHdr(source.Video, env.DolbyVisionInstalled));
+            await PrepareDisplayAsync(HdrContent.IsHdr(pipeline.Source.Video, env.DolbyVisionInstalled));
             if (_closed) return;
 
             HookPlayer();
+            _playerHooked = true;
             _player.AudioCategory = MediaPlayerAudioCategory.Movie;
             // No audio track is selected here: the ranked track is the first descriptor, so it plays without a switch.
-            _player.Source = item;
+            _onPlayer = pipeline;
+            _player.Source = pipeline.Item;
+            // From 0, with no start seek: nothing to wait for. (A Retry after a failed first open is this open; its start must
+            // not stay pending, or a later failure would record it instead of where playback was.)
+            _retryPoint.StartLanded();
             _player.Play();
             if (launch.OverlayCheck)
             {
-                _overlayCheck = new OverlayCheck(this, Root, _player, DispatcherQueue);
+                _overlayCheck = new OverlayCheck(this, Root, _player, DispatcherQueue, _subtitleOverlay);
                 _overlayCheck.Start();
             }
         }
         catch (Exception ex)
         {
-            AppLog.Error($"start failed: {ex}");
-            ShowError(ex switch
-            {
-                UnsupportedMediaException or SourceFailedException => ex.Message,
-                _ => $"{ex.GetType().Name}: {ex.Message}",
-            });
+            AppLog.Error($"open failed: {ex}"); // the exception (type, message, stack) stays in the log
+            _retryPoint.Capture(epoch, null, null, TimeSpan.Zero); // a Retry's start that never landed is kept
+            ShowError(ErrorMessages.ForOpen(ex));
         }
     }
 
     /// <summary>
-    /// On a worker (MTA) thread: opens the source, builds the media source with one subtitle track per text subtitle track
-    /// (app-presented once opened), then the playback item, then subscribes to the cues. That is the order, and the kind of
-    /// thread, the M3 spike proved: tracks added to <c>ExternalTimedMetadataTracks</c> before the item is built, and
-    /// <c>AddCue</c> from MTA threads other than the creating one. Tracks created on the UI (STA) thread instead could make
-    /// <c>AddCue</c> marshal to the UI thread from the pump while it holds the source's cue lock. The cues raised so far are
-    /// replayed to the handler here, on this thread; later ones come on the pump thread.
+    /// The error card's Retry (its button, Enter or Space; UI thread). It rebuilds the media pipeline below the player: the
+    /// old one is unsubscribed, taken off the player and disposed, the status and the error are cleared, and a new one is
+    /// opened from where playback failed (or the seek in flight's target) with the same track choice. The player, the window
+    /// and the HDR session stay. A Retry that fails shows the error card again; there's no cap.
     /// </summary>
-    (MarqueeSource Source, MediaPlaybackItem Item, Action<SubtitleCue> CueHandler) OpenOnWorker(string location, PlaybackEnvironment env)
+    async void Retry(string why)
     {
-        var source = MarqueeSource.Open(CreateByteSource(location), env);
-        try
+        if (_closed || _screen.State.Card != Card.Error) return;
+        if (_opening)
         {
-            var media = MediaSource.CreateFromMediaStreamSource(source.Mss);
-            var tracks = new Dictionary<int, TimedMetadataTrack>();
-            foreach (var sub in source.Tracks.Subtitles)
-            {
-                var track = new TimedMetadataTrack(
-                    sub.StreamIndex.ToString(CultureInfo.InvariantCulture), LanguageTag.Primary(sub.Language) ?? "und", TimedMetadataKind.Subtitle)
-                {
-                    Label = sub.Label,
-                };
-                int stream = sub.StreamIndex;
-                track.CueEntered += (_, e) => OnCueEntered(stream, e.Cue);
-                track.CueExited += (_, e) => OnCueExited(stream, e.Cue);
-                media.ExternalTimedMetadataTracks.Add(track);
-                tracks.Add(stream, track);
-            }
-            var item = new MediaPlaybackItem(media);
-            Action<SubtitleCue> handler = cue => AddCue(tracks, cue);
-            source.SubtitleCueReady += handler;
-            return (source, item, handler);
-        }
-        catch
-        {
-            source.Dispose();
-            throw;
-        }
-    }
-
-    /// <summary>
-    /// A cue from the source, on the pump thread (or the subscribing worker, for the replay), under the source's cue lock: it
-    /// must be quick and do no file I/O (its log lines are queued to the UI thread). A cue that began before the 0-based origin
-    /// is shown from 0, or dropped when it ended by then.
-    /// </summary>
-    void AddCue(IReadOnlyDictionary<int, TimedMetadataTrack> tracks, SubtitleCue raw)
-    {
-        if (CueRouter.ClampToOrigin(raw) is not { } cue)
-        {
-            LogLater($"subtitle cue dropped: stream {raw.StreamIndex} ended before the start ({raw.Start.TotalSeconds:0.###} s +{raw.Duration.TotalSeconds:0.###} s)");
+            AppLog.Info($"retry ({why}): ignored, an open is under way");
             return;
         }
-        if (!tracks.TryGetValue(cue.StreamIndex, out var track)) return;
-        var id = $"{cue.StreamIndex}:{cue.Start.Ticks}:{Interlocked.Increment(ref _cueCount)}{(cue.OpenEnded ? OpenEndedMark : "")}";
+        if (_launch is null)
+        {
+            AppLog.Info($"retry ({why}): nothing to retry, no media was given");
+            return;
+        }
+        _opening = true;
         try
         {
-            var timed = new TimedTextCue { Id = id, StartTime = cue.Start, Duration = cue.Duration };
-            foreach (var line in cue.Text.Split('\n')) timed.Lines.Add(new TimedTextLine { Text = line });
-            track.AddCue(timed);
-            LogLater($"subtitle cue added: {id} ({cue.Start.TotalSeconds:0.###} s +{cue.Duration.TotalSeconds:0.###} s)");
+            // The old pipeline stops being current first (its callbacks, and Media Foundation's failures for its item, are
+            // ignored from here on); then the start is taken, which begins a new epoch: a capture the old pipeline still
+            // manages to make carries the old epoch and is ignored.
+            var old = _pipeline;
+            _pipeline = null;
+            _onPlayer = null;
+            _pendingStart = null;
+            // The card stays, with "Reconnecting…" and Retry disabled (Close stays live), until the new pipeline attaches or
+            // fails: opening a network source can take until the give-up while the server is still down. Never the buffering
+            // line (it is for real starvation). After the old pipeline stopped being current, so none of its errors ends it.
+            _screen.Retrying(true);
+            var start = _retryPoint.Take() ?? TimeSpan.Zero;
+            // The choice carries over; after a Retry whose open failed (no pipeline), the one carried into it.
+            if (old is not null) _carry = TrackCarry.From(old.Selection);
+            AppLog.Info($"retry ({why}): from {Fmt(start)}, audio {_carry?.Audio?.Label ?? "ranked"}, subtitles " +
+                $"{(_carry is null ? "by the rule" : $"{_carry.Subtitle?.Label ?? "off"}{(_carry.SubtitleExplicit ? " (picked)" : " (the rule)")}")}");
+
+            ClosePanel("retry");
+            _ = _audioCycle.TakePending(null); // a queued A press belonged to the old pipeline
+            // 1. The old pipeline: unsubscribed (from here on its queued callbacks find it is no longer current), off the
+            // player, then disposed on a worker (disposing waits briefly for the pump thread).
+            if (old is not null)
+            {
+                old.Unsubscribe();
+                try { _player.Source = null; }
+                catch (Exception ex) { AppLog.Warn($"retry: clearing the player's source failed: {ex.Message}"); }
+                await Task.Run(old.Dispose);
+                AppLog.Info("retry: the old pipeline is disposed");
+            }
+            if (_closed) return;
+            // 2. A clean slate: no failure, no starvation, the opening rule again, no stale subtitle line. (Retrying(true)
+            // already dropped the error; the title is restored when the new pipeline attaches.)
+            _skips.Release("retry");
+            _status.Reset();
+            _statusOverlay.Reset();
+            _screen.Reopening();
+            _playedOnce = false;
+            _subtitleOverlay.Show(null);
+            // 3. The new pipeline, from the start.
+            await OpenAsync(start, _carry);
         }
         catch (Exception ex)
         {
-            LogLater($"subtitle cue {id} not added: {ex.GetType().Name}: {ex.Message}");
+            AppLog.Error($"retry failed: {ex}");
+            _retryPoint.Capture(_retryPoint.Epoch, null, null, TimeSpan.Zero); // keeps this Retry's start for the next one
+            ShowError(ErrorMessages.Unexpected);
         }
-    }
-
-    /// <summary>Ends the id of a cue that came without a duration (the next cue on its track replaces it, see <see cref="CueRouter.Enter"/>).</summary>
-    const string OpenEndedMark = ":open";
-
-    /// <summary>On a Media Foundation thread: reads the cue here, then hands plain values to the UI thread (never waits for it).</summary>
-    void OnCueEntered(int stream, IMediaCue cue)
-    {
-        var id = cue.Id;
-        var text = cue is TimedTextCue timed ? string.Join("\n", timed.Lines.Select(l => l.Text)) : "";
-        _ui.TryEnqueue(() =>
+        finally
         {
-            if (_closed || _cueRouter is not { } router) return;
-            router.Enter(stream, id, text, replacedByNext: id.EndsWith(OpenEndedMark, StringComparison.Ordinal));
-            AppLog.Info($"subtitle cue entered: {id}{(router.IsPresented(stream) ? " (shown)" : "")}");
-        });
-    }
-
-    void OnCueExited(int stream, IMediaCue cue)
-    {
-        var id = cue.Id;
-        _ui.TryEnqueue(() =>
-        {
-            if (_closed || _cueRouter is not { } router) return;
-            router.Exit(stream, id);
-            AppLog.Info($"subtitle cue exited: {id}");
-        });
+            _opening = false;
+            // Attach or a new error has ended the reconnecting state already; this only makes sure Retry never stays disabled.
+            _screen.Retrying(false);
+        }
     }
 
     /// <summary>
-    /// At MediaOpened (on a Media Foundation thread): every subtitle track becomes app-presented, so every track's cues enter
-    /// and exit, and switching is only <see cref="CueRouter.Show"/>. The spike set the mode after MediaOpened.
+    /// A Retry's new item has opened (queued from MediaOpened): the position is set to the start, then Play. Not
+    /// <c>new MediaPlaybackItem(media, start)</c>: that trims the item, so the player's positions (the bar, the skips, seeking
+    /// back before the start) would count from the start. Media Foundation may already have prerolled the frame at 0.
     /// </summary>
-    static void PresentSubtitleTracks(MediaPlaybackItem item)
+    void PlayRetried(PendingStart pending)
     {
+        if (!ReferenceEquals(_pendingStart, pending) || !IsCurrent(pending.Pipeline)) return;
+        _pendingStart = null;
         try
         {
-            var list = item.TimedMetadataTracks;
-            for (uint i = 0; i < list.Count; i++)
-                list.SetPresentationMode(i, TimedMetadataTrackPresentationMode.ApplicationPresented);
-            var modes = Enumerable.Range(0, list.Count).Select(i => list.GetPresentationMode((uint)i));
-            AppLog.Info($"subtitle tracks: {list.Count} presented by the app [{string.Join(", ", modes)}]");
+            if (pending.Start > TimeSpan.Zero && pending.Pipeline.Source.Mss.CanSeek)
+            {
+                AppLog.Info($"retry: opened, starting at {Fmt(pending.Start)}");
+                // Through the coalescer, so the start seek is the one in flight: a scrub while it stalls retargets it (the
+                // source moves only the seek the coalescer expects) instead of queueing a second seek behind it.
+                SeekTo(pending.Start, "retry");
+            }
+            else
+            {
+                _retryPoint.StartLanded(); // no seek to wait for
+                AppLog.Info($"retry: opened, starting from the beginning{(pending.Start > TimeSpan.Zero ? " (the source can't seek)" : "")}");
+            }
+            _player.Play();
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"subtitle tracks: setting the presentation mode failed: {ex.Message}");
+            AppLog.Warn($"retry: starting playback failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>A Retry's new pipeline and where it starts, until its item has opened.</summary>
+    sealed record PendingStart(MediaPipeline Pipeline, TimeSpan Start);
+
+    /// <summary>
+    /// The first error of a failure (the source's, Media Foundation's, on any thread): records where a Retry starts, before
+    /// the skips are released (which drops a seek's target). No file I/O here (the source may hold a lock).
+    /// </summary>
+    void CaptureRetryStart(int epoch, string why)
+    {
+        TimeSpan position = TimeSpan.Zero;
+        try { position = _player.PlaybackSession.Position; }
+        catch (Exception ex) { LogLater($"retry: reading the position failed ({why}): {ex.Message}"); }
+        var queued = _skips.Queued;
+        var inFlight = _skips.InFlight;
+        if (_retryPoint.Capture(epoch, queued, inFlight, position))
+            LogLater($"retry: start recorded ({why}): queued skip {(queued is { } q ? Fmt(q) : "none")}, seek in flight " +
+                $"{(inFlight is { } f ? Fmt(f) : "none")}, position {Fmt(position)}");
+    }
+
+    /// <summary>Whether <paramref name="pipeline"/> is still the window's (a queued callback from a replaced one does nothing).</summary>
+    bool IsCurrent(MediaPipeline pipeline) => !_closed && ReferenceEquals(_pipeline, pipeline);
+
+    /// <summary>
+    /// Makes an opened pipeline the window's (UI thread): subscribes to its source, catches up on what happened before the
+    /// subscription, and wires the subtitle line to its router (not in the overlay check).
+    /// </summary>
+    void Attach(MediaPipeline pipeline, bool overlayCheck)
+    {
+        // First: a Retry's reconnecting card goes (Retry enabled again). An error caught up on below stays.
+        _screen.Retrying(false);
+        Title = "Marquee";
+        _pipeline = pipeline;
+        var source = pipeline.Source;
+        // Every handler first checks that its pipeline is still the window's: an event raised just before a Retry swapped
+        // the pipeline must not reach the new one's status, skips or router.
+        bool Current() => IsCurrent(pipeline);
+        pipeline.Subscribe(new SourceHandlers(
+            Log: msg => AppLog.Info($"core: {msg}"),
+            SourceStateChanged: state =>
+            {
+                if (Current()) _status.OnSourceState(state);
+            },
+            // A sample request waiting on the pump or a seek in progress; the 1 s rule is in the model.
+            StarvationChanged: s =>
+            {
+                if (!Current()) return;
+                _status.OnStarvation(s);
+                // Raised under the source's starvation lock on a Media Foundation thread: no file I/O here.
+                LogLater($"starvation: {(s ? "on" : "off")}");
+            },
+            SeekLanded: (target, actual) =>
+            {
+                if (Current()) OnSeekLanded(pipeline, target, actual);
+            },
+            SeekFailed: requested =>
+            {
+                if (Current()) OnSeekFailed(requested);
+            },
+            AudioSwitched: track =>
+            {
+                if (Current()) OnAudioSwitched(track);
+            },
+            Ended: (reason, detail) =>
+            {
+                if (!Current()) return;
+                if (reason == EndReason.SourceFailed)
+                {
+                    CaptureRetryStart(pipeline.RetryEpoch, "the source failed"); // before the release, which drops a seek's target
+                    AppLog.Error($"source failed: {detail}"); // raw detail: log only
+                    _skips.Release("the source failed");
+                }
+                _status.OnEnded(reason, detail);
+            }));
+        _status.OnStarvation(source.IsStarved);
+        // Both can have happened before we subscribed: they are not replayed.
+        _status.OnSourceState(source.SourceState);
+        if (source.EndedWith is { } ended)
+        {
+            if (ended == EndReason.SourceFailed) CaptureRetryStart(pipeline.RetryEpoch, "the source had failed before it was attached");
+            _status.OnEnded(ended, source.EndDetail);
+        }
+        AppLog.Info($"streams: video={Describe(source.Video)} audio={Describe(source.Audio)}");
+
+        // The initial subtitle pick (the panel switches it with CueRouter.Show).
+        var selection = pipeline.Selection;
+        if (overlayCheck)
+        {
+            // The overlay check ties a DV dropout to exactly one overlay kind: real subtitles stay off for the whole run.
+            // The overlay is never wired to the router, so a later Show (the panel) can't draw them either.
+            pipeline.Router.Show(null);
+            AppLog.Info($"subtitles: text tracks={source.Tracks.Subtitles.Count} image tracks={source.Tracks.ImageSubtitleCount} " +
+                $"off (overlay check; the pick would be {selection.Subtitle?.Label ?? "off"})");
+        }
+        else
+        {
+            pipeline.ShowSubtitlesWith(_subtitleOverlay.Show);
+            pipeline.Router.Show(selection.Subtitle?.StreamIndex);
+            AppLog.Info($"subtitles: text tracks={source.Tracks.Subtitles.Count} image tracks={source.Tracks.ImageSubtitleCount} " +
+                $"initial={selection.Subtitle?.Label ?? "off"} (audio {source.SelectedAudio?.Label ?? "none"})");
         }
     }
 
@@ -593,33 +1170,21 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { return $"unknown ({ex.Message})"; }
     }
 
-    /// <summary>The window moved to another monitor: restore the old one, prepare the new one.</summary>
+    /// <summary>
+    /// The window changed. Full screen: the bar's button follows. Another monitor: the player takes its size, and auto-HDR
+    /// restores the old monitor and prepares the new one.
+    /// </summary>
     void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs e)
     {
+        // F, Esc, a double-click or the bar's button: the bar's full-screen button shows what a click would do.
+        if (!_closed && e.DidPresenterChange) _view.SetFullscreen(sender.Presenter.Kind == AppWindowPresenterKind.FullScreen);
+        // Another monitor (resolution or scale): the one case where the video surface is resized. A no-op on the same one.
+        if (!_closed && (e.DidPositionChange || e.DidSizeChange)) SizeVideoToMonitor();
         if (_closed || !(e.DidPositionChange || e.DidSizeChange) || _contentIsHdr is not { } contentIsHdr) return;
         if (_display.TargetForWindow(_hwnd) is not { } t || t == _hdrTarget) return;
         _hdrTarget = t;
         _hdr.MoveTo(t, contentIsHdr);
     }
-
-    static IByteSource CreateByteSource(string source)
-    {
-        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            return new FileByteSource(Path.GetFullPath(source));
-
-        var http = new ResilientHttpSource(uri, ResilienceOptions.Default);
-        // Raised on the read-ahead thread: AppLog is lock-protected, and the source swallows a throwing handler.
-        http.StateChanged += state => AppLog.Info($"source: {Describe(state)}");
-        return new ReadAheadSource(http, ResilienceOptions.Default.ReadAheadBytes);
-    }
-
-    static string Describe(SourceState state) => state switch
-    {
-        SourceState.Retrying r => $"retrying (attempt {r.Attempt}): {r.Reason}",
-        SourceState.Failed f => $"gave up: {f.Reason}",
-        SourceState.Streaming => "streaming again",
-        _ => state.ToString(),
-    };
 
     static string Describe(StreamInfo? s) => s is null ? "none" : s.CodecName;
 
@@ -630,49 +1195,73 @@ public sealed partial class MainWindow : Window
         {
             var ps = s.PlaybackSession;
             AppLog.Info($"MediaOpened natural={ps.NaturalVideoWidth}x{ps.NaturalVideoHeight} duration={ps.NaturalDuration} canSeek={ps.CanSeek}");
-            if (_item is { } item) PresentSubtitleTracks(item);
+            var pipeline = _pipeline;
+            pipeline?.PresentSubtitleTracks();
+            // A Retry's item: its start and Play, on the UI thread (it opened paused).
+            if (_pendingStart is { } pending && ReferenceEquals(pending.Pipeline, pipeline))
+                DispatcherQueue.TryEnqueue(() => PlayRetried(pending));
             if (_launch is { SeekTest: true } && ps.CanSeek && ps.NaturalDuration > SeekTest.MinDuration)
             {
                 var duration = ps.NaturalDuration;
                 DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (_closed || _seekTest is not null) return;
-                    _seekTest = new SeekTest(this, _player, _source!, DispatcherQueue, duration);
+                    if (_closed || _seekTest is not null || pipeline is null) return;
+                    _seekTest = new SeekTest(this, _player, pipeline.Source, DispatcherQueue, duration);
                     _seekTest.Start();
                 });
             }
             else if (_launch is { SeekTest: true })
                 AppLog.Warn("seek test: not started (source can't seek or is too short)");
+            if (_launch is { VolumeCheck: true })
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_closed || _volumeCheck is not null) return;
+                    _volumeCheck = new VolumeCheck(this, _player, DispatcherQueue);
+                    _volumeCheck.Start();
+                });
+            }
         };
         _player.MediaFailed += (_, e) =>
         {
+            // Only for the current pipeline's item: a failure of an item a Retry is replacing must not record a start, release
+            // the new pipeline's skips, or bring the error card back over the recovered playback.
+            if (_onPlayer is not { } onPlayer || !IsCurrent(onPlayer))
+            {
+                AppLog.Warn($"MediaFailed for a replaced item, ignored: error={e.Error} hr=0x{e.ExtendedErrorCode?.HResult:X8}");
+                return;
+            }
             _seekTest?.Abort("MediaFailed");
+            CaptureRetryStart(onPlayer.RetryEpoch, "MediaFailed"); // before the release, which drops a seek's target
             _skips.Release("MediaFailed");
             AppLog.Error($"MediaFailed error={e.Error} hr=0x{e.ExtendedErrorCode?.HResult:X8} msg={e.ErrorMessage}");
-            // The raw HRESULT text stays in the log; a clean source error, if there is one, wins.
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (_status.Error is null) ShowError("Playback failed");
-            });
+            // The raw HRESULT text stays in the log. The model shows this after a second, unless a clean source error (which
+            // usually follows within moments) replaces it first.
+            _screen.OnPlayerError("Playback failed");
         };
         _player.MediaEnded += (_, _) =>
         {
             AppLog.Info("MediaEnded");
             _seekTest?.Abort("MediaEnded");
+            _screen.OnEnded();
         };
         var session = _player.PlaybackSession;
         session.PlaybackStateChanged += (s, _) =>
         {
             AppLog.Info($"state={s.PlaybackState} pos={s.Position:hh\\:mm\\:ss\\.f}");
             _status.OnPaused(s.PlaybackState == MediaPlaybackState.Paused);
+            // The model tells the opening's own Paused (before the first Playing) from the user's pause (UserPaused).
+            _screen.SetPaused(s.PlaybackState == MediaPlaybackState.Paused);
             if (s.PlaybackState == MediaPlaybackState.Playing)
             {
+                _screen.OnPlaying(); // Watch again: the Finished card stays until now
                 _skips.OnPlaying(); // a switch picked while paused starts its timeout now
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     if (_closed || _playedOnce) return;
                     _playedOnce = true;
                     AppLog.Info("panel: playback has started, audio picks are taken from now on");
+                    ApplyPendingAudio();
                     RefreshPanel();
                 });
             }
@@ -689,12 +1278,8 @@ public sealed partial class MainWindow : Window
         };
     }
 
-    void ShowError(string message)
-    {
-        Title = $"Marquee: {message}";
-        ErrorText.Text = message;
-        ErrorText.Visibility = Visibility.Visible;
-    }
+    /// <summary>A failure's friendly line goes to the screen model (the error card; the view also puts it in the title).</summary>
+    void ShowError(string message) => _screen.OnSourceError(message);
 
     void OnClosed(object sender, WindowEventArgs args)
     {
@@ -705,6 +1290,7 @@ public sealed partial class MainWindow : Window
         Teardown("hdr session dispose", _hdr.Dispose);
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
         Teardown("seek test stop", () => _seekTest?.Stop());
+        Teardown("volume check stop", () => _volumeCheck?.Stop());
         Teardown("panel shutdown", () =>
         {
             _panel.Picked -= OnPanelPicked;
@@ -713,27 +1299,24 @@ public sealed partial class MainWindow : Window
         });
         Teardown("skips release", () =>
         {
-            if (_source is not null)
-            {
-                _source.SeekLanded -= OnSeekLanded;
-                _source.SeekFailed -= OnSeekFailed;
-                _source.AudioSwitched -= OnAudioSwitched;
-            }
+            // The source's events (but its log), the cues and the subtitle line.
+            _pipeline?.Unsubscribe();
             _skips.Release("window closed");
         });
-        Teardown("status overlay close", () => _statusOverlay?.Close());
-        Teardown("subtitles close", () =>
+        Teardown("status overlay close", _statusOverlay.Close);
+        Teardown("subtitles close", _subtitleOverlay.Close);
+        // Before the player goes: the view's time tick reads the playback session.
+        Teardown("screen close", () =>
         {
-            if (_source is not null && _cueHandler is not null) _source.SubtitleCueReady -= _cueHandler;
-            if (_cueRouter is not null) _cueRouter.TextChanged -= _subtitleOverlay.Show;
-            _subtitleOverlay.Close();
+            _view.Close();
+            _screen.Dispose();
         });
         Teardown("status dispose", _status.Dispose);
         // Unbind the player from the MediaPlayerElement before disposing it. Disposing a MediaPlayer the element still
         // holds leaves the window undestroyed (still visible, Closed already raised), so the process never exits.
         Teardown("player unbind", () => Player.SetMediaPlayer(null));
         Teardown("player dispose", _player.Dispose);
-        Teardown("source dispose", () => _source?.Dispose());
+        Teardown("source dispose", () => _pipeline?.Dispose());
     }
 
     static void Teardown(string what, Action step)

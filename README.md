@@ -31,3 +31,6 @@ Convention over configuration: the player picks the right track, subtitles and o
 
 [Apache-2.0](LICENSE). Not affiliated with Dolby Laboratories or Stremio. Dolby, Dolby Vision and Dolby Atmos are trademarks of
 Dolby Laboratories.
+
+The app icon is ["Movie" by Magnific from Flaticon](https://www.flaticon.com/free-icon/movie_4831192), used under the
+[Flaticon license](https://www.flaticon.com/legal) (free with attribution). It is not covered by the Apache-2.0 license.

@@ -562,7 +562,7 @@ public class SeekTests
         source.SeekLanded += (t, a) =>
         {
             landings.Enqueue((t, a, session.PlaybackSession.Position));
-            if (skips.OnLanded() is { } next) _ = Task.Run(() => SetPosition(next)); // MainWindow marshals it to the UI thread
+            if (skips.OnLanded(t) is { } next) _ = Task.Run(() => SetPosition(next)); // MainWindow marshals it to the UI thread
         };
         // --- end of the driver ---
 
@@ -604,6 +604,153 @@ public class SeekTests
             $"first {sets.FirstOrDefault()}; starts {string.Join(", ", starts.Select(s => $"{s.TotalSeconds:0.###}"))}; " +
             $"landings {string.Join(", ", landings.Select(l => $"{l.Target.TotalSeconds:0.###}->{l.Actual.TotalSeconds:0.###} pos={l.Position.TotalSeconds:0.###}"))}; " +
             $"{string.Join(", ", positions)}; sets {string.Join(", ", sets.Select(x => $"{x.TotalSeconds:0.###}"))}";
+    }
+
+    [FfmpegFact]
+    public async Task A_seek_held_behind_the_network_is_retargeted_and_lands_on_the_new_target_only()
+    {
+        // The bytes from 30 s to 50 s are held for good (no release: the server never answers for them), and Position goes to
+        // 40 s, then the seek is retargeted to 13 s. An MP4 with its index up front (faststart): the seek reads nothing but
+        // media, so the held read of 40 s's media is all that stands between the first target and a landing, and the one
+        // landing can only be the retarget's. It is the session's first seek: a container whose index is read at open can be
+        // retargeted before its first seek returns (unlike Matroska, below).
+        var first = TimeSpan.FromSeconds(40);
+        var second = TimeSpan.FromSeconds(13);
+        var env = await PlaybackEnvironment.DetectAsync();
+        var file = new StallableSource(SyntheticClips.H264AacLongMp4());
+        using var source = GuardedOpen.Open(file, env);
+        var starts = new ConcurrentQueue<MarqueeSource.ReportedStart>();
+        source.SeekReported = starts.Enqueue;
+        var landings = new ConcurrentQueue<(TimeSpan Target, TimeSpan Actual)>();
+        source.SeekLanded += (t, a) => landings.Enqueue((t, a));
+        var failed = new ConcurrentQueue<TimeSpan>();
+        source.SeekFailed += failed.Enqueue;
+        var starvation = new ConcurrentQueue<bool>();
+        source.StarvationChanged += starvation.Enqueue;
+        var served = new ConcurrentQueue<MarqueeSource.ServedSample>();
+        source.SampleServed = served.Enqueue;
+        using var session = new Session(source);
+        await session.PlayAsync();
+        await session.PlayingOnAsync("playback under way");
+        Assert.False(source.TryRetargetSeek(second, expectedFrom: first)); // no seek in flight
+        int generation = served.Last().Generation;
+        Assert.All(served, s => Assert.Equal(generation, s.Generation));
+
+        file.HoldRangeForever(source, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(50));
+        int interrupts = file.Interrupts;
+        var completed = session.SeekToAsync(first);
+        await session.UntilAsync(() => file.HoldsTheSeekInRange(interrupts), "the first seek's read held in the range");
+        Assert.True(source.IsStarved, $"the open Starting deferral counts as starvation: {session}");
+        int events = starvation.Count;
+
+        Assert.True(source.TryRetargetSeek(second, expectedFrom: first));
+
+        Assert.True(source.IsStarved); // the same deferral, still open
+        Assert.Equal(events, starvation.Count); // no transition: the starvation count did not change
+        await completed; // the one deferral completes, with the retarget's start
+        var landing = Assert.Single(landings);
+        Assert.Equal(second, landing.Target);
+        Assert.InRange(landing.Actual, second - Gop, second);
+        var start = Assert.Single(starts);
+        Assert.Equal((landing.Actual, generation + 2), (start.Start - source.StartPosition, start.Generation));
+        Assert.Empty(failed);
+        Assert.False(source.TryRetargetSeek(first, expectedFrom: second)); // landed: nothing to retarget
+
+        await session.PlayingOnAsync("playing on from the retargeted landing");
+        Assert.DoesNotContain(served, s => s.Generation == generation + 1); // nothing of the first target's generation
+        Assert.All(served, s => Assert.True(s.Generation == generation || s.Generation == start.Generation, $"generation {s.Generation}"));
+        var firstVideo = served.First(s => s.Stream == source.Video!.Index && s.Generation == start.Generation);
+        Assert.True(firstVideo.IsKeyframe && firstVideo.Timestamp == start.Start,
+            $"first video sample after the retarget at {firstVideo.Timestamp} (key={firstVideo.IsKeyframe}), start {start.Start}");
+        Assert.Equal(1, file.RangeHolds); // only the first seek's read reached the held range; it was never released
+        Assert.True(session.Position >= landing.Actual, session.ToString());
+        Assert.Equal(0, session.EndedCount);
+        Assert.True(session.Failure is null, session.ToString());
+    }
+
+    [FfmpegFact]
+    public async Task A_retarget_is_refused_while_the_first_matroska_seek_reads_the_index()
+    {
+        // FFmpeg reads a Matroska file's Cues (the seek index, at the tail) on the first seek, and interrupting that read can
+        // lose the index for the session. With the tail held, the first seek waits in that read: a retarget must refuse,
+        // with no interrupt and no new generation, so the caller queues instead.
+        var first = TimeSpan.FromSeconds(40);
+        var env = await PlaybackEnvironment.DetectAsync();
+        var file = new StallableSource(SyntheticClips.HevcEac3LongMkv());
+        using var source = GuardedOpen.Open(file, env);
+        var landings = new ConcurrentQueue<(TimeSpan Target, TimeSpan Actual)>();
+        source.SeekLanded += (t, a) => landings.Enqueue((t, a));
+        using var session = new Session(source);
+        await session.PlayAsync();
+        await session.PlayingOnAsync("playback under way");
+
+        file.HoldMatroskaCues();
+        int interrupts = file.Interrupts;
+        var completed = session.SeekToAsync(first);
+        await session.UntilAsync(() => file.HoldsTheSeekInRange(interrupts), "the first seek's Cues read held");
+        int generation = source.PumpGeneration;
+        int held = file.Interrupts;
+
+        Assert.False(source.TryRetargetSeek(TimeSpan.FromSeconds(13), expectedFrom: first));
+
+        Assert.Equal(held, file.Interrupts); // not interrupted
+        Assert.Equal(generation, source.PumpGeneration);
+        Assert.True(file.HoldsTheSeekInRange(interrupts), "the Cues read is still waiting");
+        Assert.Equal(1, file.RangeHolds);
+        Assert.Contains(session.Logs, l => l.Contains("still reading the container's index", StringComparison.Ordinal));
+        Assert.Empty(landings);
+
+        // Only to end cleanly: the index read completes, and the seek lands on its own target.
+        file.ReleaseHeldRange();
+        await completed;
+        var landing = Assert.Single(landings);
+        Assert.Equal(first, landing.Target);
+        Assert.InRange(landing.Actual, first - Gop, first);
+        Assert.True(session.Failure is null, session.ToString());
+    }
+
+    [FfmpegFact]
+    public async Task A_retarget_that_expects_another_seek_is_refused_and_moves_nothing()
+    {
+        // The open seek was issued with target P (40 s), held behind the network for good. A caller that believes Y (25 s) is in
+        // flight (its own seek, still waiting behind P in Media Foundation) asks to move it to Z (13 s): the source refuses, with
+        // no interrupt and no new generation, so P is not taken over. The same request with P expected then moves it, and the
+        // one landing is Z's: the refusal left the open seek exactly as it was.
+        var p = TimeSpan.FromSeconds(40);
+        var y = TimeSpan.FromSeconds(25);
+        var z = TimeSpan.FromSeconds(13);
+        var env = await PlaybackEnvironment.DetectAsync();
+        var file = new StallableSource(SyntheticClips.H264AacLongMp4());
+        using var source = GuardedOpen.Open(file, env);
+        var landings = new ConcurrentQueue<(TimeSpan Target, TimeSpan Actual)>();
+        source.SeekLanded += (t, a) => landings.Enqueue((t, a));
+        using var session = new Session(source);
+        await session.PlayAsync();
+        await session.PlayingOnAsync("playback under way");
+
+        file.HoldRangeForever(source, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(50));
+        int interrupts = file.Interrupts;
+        var completed = session.SeekToAsync(p);
+        await session.UntilAsync(() => file.HoldsTheSeekInRange(interrupts), "P's read held in the range");
+        int generation = source.PumpGeneration;
+        int held = file.Interrupts;
+
+        Assert.False(source.TryRetargetSeek(z, expectedFrom: y));
+
+        Assert.Equal(held, file.Interrupts); // not interrupted
+        Assert.Equal(generation, source.PumpGeneration); // no new generation
+        Assert.True(file.HoldsTheSeekInRange(interrupts), "P's read is still waiting");
+        Assert.Empty(landings);
+        Assert.Contains(session.Logs, l => l.Contains("was refused: the open seek is to", StringComparison.Ordinal));
+
+        // Expecting P, the same request moves it: the open seek was untouched by the refusal.
+        Assert.True(source.TryRetargetSeek(z, expectedFrom: p));
+        await completed;
+        var landing = Assert.Single(landings);
+        Assert.Equal(z, landing.Target);
+        Assert.InRange(landing.Actual, z - Gop, z);
+        Assert.Equal(1, file.RangeHolds);
+        Assert.True(session.Failure is null, session.ToString());
     }
 
     /// <summary>A file source whose InterruptRead throws, so the pump's SeekAsync throws inside OnStarting.</summary>

@@ -1,4 +1,5 @@
 using Marquee.Core.Playback;
+using Marquee.Core.Screen;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -9,27 +10,27 @@ using Windows.UI;
 namespace Marquee.App;
 
 /// <summary>
-/// Shows <see cref="PlaybackStatus"/> over the video: the buffering line ("Buffering…" plus a thin indeterminate bar,
-/// top-left, plain white, no dim, not hit-testable: the shape the overlay check proved safe for Dolby Vision) and the
-/// one-line error, through the window's error text. <see cref="PlaybackStatus.Changed"/> arrives on any thread; this
-/// marshals to the UI thread.
+/// Feeds <see cref="PlaybackStatus"/> into the <see cref="ScreenModel"/>: the buffering line (the 1 s starvation rule lives in
+/// the status) and a source failure's friendly line, which the screen shows as the error card. <see cref="PlaybackStatus.Changed"/>
+/// arrives on any thread, possibly under the source's starvation lock: this only queues to the UI thread, and reads the status
+/// there. The buffering line itself is drawn by <see cref="ScreenView"/> (with <see cref="BuildBufferingLine"/>), so a card hides it.
 /// </summary>
 sealed class StatusOverlay
 {
     readonly PlaybackStatus _status;
+    readonly ScreenModel _screen;
     readonly DispatcherQueue _queue;
-    readonly Action<string> _showError;
-    readonly FrameworkElement _bufferingLine;
+    readonly Action<string> _sourceError;
+    string? _reported;
     bool _closed;
 
-    public StatusOverlay(Grid root, PlaybackStatus status, DispatcherQueue queue, Action<string> showError)
+    /// <param name="sourceError">Called once per new friendly error line, on the UI thread.</param>
+    public StatusOverlay(PlaybackStatus status, ScreenModel screen, DispatcherQueue queue, Action<string> sourceError)
     {
         _status = status;
+        _screen = screen;
         _queue = queue;
-        _showError = showError;
-        _bufferingLine = BuildBufferingLine();
-        _bufferingLine.Visibility = Visibility.Collapsed;
-        root.Children.Add(_bufferingLine);
+        _sourceError = sourceError;
         status.Changed += OnChanged;
     }
 
@@ -38,6 +39,9 @@ sealed class StatusOverlay
         _closed = true;
         _status.Changed -= OnChanged;
     }
+
+    /// <summary>Retry (UI thread, with <see cref="PlaybackStatus.Reset"/>): the next error is reported even if its line is the same.</summary>
+    public void Reset() => _reported = null;
 
     void OnChanged()
     {
@@ -48,12 +52,17 @@ sealed class StatusOverlay
     void Render()
     {
         if (_closed) return;
-        var error = _status.Error;
-        _bufferingLine.Visibility = _status.ShowBuffering && error is null ? Visibility.Visible : Visibility.Collapsed;
-        if (error is not null) _showError(error);
+        _screen.SetBufferingLine(_status.ShowBuffering);
+        var current = _status.Error;
+        if (current is null) _reported = null; // cleared (Retry): the same line can be reported again
+        if (current is { } error && error != _reported)
+        {
+            _reported = error;
+            _sourceError(error);
+        }
     }
-
-    static FrameworkElement BuildBufferingLine()
+    /// <summary>The buffering line element (collapsed by the caller as needed); the overlay check draws the same one.</summary>
+    internal static FrameworkElement BuildBufferingLine()
     {
         var panel = new StackPanel
         {

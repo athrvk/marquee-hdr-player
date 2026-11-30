@@ -271,6 +271,9 @@ Visual reference: mockup C from the 2026-11-29 session. All text is white at rou
 - ↑ / ↓: volume.
 - Home: undo resume.
 
+M4 changed these keys by owner ruling (`A` / `S` / `C` cycle tracks, `T` opens the panel, ← 5 s / → 10 s): see "Owner rulings" in
+[2026-11-30-marquee-m4-ui-states-design.md](2026-11-30-marquee-m4-ui-states-design.md).
+
 **Milestone 1 risk check:** check every kind of drawing over DV video:
 - the paused dim layer and card;
 - **subtitles during playback**;

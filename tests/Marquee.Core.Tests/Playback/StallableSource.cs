@@ -8,7 +8,8 @@ namespace Marquee.Core.Tests.Playback;
 /// <summary>
 /// A file source whose reads and seeks can be held, like a server that stopped responding: while stalled, every call
 /// waits (counted in <see cref="HeldCalls"/>) until <see cref="Release"/>, or throws once interrupted (the interrupt
-/// is kept until <see cref="ClearInterrupt"/>). Held by a signal, never by a clock.
+/// is kept until <see cref="ClearInterrupt"/>). Held by a signal, never by a clock. A byte range can also be held for good
+/// (<see cref="HoldRangeForever"/>): no release, only interrupts.
 /// </summary>
 internal sealed class StallableSource(string path) : IByteSource
 {
@@ -21,6 +22,10 @@ internal sealed class StallableSource(string path) : IByteSource
     private int _held;
     private int _waiting;
     private int _interrupts;
+    private (long From, long To)? _heldRange;
+    private int _rangeHolds;
+    private int _rangeWaiting;
+    private bool _disposed;
 
     public long Length => _inner.Length;
     public bool CanSeek => _inner.CanSeek;
@@ -94,6 +99,98 @@ internal sealed class StallableSource(string path) : IByteSource
         }
     }
 
+    /// <summary>
+    /// Holds the bytes where the video runs from <paramref name="fromVideo"/> to <paramref name="toVideo"/> for good, like
+    /// a server that never answers for that range: there is no release (<see cref="Release"/> leaves it; only
+    /// <see cref="Dispose"/> ends it, or <see cref="ReleaseHeldRange"/>, which the tests of this hold never call). A read that reaches the range stops at its start; a read inside it waits, counted in
+    /// <see cref="RangeHolds"/>, and throws <see cref="ReadInterruptedException"/> once interrupted (after
+    /// <see cref="ClearInterrupt"/> it holds again). Seeks, and reads before or after the range, are free. Call it after
+    /// <paramref name="source"/> opened: the range must lie past the pump's read-ahead (asserted).
+    /// </summary>
+    public void HoldRangeForever(MarqueeSource source, TimeSpan fromVideo, TimeSpan toVideo)
+    {
+        long from = OffsetAfterVideo(path, fromVideo);
+        long to = OffsetAfterVideo(path, toVideo);
+        lock (_gate)
+        {
+            Assert.True(_inner.Position < from && from < to,
+                $"the held range [{from}, {to}) (video {fromVideo} to {toVideo}) must lie past the pump's read-ahead ({_inner.Position})");
+            _heldRange = (from, to);
+        }
+    }
+
+    /// <summary>
+    /// Holds a Matroska file's tail from its Cues element (the seek index, written after the last cluster) to the end, as
+    /// <see cref="HoldRangeForever"/> holds a range, until <see cref="ReleaseHeldRange"/>: FFmpeg reads the Cues on the
+    /// first seek, so that seek waits there. Call it after the source opened (the open reads the tail too).
+    /// </summary>
+    public void HoldMatroskaCues()
+    {
+        byte[] cuesId = [0x1C, 0x53, 0xBB, 0x6B];
+        var bytes = File.ReadAllBytes(path);
+        long from = bytes.AsSpan().LastIndexOf(cuesId); // the Cues element itself; the SeekHead's reference to it comes first
+        lock (_gate)
+        {
+            Assert.True(from > bytes.Length / 2 && _inner.Position < from,
+                $"the Cues at {from} of {bytes.Length} must lie at the tail, past the pump's read-ahead ({_inner.Position})");
+            _heldRange = (from, bytes.Length);
+        }
+    }
+
+    /// <summary>Ends the held range (only for a test that must let the held seek finish after its checks).</summary>
+    public void ReleaseHeldRange()
+    {
+        lock (_gate)
+        {
+            _heldRange = null;
+            Monitor.PulseAll(_gate);
+        }
+    }
+
+    /// <summary>How many reads have started waiting in the held range.</summary>
+    public int RangeHolds
+    {
+        get { lock (_gate) return _rangeHolds; }
+    }
+
+    /// <summary>
+    /// <see cref="HoldsTheSeek"/> for the held range: a seek interrupted the source after <paramref name="interruptsBefore"/>
+    /// interrupts, the pump took it (cleared the interrupt), and a read is waiting in the held range right now: the seek's
+    /// own read, which can't move on.
+    /// </summary>
+    public bool HoldsTheSeekInRange(int interruptsBefore)
+    {
+        lock (_gate) return _interrupts > interruptsBefore && !_interrupted && _rangeWaiting > 0;
+    }
+
+    private bool InHeldRange() => !_disposed && _heldRange is { } r && _inner.Position >= r.From && _inner.Position < r.To;
+
+    private void RangeGate()
+    {
+        lock (_gate)
+        {
+            if (!InHeldRange()) return;
+            _rangeHolds++;
+            _rangeWaiting++;
+            try
+            {
+                while (InHeldRange())
+                {
+                    if (_interrupted) throw new ReadInterruptedException();
+                    // Held for good, so nothing but an interrupt, Dispose or ReleaseHeldRange ends the wait: the hang guard
+                    // only fails a test that hangs here (it is never what a test measures).
+                    if (!Monitor.Wait(_gate, Guard.HangGuard))
+                        throw new TimeoutException("hung: a read held in the range was never interrupted, released or disposed");
+                }
+            }
+            finally
+            {
+                _rangeWaiting--;
+            }
+            ObjectDisposedException.ThrowIf(_disposed, this);
+        }
+    }
+
     /// <summary>The byte position at which a demuxer reading <paramref name="file"/> from the start has returned its first video packet at or after <paramref name="videoTime"/>.</summary>
     private static long OffsetAfterVideo(string file, TimeSpan videoTime)
     {
@@ -143,10 +240,16 @@ internal sealed class StallableSource(string path) : IByteSource
     public int Read(Span<byte> buffer)
     {
         Gate(read: true);
-        long? from;
-        lock (_gate) from = _pastStallFrom ? null : _stallFrom;
-        if (from is { } f && _inner.Position < f && _inner.Position + buffer.Length > f)
-            buffer = buffer[..(int)(f - _inner.Position)]; // stop exactly at the stall offset
+        RangeGate();
+        long? from, range;
+        lock (_gate)
+        {
+            from = _pastStallFrom ? null : _stallFrom;
+            range = _heldRange?.From;
+        }
+        foreach (var stop in new[] { from, range })
+            if (stop is { } f && _inner.Position < f && _inner.Position + buffer.Length > f)
+                buffer = buffer[..(int)(f - _inner.Position)]; // stop exactly at the stall offset, or the held range
         return _inner.Read(buffer);
     }
 
@@ -175,6 +278,11 @@ internal sealed class StallableSource(string path) : IByteSource
 
     public void Dispose()
     {
+        lock (_gate)
+        {
+            _disposed = true; // ends the held range's wait
+            Monitor.PulseAll(_gate);
+        }
         Release();
         _inner.Dispose();
     }

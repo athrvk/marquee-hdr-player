@@ -863,6 +863,147 @@ public class PacketPumpTests
         Assert.Equal(TimeSpan.FromSeconds(22), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
     }
 
+    /// <summary>A seekable pump over <paramref name="reader"/> whose seek callback is <paramref name="seek"/>.</summary>
+    private static PacketPump PumpWithSeek(
+        TimelineReader reader, IReadOnlyList<PumpStream> streams, Action<TimeSpan> seek, Action<string>? log = null) =>
+        new(reader.TryRead, streams, log: log, seek: seek, interrupt: reader.Interrupt, clearInterrupt: reader.ClearInterrupt);
+
+    [Fact]
+    public async Task A_seek_that_fails_once_resumes_at_the_old_position_and_keeps_playing()
+    {
+        // The seek callback fails for 15 s only (say the server errors on that range). Playback must not end: the pump
+        // re-seeks to the old position, the newest video sample served (2.5 s), not the read-ahead edge (video is read
+        // ahead up to 5 s: audio's queue of 20 is full at 4.75 s). The failed seek's task completes with the re-seek's
+        // actual start: the keyframe at or before 2.5 s, so never ahead of what was served.
+        var logs = new ConcurrentQueue<string>();
+        var packets = Interleaved(20);
+        var reader = new TimelineReader(packets, Video);
+        var failing = TimeSpan.FromSeconds(15);
+        var attempts = new ConcurrentQueue<TimeSpan>();
+        using var pump = PumpWithSeek(reader, [VideoLane(100), Passthrough(Audio, 20)], t =>
+        {
+            attempts.Enqueue(t);
+            if (t == failing) throw new IOException("the server answered 503");
+            reader.Seek(t);
+        }, logs.Enqueue);
+        pump.Start();
+        Guard.WaitUntil(() => pump.IsIdle, "the pump blocked on the full audio queue");
+        TimeSpan served = default;
+        for (int i = 0; i < 6; i++) served = (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp; // 0 to 2.5 s
+        Assert.Equal(TimeSpan.FromSeconds(2.5), served);
+        var generation = pump.Generation;
+
+        var start = await pump.SeekAsync(failing).WaitAsync(Wait);
+
+        Assert.Equal(TimeSpan.FromSeconds(2), start); // the keyframe at or before what was served
+        Assert.True(start <= served, $"resumed at {start}, ahead of the {served} served");
+        Assert.Equal([failing, served], attempts); // the failed seek, then the resume: once each
+        Assert.Contains("seek to 00:00:15 failed (the server answered 503); staying at 00:00:02.5000000", logs);
+        Assert.Equal(generation + 1, pump.Generation); // the resume keeps the failed seek's generation
+
+        var video = new List<PumpSample>();
+        while (await pump.ReadAsync(Video).WaitAsync(Wait) is { } v) video.Add(v);
+        Assert.True(video[0].IsKeyframe);
+        Assert.Equal( // from the start to the end, nothing repeated or lost
+            packets.Where(p => p.StreamIndex == Video && p.Timestamp >= start).Select(p => p.Timestamp),
+            video.Select(s => s.Timestamp));
+        Assert.All(video, s => Assert.Equal(pump.Generation, s.Generation));
+        Assert.Equal(start, (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith); // played on to the end: the failure did not end it
+    }
+
+    [Fact]
+    public async Task A_failed_resume_seek_ends_the_pump()
+    {
+        // The seek fails, then the resume seek fails too, as it does once the byte source has given up for good (the
+        // source keeps its failure, and the demuxer's Seek rethrows it first). Only one recovery: the pump ends. Nothing
+        // was served, so the resume falls back to the seek gate's resume point (the last video packet handed on, 5 s).
+        var logs = new ConcurrentQueue<string>();
+        var reader = new TimelineReader(Interleaved(20), Video);
+        var failing = TimeSpan.FromSeconds(15);
+        var attempts = new ConcurrentQueue<TimeSpan>();
+        using var pump = PumpWithSeek(reader, [VideoLane(100), Passthrough(Audio, 20)], t =>
+        {
+            attempts.Enqueue(t);
+            if (t == failing) throw new IOException("the server answered 503");
+            throw new SourceFailedException("gave up after 90 s: no response");
+        }, logs.Enqueue);
+        pump.Start();
+        Guard.WaitUntil(() => pump.IsIdle, "the pump blocked on the full audio queue");
+
+        var start = pump.SeekAsync(failing);
+
+        await pump.Exited.WaitAsync(Wait);
+        Assert.Equal(failing, await start.WaitAsync(Wait)); // never faults: the pump stopped, so it gets the target
+        Assert.Equal([failing, TimeSpan.FromSeconds(5)], attempts); // one resume, not a second
+        Assert.Contains(logs, l => l.Contains("staying at 00:00:05", StringComparison.Ordinal));
+        Assert.Equal(EndReason.SourceFailed, pump.EndedWith);
+        Assert.Equal("gave up after 90 s: no response", pump.EndDetail);
+        Assert.Null(await pump.ReadAsync(Video).WaitAsync(Wait));
+    }
+
+    [Fact]
+    public async Task A_phantom_reseek_that_fails_still_ends_the_pump()
+    {
+        // Only a requested seek is recovered: the re-seek of a phantom interrupt failing ends playback, as before.
+        var logs = new ConcurrentQueue<string>();
+        var reader = new TimelineReader(Interleaved(20), Video) { BlockAt = 25 };
+        var attempts = new ConcurrentQueue<TimeSpan>();
+        using var pump = PumpWithSeek(reader, [VideoLane(100), Passthrough(Audio, 100)], t =>
+        {
+            attempts.Enqueue(t);
+            throw new IOException("the server answered 503");
+        }, logs.Enqueue);
+        pump.Start();
+        Guard.WaitUntil(() => reader.Blocked, "the reader blocking");
+
+        reader.Interrupt(); // nobody asked for a seek
+
+        await pump.Exited.WaitAsync(Wait);
+        Assert.Single(attempts);
+        Assert.Equal(EndReason.SourceFailed, pump.EndedWith);
+        Assert.Equal("IOException: the server answered 503", pump.EndDetail);
+        Assert.DoesNotContain(logs, l => l.Contains("staying at", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_seek_that_fails_after_a_newer_seek_came_in_gives_way_to_it()
+    {
+        // The seek to 10 s is still in its callback when a seek to 15 s comes in, then fails. The newer seek runs instead
+        // of a resume to the old position, and both tasks get its start.
+        var logs = new ConcurrentQueue<string>();
+        var reader = new TimelineReader(Interleaved(20), Video);
+        var first = TimeSpan.FromSeconds(10);
+        var attempts = new ConcurrentQueue<TimeSpan>();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var pump = PumpWithSeek(reader, [VideoLane(100), Passthrough(Audio, 20)], t =>
+        {
+            attempts.Enqueue(t);
+            if (t == first)
+            {
+                entered.Set();
+                if (!release.Wait(Wait)) throw new TimeoutException("hang guard: the test never released the seek");
+                throw new IOException("the server answered 503");
+            }
+            reader.Seek(t);
+        }, logs.Enqueue);
+        pump.Start();
+        Guard.WaitUntil(() => pump.IsIdle, "the pump blocked on the full audio queue");
+
+        var older = pump.SeekAsync(first);
+        Assert.True(entered.Wait(Wait), "hung: the first seek's callback");
+        var newer = pump.SeekAsync(TimeSpan.FromSeconds(15));
+        release.Set();
+
+        Assert.Equal(TimeSpan.FromSeconds(14), await newer.WaitAsync(Wait));
+        Assert.Equal(TimeSpan.FromSeconds(14), await older.WaitAsync(Wait));
+        Assert.Equal([first, TimeSpan.FromSeconds(15)], attempts); // no resume to the old position in between
+        Assert.DoesNotContain(logs, l => l.Contains("staying at", StringComparison.Ordinal));
+        Assert.Equal(TimeSpan.FromSeconds(14), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        Assert.Null(pump.EndedWith);
+    }
+
     [Fact]
     public async Task Seek_after_dispose_or_failure_completes_with_the_target()
     {
@@ -1044,6 +1185,38 @@ public class PacketPumpTests
     }
 
     [Fact]
+    public async Task A_failed_seek_with_an_audio_lane_swap_on_an_audio_only_file_resumes_at_the_served_position()
+    {
+        // Audio only, with a swap bound to the seek that fails. The swap is applied before the seek callback, and it makes
+        // the seek gate forget the old track, so the gate's resume point would be 0. The old position is what the lane
+        // served, taken when the seek was asked for: 3 s. The new track plays on from there.
+        var logs = new ConcurrentQueue<string>();
+        var reader = new TimelineReader(TwoAudioTracks(20, withVideo: false), videoStream: null);
+        var failing = TimeSpan.FromSeconds(15);
+        var attempts = new ConcurrentQueue<TimeSpan>();
+        using var pump = PumpWithSeek(reader, [Passthrough(Audio, 4)], t =>
+        {
+            attempts.Enqueue(t);
+            if (t == failing) throw new IOException("the server answered 503");
+            reader.Seek(t);
+        }, logs.Enqueue);
+        pump.Start();
+        TimeSpan served = default;
+        for (int i = 0; i < 13; i++) served = (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp; // 0 to 3 s
+        Assert.Equal(TimeSpan.FromSeconds(3), served);
+
+        pump.ReplaceAudioLaneOnNextSeek(Passthrough(OtherAudio, 4));
+        var start = await pump.SeekAsync(failing).WaitAsync(Wait);
+
+        Assert.Equal(served, start); // audio starts exactly where it was (no trim needed: a sample starts at 3 s)
+        Assert.Equal([failing, served], attempts);
+        Assert.Contains("seek to 00:00:15 failed (the server answered 503); staying at 00:00:03", logs);
+        var sample = (await pump.ReadAsync(Audio).WaitAsync(Wait))!;
+        Assert.Equal((OtherAudio, served, pump.Generation), (sample.StreamIndex, sample.Timestamp, sample.Generation));
+        Assert.Null(pump.EndedWith);
+    }
+
+    [Fact]
     public void Replacing_the_audio_lane_is_refused_without_a_seek_a_single_audio_lane_or_for_video()
     {
         var packets = TwoAudioTracks(2);
@@ -1144,5 +1317,282 @@ public class PacketPumpTests
         // From the seek on, the sink is fed in file order from where the demuxer landed.
         var after = fed.Where(f => f.Timestamp >= actual && f.Generation == 1).Select(f => f.Timestamp).ToArray();
         Assert.Equal(TimeSpan.FromSeconds(8), after[0]);
+    }
+
+    // ---- Retargeting (M4) ----
+
+    /// <summary>
+    /// A read held inside a seek callback, like a demuxer seek stuck behind a server that stopped responding. The tests
+    /// never call <see cref="Release"/>: only an interrupt ends a wait (with <see cref="ReadInterruptedException"/>), and the
+    /// interrupt is kept until <see cref="Clear"/>, like a sticky source's, so entered again after the pump cleared it, it
+    /// holds again. The wait's own timeout is only a hang guard.
+    /// </summary>
+    private sealed class SeekHold
+    {
+        private readonly object _gate = new();
+        private bool _interrupted;
+        private bool _released;
+        private int _waiting;
+        private int _entered;
+
+        /// <summary>Whether the hold was opened (the server answered). Never, in these tests.</summary>
+        public bool Released { get { lock (_gate) return _released; } }
+
+        /// <summary>Opens the hold for good: a waiting read returns normally. Unused by the retarget tests, by design.</summary>
+        public void Release()
+        {
+            lock (_gate)
+            {
+                _released = true;
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        /// <summary>How many times a callback entered the hold.</summary>
+        public int Entered { get { lock (_gate) return _entered; } }
+
+        /// <summary>A callback is waiting in the hold right now.</summary>
+        public bool Holding { get { lock (_gate) return _waiting > 0; } }
+
+        public void Interrupt()
+        {
+            lock (_gate)
+            {
+                _interrupted = true;
+                Monitor.PulseAll(_gate);
+            }
+        }
+
+        public void Clear()
+        {
+            lock (_gate) _interrupted = false;
+        }
+
+        public void Enter()
+        {
+            lock (_gate)
+            {
+                _entered++;
+                _waiting++;
+                try
+                {
+                    while (!_interrupted && !_released)
+                        if (!Monitor.Wait(_gate, Wait)) throw new TimeoutException("hang guard: the held seek was never interrupted");
+                    if (_interrupted) throw new ReadInterruptedException();
+                }
+                finally
+                {
+                    _waiting--;
+                }
+            }
+        }
+    }
+
+    /// <summary>A seekable pump whose interrupts reach both <paramref name="reader"/> and <paramref name="hold"/>.</summary>
+    private static PacketPump HeldSeekPump(
+        TimelineReader reader, IReadOnlyList<PumpStream> streams, SeekHold hold, Action<TimeSpan> seek, Action<string>? log = null) =>
+        new(reader.TryRead, streams, log: log, seek: seek,
+            interrupt: () =>
+            {
+                reader.Interrupt();
+                hold.Interrupt();
+            },
+            clearInterrupt: () =>
+            {
+                reader.ClearInterrupt();
+                hold.Clear();
+            });
+
+    [Fact]
+    public async Task A_retarget_while_the_first_seek_is_stalled_lands_on_the_second_target()
+    {
+        // The seek to 41 s is held in its callback by a read that is never released (only an interrupt ends it, and taken
+        // again it would hold again). So the 41 s seek's task can only complete by the retarget replacing it: with 23 s's start.
+        var first = TimeSpan.FromSeconds(41);
+        var second = TimeSpan.FromSeconds(23);
+        var reader = new TimelineReader(Interleaved(60), Video);
+        var hold = new SeekHold();
+        var attempts = new ConcurrentQueue<TimeSpan>();
+        using var pump = HeldSeekPump(reader, [VideoLane(100), Passthrough(Audio, 100)], hold, t =>
+        {
+            attempts.Enqueue(t);
+            if (t == first) hold.Enter();
+            reader.Seek(t);
+        });
+        pump.Start();
+        int generation = pump.Generation;
+
+        var seek = pump.SeekAsync(first);
+        Guard.WaitUntil(() => hold.Holding, "the first seek held in its callback");
+
+        Assert.True(pump.TryRetarget(second));
+
+        Assert.Equal(TimeSpan.FromSeconds(22), await seek.WaitAsync(Wait)); // the keyframe at or before 23 s; never 40 s
+        Assert.Equal([first, second], attempts);
+        Assert.Equal([second], reader.Seeks); // the demuxer never got to the first target
+        Assert.Equal(1, hold.Entered); // the hold was left by the retarget's interrupt only, and never entered again
+        Assert.False(hold.Released); // still held: the first target's read never got through
+        Assert.Equal(generation + 2, pump.Generation); // the seek's, then the retarget's
+        var video = (await pump.ReadAsync(Video, pump.Generation).WaitAsync(Wait)).Sample!;
+        Assert.True(video.IsKeyframe);
+        Assert.Equal((TimeSpan.FromSeconds(22), pump.Generation), (video.Timestamp, video.Generation));
+        Assert.Equal(TimeSpan.FromSeconds(22), (await pump.ReadAsync(Audio, pump.Generation).WaitAsync(Wait)).Sample!.Timestamp);
+        Assert.False(pump.TryRetarget(first)); // landed: nothing to retarget
+    }
+
+    [Fact]
+    public async Task A_retarget_while_the_read_after_the_first_seek_is_stalled_lands_on_the_second_target()
+    {
+        // The demuxer seek to 41 s succeeded, but the read of its keyframe never returns: no seek is pending any more, and
+        // the start is still unknown. Small queues, so nothing reads ahead as far as the blocked packet after the retarget.
+        var first = TimeSpan.FromSeconds(41);
+        var second = TimeSpan.FromSeconds(23);
+        var packets = Interleaved(60);
+        var reader = new TimelineReader(packets, Video)
+        {
+            BlockAt = packets.FindIndex(p => p.StreamIndex == Video && p.Timestamp == TimeSpan.FromSeconds(40)),
+        };
+        using var pump = SeekablePump(reader, [VideoLane(10), Passthrough(Audio, 10)]);
+        pump.Start();
+        int generation = pump.Generation;
+
+        var seek = pump.SeekAsync(first);
+        Guard.WaitUntil(() => reader.Blocked && reader.Seeks.Count == 1, "the read after the first seek blocking");
+
+        Assert.True(pump.TryRetarget(second));
+
+        Assert.Equal(TimeSpan.FromSeconds(22), await seek.WaitAsync(Wait));
+        Assert.Equal([first, second], reader.Seeks);
+        Assert.Equal(generation + 2, pump.Generation);
+        var video = (await pump.ReadAsync(Video, pump.Generation).WaitAsync(Wait)).Sample!;
+        Assert.True(video.IsKeyframe);
+        Assert.Equal((TimeSpan.FromSeconds(22), pump.Generation), (video.Timestamp, video.Generation));
+    }
+
+    [Fact]
+    public async Task Retarget_after_the_start_is_known_returns_false_and_keeps_the_generation()
+    {
+        var reader = new TimelineReader(Interleaved(60), Video);
+        using var pump = SeekablePump(reader, [VideoLane(100), Passthrough(Audio, 100)]);
+        Assert.False(pump.TryRetarget(TimeSpan.FromSeconds(23))); // no seek at all
+        using var cannotSeek = new PacketPump(new FakeReader([]).TryRead, [Passthrough(Video, 4)]);
+        Assert.False(cannotSeek.TryRetarget(TimeSpan.FromSeconds(23)));
+        pump.Start();
+        Assert.Equal(TimeSpan.FromSeconds(40), await pump.SeekAsync(TimeSpan.FromSeconds(41)).WaitAsync(Wait));
+        int generation = pump.Generation;
+        int interrupts = reader.Interrupts;
+
+        Assert.False(pump.TryRetarget(TimeSpan.FromSeconds(23)));
+
+        Assert.Equal(generation, pump.Generation);
+        Assert.Equal(interrupts, reader.Interrupts); // not even an interrupt, which would be a phantom
+        Assert.Equal([TimeSpan.FromSeconds(41)], reader.Seeks);
+        var video = (await pump.ReadAsync(Video, generation).WaitAsync(Wait)).Sample!;
+        Assert.True(video.IsKeyframe);
+        Assert.Equal(TimeSpan.FromSeconds(40), video.Timestamp);
+    }
+
+    [Fact]
+    public async Task Retarget_is_refused_for_a_seek_bound_to_a_lane_swap()
+    {
+        // Refused while the swap is bound (the pump isn't running, so nothing took the seek), and still refused once the pump
+        // applied it and the seek is held in its callback: that generation is the new track's.
+        var first = TimeSpan.FromSeconds(9);
+        var second = TimeSpan.FromSeconds(15);
+        var reader = new TimelineReader(TwoAudioTracks(20), Video);
+        var hold = new SeekHold();
+        var lanes = new ConcurrentQueue<int>();
+        using var pump = new PacketPump(
+            reader.TryRead, [VideoLane(4), Passthrough(Audio, 4)],
+            seek: t =>
+            {
+                if (t == first) hold.Enter();
+                reader.Seek(t);
+            },
+            interrupt: () =>
+            {
+                reader.Interrupt();
+                hold.Interrupt();
+            },
+            clearInterrupt: () =>
+            {
+                reader.ClearInterrupt();
+                hold.Clear();
+            },
+            laneReplaced: s => lanes.Enqueue(s.Index));
+        pump.ReplaceAudioLaneOnNextSeek(Passthrough(OtherAudio, 4));
+        var seek = pump.SeekAsync(first);
+        int generation = pump.Generation;
+        int interrupts = reader.Interrupts;
+
+        Assert.False(pump.TryRetarget(second));
+        Assert.Equal((generation, interrupts), (pump.Generation, reader.Interrupts));
+
+        pump.Start();
+        Guard.WaitUntil(() => hold.Holding, "the swapping seek held in its callback");
+        Assert.Equal([OtherAudio], lanes); // applied before the callback
+
+        Assert.False(pump.TryRetarget(second));
+        Assert.Equal((generation, interrupts), (pump.Generation, reader.Interrupts));
+        Assert.True(hold.Holding);
+
+        // The caller queues instead: a seek of its own replaces the held one, and both tasks get its start.
+        Assert.Equal(TimeSpan.FromSeconds(14), await pump.SeekAsync(second).WaitAsync(Wait));
+        Assert.Equal(TimeSpan.FromSeconds(14), await seek.WaitAsync(Wait));
+        var audio = (await pump.ReadAsync(Audio, pump.Generation).WaitAsync(Wait)).Sample!;
+        Assert.Equal((OtherAudio, TimeSpan.FromSeconds(14)), (audio.StreamIndex, audio.Timestamp));
+    }
+
+    [Fact]
+    public async Task Retarget_is_refused_for_a_resume_seek_or_a_phantom_reseek()
+    {
+        // A resume seek (the failed seek's recovery to the old position) held in its callback: refused.
+        var reader = new TimelineReader(Interleaved(20), Video);
+        var failing = TimeSpan.FromSeconds(15);
+        var hold = new SeekHold();
+        using var pump = HeldSeekPump(reader, [VideoLane(100), Passthrough(Audio, 20)], hold, t =>
+        {
+            if (t == failing) throw new IOException("the server answered 503");
+            if (t == TimeSpan.FromSeconds(2.5)) hold.Enter(); // the resume seek, to what was served
+            reader.Seek(t);
+        });
+        pump.Start();
+        Guard.WaitUntil(() => pump.IsIdle, "the pump blocked on the full audio queue");
+        for (int i = 0; i < 6; i++) await pump.ReadAsync(Video).WaitAsync(Wait); // 0 to 2.5 s served
+        var failed = pump.SeekAsync(failing);
+        Guard.WaitUntil(() => hold.Holding, "the resume seek held in its callback");
+        int generation = pump.Generation;
+        int interrupts = reader.Interrupts;
+
+        Assert.False(pump.TryRetarget(TimeSpan.FromSeconds(5)));
+        Assert.Equal((generation, interrupts), (pump.Generation, reader.Interrupts));
+        Assert.Equal(TimeSpan.FromSeconds(4), await pump.SeekAsync(TimeSpan.FromSeconds(5)).WaitAsync(Wait)); // queued instead
+        Assert.Equal(TimeSpan.FromSeconds(4), await failed.WaitAsync(Wait));
+
+        // A phantom re-seek while a seek's start is still unknown, held in its callback: refused.
+        var packets = Interleaved(20);
+        var blocked = new TimelineReader(packets, Video)
+        {
+            BlockAt = packets.FindIndex(p => p.StreamIndex == Video && p.Timestamp == TimeSpan.FromSeconds(8)),
+        };
+        var phantomHold = new SeekHold();
+        int calls = 0;
+        using var other = HeldSeekPump(blocked, [VideoLane(10), Passthrough(Audio, 10)], phantomHold, t =>
+        {
+            if (Interlocked.Increment(ref calls) == 2) phantomHold.Enter(); // the phantom's re-seek
+            blocked.Seek(t);
+        });
+        other.Start();
+        var seek = other.SeekAsync(TimeSpan.FromSeconds(9));
+        Guard.WaitUntil(() => blocked.Blocked && blocked.Seeks.Count == 1, "the read after the seek blocking");
+        blocked.Interrupt(); // nobody asked for a seek
+        Guard.WaitUntil(() => phantomHold.Holding, "the phantom re-seek held in its callback");
+        generation = other.Generation;
+        interrupts = blocked.Interrupts;
+
+        Assert.False(other.TryRetarget(TimeSpan.FromSeconds(5)));
+        Assert.Equal((generation, interrupts), (other.Generation, blocked.Interrupts));
+        Assert.Equal(TimeSpan.FromSeconds(4), await other.SeekAsync(TimeSpan.FromSeconds(5)).WaitAsync(Wait));
+        Assert.Equal(TimeSpan.FromSeconds(4), await seek.WaitAsync(Wait));
     }
 }

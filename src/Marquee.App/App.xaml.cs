@@ -29,7 +29,7 @@ public partial class App : Application
         AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreHdr();
     }
 
-    // Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check]
+    // Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check] [--seek-test] [--volume-check]
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         var raw = Environment.GetCommandLineArgs().Skip(1).ToArray();

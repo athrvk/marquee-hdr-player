@@ -17,6 +17,9 @@ namespace Marquee.App;
 /// </summary>
 sealed class SubtitleOverlay
 {
+    /// <summary>The line's distance from the bottom edge with the bar hidden.</summary>
+    const double RestingBottom = 90;
+
     readonly DispatcherQueue _queue;
     readonly FrameworkElement _host;
     readonly TextBlock _text;
@@ -37,6 +40,12 @@ sealed class SubtitleOverlay
         if (_queue.HasThreadAccess) Render(text);
         else _queue.TryEnqueue(() => Render(text));
     }
+
+    /// <summary>
+    /// Moves the line up by <paramref name="offset"/> px above its resting place (the bottom bar's controls height while the bar
+    /// shows, 0 otherwise). UI thread only.
+    /// </summary>
+    public void SetBottomOffset(double offset) => _host.Margin = new Thickness(0, 0, 0, RestingBottom + Math.Max(0, offset));
 
     public void Close()
     {
@@ -69,7 +78,7 @@ sealed class SubtitleOverlay
         var shadowHost = new Grid { IsHitTestVisible = false };
         var host = new Grid
         {
-            Margin = new Thickness(0, 0, 0, 90),
+            Margin = new Thickness(0, 0, 0, RestingBottom),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom,
             IsHitTestVisible = false,

@@ -1,0 +1,21 @@
+using System.Globalization;
+using Marquee.Core.Tracks;
+
+namespace Marquee.Core.Screen;
+
+/// <summary>Pure text for the brief on-screen notices.</summary>
+public static class Notices
+{
+    public const string NoSubtitles = "No subtitles";
+    public const string Muted = "Muted";
+
+    public static string Audio(AudioTrack track, bool onlyTrack) =>
+        "Audio · " + track.Label + (onlyTrack ? " (only track)" : "");
+
+    public static string Subtitles(SubtitleTrack? track) =>
+        "Subtitles · " + (track is null ? "Off" : track.Label);
+
+    /// <summary>Volume 0..1 as a whole percent, halves rounding away from zero.</summary>
+    public static string Volume(double volume) =>
+        string.Create(CultureInfo.InvariantCulture, $"Volume {Math.Round(volume * 100, MidpointRounding.AwayFromZero):0}%");
+}

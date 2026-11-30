@@ -96,7 +96,23 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// queued sample carries its generation. <see cref="SeekGate"/> decides the actual start and keeps audio in sync. An
 /// interrupted read with no seek pending (a phantom) is recovered by re-seeking to the resume point, without a new
 /// generation. At the end of the media a seekable pump parks instead of exiting, so a later seek can play on:
-/// <c>onEnded</c>(EndOfMedia) is raised once per run to the end. A failure stays terminal: the pump exits.
+/// <c>onEnded</c>(EndOfMedia) is raised once per run to the end. A reader failure stays terminal: the pump exits.
+/// </para>
+/// <para>
+/// Replacing a seek: a newer <see cref="SeekAsync"/> before a seek's start is known replaces it (stalled in its callback,
+/// interrupted and waiting to be retried, or stalled in a read after its demuxer seek): only the pending-seek slot
+/// changes, in a new generation, with the same interrupt under the same lock, and the pump lands once, on the newest
+/// target, whose start completes every waiting task. <see cref="TryRetarget"/> (M4, for scrubbing) does the same without
+/// a task of its own, so the seek's own task gets the new target's start; it is refused (changing nothing) once the start
+/// is known, and for a phantom re-seek, a resume seek or a seek with an audio-lane swap bound to it.
+/// </para>
+/// <para>
+/// A failed seek (M4): when the callback of a requested seek throws anything but <see cref="ReadInterruptedException"/>,
+/// the pump logs <c>seek to &lt;target&gt; failed (&lt;message&gt;); staying at &lt;resume&gt;</c> and replaces the
+/// pending seek with a resume seek to the old position (the newest sample the video lane, or for an audio-only file the
+/// audio lane, served before the seek was asked for; see <see cref="StayAtOldPosition"/>), in the same generation; the
+/// seek's task completes with the resume seek's actual start. That is recovered once: a failing resume seek, like a
+/// failing phantom re-seek, ends the pump (SourceFailed), so a byte source that has given up still ends playback.
 /// </para>
 /// <para>
 /// Switching audio (M3): the pump has at most one audio lane, and <see cref="ReplaceAudioLaneOnNextSeek"/> stages another
@@ -133,6 +149,7 @@ internal sealed class PacketPump : IDisposable
 
     private readonly PacketReader _reader;
     private readonly Dictionary<int, Lane> _lanes; // by the index each lane was created with; never changes
+    private readonly Lane _anchorLane; // the video lane, else the first (the audio lane); the SeekGate's anchor at creation
     private readonly Dictionary<int, Lane> _routes; // pump thread only: by the stream each lane plays now
     private readonly Dictionary<int, PumpStream> _sinks; // by stream; never changes (see the class notes)
     private readonly Action<PumpStream>? _laneReplaced;
@@ -162,6 +179,7 @@ internal sealed class PacketPump : IDisposable
     private PendingSeek? _pending;     // guarded by _gate: kept until a demuxer seek for it succeeds
     private TimeSpan _latestTarget;    // guarded by _gate: the newest SeekAsync target
     private readonly List<TaskCompletionSource<TimeSpan>> _startWaiters = []; // guarded by _gate
+    private AwaitedSeek? _awaited;     // guarded by _gate: the seek the start waiters await; null once they are taken
     private PumpStream? _laneForNextSeek; // guarded by _gate: staged by ReplaceAudioLaneOnNextSeek, for the next SeekAsync
     private PumpStream? _laneToApply;     // guarded by _gate: bound to a SeekAsync's generation; the pump thread applies it
     private int _started;
@@ -171,15 +189,31 @@ internal sealed class PacketPump : IDisposable
     private long _waitingFrom; // guarded by _gate: _wakes when the pump thread began its current wait
     private bool _inWait;      // guarded by _gate: the pump thread is inside Monitor.Wait
 
-    /// <summary>A seek for the pump thread to run. A phantom recovery keeps the generation (see the class notes).</summary>
-    private sealed record PendingSeek(TimeSpan Target, bool Phantom);
+    /// <summary>
+    /// A seek for the pump thread to run. A phantom recovery keeps the generation (see the class notes); so does a resume
+    /// seek, which replaces a requested seek whose callback failed (see <see cref="StayAtOldPosition"/>).
+    /// <see cref="Served"/> is the old position for a requested seek: the newest sample the anchor lane served before it
+    /// was asked for (null if none; always null for a phantom).
+    /// </summary>
+    private sealed record PendingSeek(TimeSpan Target, bool Phantom, bool Resume = false, TimeSpan? Served = null);
+
+    /// <summary>
+    /// The seek whose start the start waiters await, from <see cref="SeekAsync"/> until its start is known (or the pump
+    /// stops). It outlives the <see cref="PendingSeek"/>, which is cleared once the demuxer seek succeeded, while the start
+    /// is still unknown (a read after the seek can stall too). <see cref="Served"/> is that seek's old position (as on
+    /// <see cref="PendingSeek"/>); <see cref="Resume"/> is set once a resume seek replaced it (see
+    /// <see cref="StayAtOldPosition"/>); <see cref="SwapBound"/> when an audio-lane swap is bound to it. The last two
+    /// refuse a <see cref="TryRetarget"/>.
+    /// </summary>
+    private sealed record AwaitedSeek(TimeSpan? Served, bool Resume, bool SwapBound);
 
     private enum PushResult { Added, Stale, Stopped }
 
     /// <param name="seek">
     /// Runs on the pump thread for each seek: the demuxer seek (backward to a keyframe), then decoder flushes. A
-    /// <see cref="ReadInterruptedException"/> from it is retried; any other exception fails the pump. Without it the
-    /// pump can't seek and exits at the end of the stream.
+    /// <see cref="ReadInterruptedException"/> from it is retried. Any other exception from a requested seek is logged and
+    /// playback stays at the old position (a resume seek, once); from that resume seek or a phantom re-seek, it fails the
+    /// pump (see the class notes). Without it the pump can't seek and exits at the end of the stream.
     /// </param>
     /// <param name="interrupt">Wakes a blocked reader call (the byte source's <c>InterruptRead</c>); called under the pump's lock.</param>
     /// <param name="clearInterrupt">Drops a kept interrupt (the source's <c>ClearInterrupt</c>); called on the pump thread under the pump's lock.</param>
@@ -208,6 +242,7 @@ internal sealed class PacketPump : IDisposable
             throw new ArgumentException("each stream can be given once", nameof(streams));
         _reader = reader;
         _lanes = lanes.ToDictionary(s => s.Index, s => new Lane(s));
+        _anchorLane = _lanes[(lanes.FirstOrDefault(s => s.IsVideo) ?? lanes[0]).Index]; // an audio swap keeps the Lane
         _routes = new Dictionary<int, Lane>(_lanes);
         _sinks = streams.Where(s => s.Sink is not null).ToDictionary(s => s.Index);
         ArgumentOutOfRangeException.ThrowIfLessThan(overflowCeilingBytes, overflowLimitBytes);
@@ -271,9 +306,10 @@ internal sealed class PacketPump : IDisposable
     /// the first video keyframe after the demuxer's backward seek, or, without video, of the first audio sample that
     /// does not end at or before the target. From the moment this is called nothing queued before it is handed out
     /// (see the class notes); consumers reading for an older generation get <see cref="PumpRead.Stale"/>, the others
-    /// (also those already waiting) get the samples after the seek. A newer seek before the
-    /// start is known supersedes this one, and both tasks get the newer start. The task never faults: if the pump
-    /// stops first (Dispose, a failure) or the media ends before a start shows, it completes with the target.
+    /// (also those already waiting) get the samples after the seek. A newer seek (or a <see cref="TryRetarget"/>) before the
+    /// start is known supersedes this one, and both tasks get the newer start. If the seek itself fails, playback stays
+    /// at the old position and the task gets that resume seek's start (see the class notes). The task never faults: if
+    /// the pump stops first (Dispose, a failure) or the media ends before a start shows, it completes with the target.
     /// </summary>
     public Task<TimeSpan> SeekAsync(TimeSpan target)
     {
@@ -283,18 +319,6 @@ internal sealed class PacketPump : IDisposable
         lock (_gate)
         {
             if (_stopping || _terminated) return Task.FromResult(target);
-            Volatile.Write(ref _generation, _generation + 1);
-            foreach (var lane in _lanes.Values) lane.Reset();
-            _overflowBytes = 0;
-            _softBudgetExceeded = false;
-            _firstTimestamp = null;
-            _demuxPosition = null;
-            _ended = false;
-            _parked = false;
-            Volatile.Write(ref _endReason, -1);
-            Volatile.Write(ref _endDetail, null);
-            _latestTarget = target;
-            _pending = new PendingSeek(target, Phantom: false);
             if (_laneForNextSeek is { } staged)
             {
                 // This generation is the new track's: the pump thread applies the swap when it takes this seek (or a newer one).
@@ -302,13 +326,66 @@ internal sealed class PacketPump : IDisposable
                 _laneForNextSeek = null;
             }
             _startWaiters.Add(start);
-            // With the pending seek, under the pump's lock (protocol (a)): the pump takes both, or neither, in one step.
-            _interrupt?.Invoke();
-            Wake(); // wakes the pump waiting for room or parked at the end
-            waiters = TakeWaiters(); // so consumers of the old position find out (the rest wait again)
+            waiters = BeginSeek(target, swapBound: _laneToApply is not null);
         }
         foreach (var w in waiters) w.TrySetResult();
         return start.Task;
+    }
+
+    /// <summary>
+    /// Retargets the seek whose start is still unknown to <paramref name="target"/> (in the stream's timestamps), as a newer
+    /// <see cref="SeekAsync"/> would, but adding no task: the seek's own task (and any it superseded) completes with the
+    /// new target's start. Callable from any thread. Under the pump's lock it succeeds only when a seek's start is still
+    /// unknown (it may be stalled in its callback, interrupted and waiting to be retried, or stalled in a read after its
+    /// demuxer seek succeeded), the pump isn't stopping or stopped, no phantom re-seek is pending, the seek isn't a resume
+    /// seek (see <see cref="StayAtOldPosition"/>), and no audio-lane swap is bound to it (staged for it, or already applied
+    /// by it: that generation is the new track's). Then, in that one lock section, it starts a new generation, replaces the
+    /// pending seek and calls <c>interrupt</c>, exactly as <see cref="SeekAsync"/> does (the interrupt protocol is
+    /// unchanged), carrying the seek's old position forward for a later failure. A lane staged by
+    /// <see cref="ReplaceAudioLaneOnNextSeek"/> stays staged for the next <see cref="SeekAsync"/>. Otherwise it returns
+    /// false and changes nothing (no generation, no interrupt): the caller then seeks anew once the seek has landed.
+    /// </summary>
+    public bool TryRetarget(TimeSpan target)
+    {
+        if (_seek is null) return false;
+        List<TaskCompletionSource> waiters;
+        lock (_gate)
+        {
+            if (_stopping || _terminated || _startWaiters.Count == 0) return false;
+            if (_pending is { Phantom: true } || _awaited is not { Resume: false, SwapBound: false }) return false;
+            waiters = BeginSeek(target, swapBound: false);
+        }
+        foreach (var w in waiters) w.TrySetResult();
+        return true;
+    }
+
+    /// <summary>
+    /// Starts a requested seek's generation (<see cref="SeekAsync"/>, <see cref="TryRetarget"/>): the queues emptied, the
+    /// lanes and the end reopened, the pending seek replaced and <c>interrupt</c> called, all in the caller's section of the
+    /// pump's lock. Returns the consumers' waiters, to release outside it. Called under the gate.
+    /// </summary>
+    private List<TaskCompletionSource> BeginSeek(TimeSpan target, bool swapBound)
+    {
+        // The old position, before the lanes are reset: what the anchor lane served in this generation, else (a seek
+        // replaced before anything was served after it) what the seek it replaces carried, while pending or after.
+        var served = _anchorLane.Served ?? _pending?.Served ?? _awaited?.Served;
+        Volatile.Write(ref _generation, _generation + 1);
+        foreach (var lane in _lanes.Values) lane.Reset();
+        _overflowBytes = 0;
+        _softBudgetExceeded = false;
+        _firstTimestamp = null;
+        _demuxPosition = null;
+        _ended = false;
+        _parked = false;
+        Volatile.Write(ref _endReason, -1);
+        Volatile.Write(ref _endDetail, null);
+        _latestTarget = target;
+        _pending = new PendingSeek(target, Phantom: false, Served: served);
+        _awaited = new AwaitedSeek(served, Resume: false, SwapBound: swapBound);
+        // With the pending seek, under the pump's lock (protocol (a)): the pump takes both, or neither, in one step.
+        _interrupt?.Invoke();
+        Wake(); // wakes the pump waiting for room or parked at the end
+        return TakeWaiters(); // so consumers of the old position find out (the rest wait again)
     }
 
     /// <summary>
@@ -364,6 +441,7 @@ internal sealed class PacketPump : IDisposable
                 if (generation is { } g && g != _generation) return new PumpRead(null, Stale: true);
                 if (lane.TryDequeue(ref _overflowBytes, out var sample))
                 {
+                    if (lane.Served is not { } served || sample!.Timestamp > served) lane.Served = sample!.Timestamp;
                     if (_overflowBytes <= _overflowLimit) _softBudgetExceeded = false; // the episode is over
                     Wake(); // room in this queue, budget back, or this queue now empty
                     return new PumpRead(sample, Stale: false);
@@ -560,7 +638,8 @@ internal sealed class PacketPump : IDisposable
 
     /// <summary>
     /// Runs a seek's callback on the pump thread. False to go round again: the callback was interrupted (the seek stays
-    /// pending and is retried) or a newer seek replaced it meanwhile. Any other exception fails the pump.
+    /// pending and is retried), a requested seek failed (see <see cref="StayAtOldPosition"/>), or a newer seek replaced
+    /// it meanwhile. Any other exception (from a phantom re-seek or a resume seek) fails the pump.
     /// </summary>
     private bool RunSeek(PendingSeek seek, int generation)
     {
@@ -572,6 +651,11 @@ internal sealed class PacketPump : IDisposable
         {
             return false; // still pending (or replaced by a newer one): taken again, its interrupt cleared again
         }
+        catch (Exception ex) when (!seek.Phantom && !seek.Resume)
+        {
+            StayAtOldPosition(seek, ex);
+            return false;
+        }
 
         lock (_gate)
         {
@@ -581,6 +665,42 @@ internal sealed class PacketPump : IDisposable
         if (seek.Phantom) _seekGate.Recover();
         else _seekGate.Begin(seek.Target);
         return true;
+    }
+
+    /// <summary>
+    /// A requested seek's callback failed (not interrupted): playback stays where it was instead of ending. The seek is
+    /// replaced by a resume seek to the old position: the newest sample the anchor lane (video, else audio) served,
+    /// snapshotted by <see cref="SeekAsync"/> before it reset the lanes (so an audio-lane swap applied since can't lose
+    /// it), not the read-ahead edge, which can be tens of seconds further on. If nothing was served since the seek before
+    /// (or ever), it falls back to <see cref="SeekGate.ResumePoint"/>, read now, before any <see cref="SeekGate.Begin"/> for
+    /// the failed seek: the target of an earlier seek whose start is still unknown, else the last video packet handed to a
+    /// queue (the read-ahead edge), else the actual start or the media's beginning. The resume seek keeps the failed seek's
+    /// generation (whose queues <see cref="SeekAsync"/> emptied) and is not a phantom: it begins that generation afresh
+    /// (<see cref="SeekGate.Begin"/>), so its first video sample is a keyframe at the start it reports, which completes
+    /// the failed seek's task. A phantom recovery could do neither (its skip markers would drop packets never served, and
+    /// it fixes no start). An audio-lane swap bound to the failed seek has already been applied and stays applied. It
+    /// is recovered once: if the resume seek fails too (as it does once the byte source has given up), the pump ends
+    /// (SourceFailed). If a newer seek came in meanwhile, it simply runs instead. Pump thread only.
+    /// </summary>
+    private void StayAtOldPosition(PendingSeek seek, Exception ex)
+    {
+        var resume = seek.Served ?? _seekGate.ResumePoint();
+        bool stopping, replaced;
+        lock (_gate)
+        {
+            stopping = _stopping;
+            replaced = !stopping && ReferenceEquals(_pending, seek);
+            // Still the old position, for a newer seek that supersedes the resume before anything is served.
+            if (replaced)
+            {
+                _pending = new PendingSeek(resume, Phantom: false, Resume: true, Served: seek.Served);
+                if (_awaited is not null) _awaited = _awaited with { Resume = true }; // never retargeted
+            }
+        }
+        if (stopping) return; // disposed: the loop exits
+        Log(replaced
+            ? $"seek to {seek.Target} failed ({ex.Message}); staying at {resume}"
+            : $"seek to {seek.Target} failed ({ex.Message}); a newer seek replaces it");
     }
 
     /// <summary>
@@ -644,11 +764,12 @@ internal sealed class PacketPump : IDisposable
         foreach (var s in starts) s.TrySetResult(start);
     }
 
-    /// <summary>Takes the seeks waiting for a start. Called under the gate.</summary>
+    /// <summary>Takes the seeks waiting for a start (and so ends the awaited seek). Called under the gate.</summary>
     private List<TaskCompletionSource<TimeSpan>> TakeStartWaiters()
     {
         var starts = new List<TaskCompletionSource<TimeSpan>>(_startWaiters);
         _startWaiters.Clear();
+        _awaited = null;
         return starts;
     }
 
@@ -985,6 +1106,12 @@ internal sealed class PacketPump : IDisposable
         /// <summary>The newest packet timestamp seen for this lane, or null before its first packet.</summary>
         public TimeSpan? LastTimestamp { get; set; }
 
+        /// <summary>
+        /// The newest timestamp of a sample served (dequeued) from this lane since it was last reset (a seek), or null.
+        /// Newest rather than last: video is served in decode order. A failed seek resumes there.
+        /// </summary>
+        public TimeSpan? Served { get; set; }
+
         /// <summary>Ended on its own (see the class notes): nothing more is added, and reads return null once drained.</summary>
         public bool Ended { get; set; }
 
@@ -1029,6 +1156,7 @@ internal sealed class PacketPump : IDisposable
         {
             Clear();
             LastTimestamp = null;
+            Served = null;
             Ended = false;
             LateDropLogged = false;
         }

@@ -25,7 +25,7 @@ they see and hear, and you record the result.
 | Atmos objects | Play Dolby's JOC "special" test track (its 5.1 bed is pure noise) | **Patterned noise** = objects decoded; **flat static** = bed only (wrong) |
 | Auto-HDR | Windows HDR **off**, play DV, close; then HDR **on**, play, close | It switches on, shows the DV logo, and turns back off on close; with HDR already on it's untouched |
 | Crash restore | HDR off, play DV, force-kill the process, relaunch on an SDR clip | The log says "restoring … left on by a previous run"; HDR ends up off |
-| Overlays | `--overlay-check` on a DV stream | DV stays on in all 5 phases; text brightness comfortable |
+| Overlays (M1) | `--overlay-check` on a DV stream | DV stays on in every phase; text brightness comfortable (M4: 9 phases, below) |
 | Seeking | `--seek-test` on a long DV + Atmos stream | The summary shows 20/20 within one GOP; the owner confirms DV stays on and A/V is in sync by eye |
 | Stall while playing | Suspend Stremio's server for 20 s while playing | Video keeps playing from the buffer, **no** "Buffering…" line, recovers by itself |
 | Stall after a seek | Suspend, the owner presses ← once, resume after 20 s | "Buffering…" about 1 s after the freeze, resumes at the new spot by itself |
@@ -33,11 +33,23 @@ they see and hear, and you record the result.
 | Auto pick (M3) | Open a multi-language DV + Atmos stream | English Atmos is picked, no subtitles; the log shows the ranked pick |
 | Audio switch (M3) | `A`, pick another audio track, then switch back | DV stays on; the picture jumps back at most one GOP; Atmos objects return (patterned noise on the JOC test file) |
 | Subtitles (M3) | Foreign audio, or pick a subtitle track | Readable and comfortable over DV; DV logo stays on; at most 2 lines |
-| Panel (M3) | `A` over a DV stream | DV stays on; the 72 % black sheet is comfortable to look at; text no brighter than the subtitle line |
+| Panel (M3) | `T` (M4; `A` in M3) over a DV stream | DV stays on; the 72 % black sheet is comfortable to look at; text no brighter than the subtitle line |
+| Overlays (M4) | `--overlay-check` on a DV stream | DV stays on in all 9 phases (none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, finished, error); text brightness comfortable |
+| Volume by ear (M4) | `--volume-check` on an Atmos stream with Dolby's decoder present (compressed route), then on a file whose audio FFmpeg decodes to PCM | Each phase is heard on both routes: 100 %, quieter at 40 %, 100 %, silence when muted, back when unmuted |
+| Cards (M4) | Pause (Space), let a short clip reach its end, then cause an error | Paused: 45 % dim, "PAUSED" and the chips, the bar stays up. Finished: "Finished" with Watch again and Close; Watch again plays from 0. Error: one friendly line with Retry and Close, no type names |
+| Retry (M4) | Suspend Stremio's server until the source gives up (90 s), then resume it and press Retry | The error card comes after the give-up; Retry plays on from where it failed, with the same tracks; DV and HDR stay on |
+| Scrubbing (M4) | A long DV stream: hover, click, drag and release on the bar's line; then suspend the server, press → so a seek stalls, and drag-release elsewhere before resuming | Hover thickens the line and shows the time; a click seeks at once; a drag moves the label and thumb and seeks only on release; during the stalled seek the drag lands once, on the released target (one `core: seek to` landing per scrub in the log, `retargeted` when it moved the stalled seek); DV stays on |
+| Track keys (M4) | `A`, `S`, `C` on a multi-track DV + Atmos stream; `A` three times fast | Each press shows a notice line; `A` three times ends on the third track with at most two switches; `S` cycles through Off; `C` restores the last track; DV stays on |
+| Every key (M4) | Each key and mouse input in the run-marquee skill's keys table | Each does what the table says, with the panel open and closed |
+| Retry while still down (M4) | Suspend Stremio's server until the error card comes (90 s), press Retry with the server **still suspended**, then try Space, Enter, a click on the dimmed Retry, and finally Close | The card stays up with "Reconnecting…" and a dimmed Retry that does nothing (no blank screen, never the "Buffering…" line); Space and Enter do nothing; when the reopen gives up, the error line returns with Retry live; Close closes the window at any point |
+| Cursor over the cards (M4) | Let the cursor go idle (2 s) on the Finished card, then on the error card | The cursor stays visible over both cards (their buttons are clickable); it still hides during playback |
+| Click with the panel open (M4) | Open the panel (`T`), click the picture outside it, while playing and while paused | The click only closes the panel: it doesn't pause or play |
+| Error without media (M4) | Launch with no source, or with an `.m3u` that has no http(s) entry | The error card has Close and no Retry |
 
 ### M3 panel and subtitle steps
 
 Run on a multi-language SDR file with `--log` (the run-marquee skill can generate one), then the DV rows above on a real stream.
+Since M4 the panel opens with `T` (or the bar's button), and `A` cycles audio tracks: read `A` below as `T` when opening or closing it.
 
 1. `A` opens the sheet (fade about 200 ms); ←/→ are swallowed while it's open; `A` again closes it; Esc closes it, and with it closed
    Esc toggles fullscreen. Holding `A` doesn't flicker. ↑/↓/Enter do nothing with the panel closed.

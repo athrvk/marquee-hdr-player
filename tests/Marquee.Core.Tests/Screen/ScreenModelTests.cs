@@ -1,0 +1,618 @@
+using Marquee.Core.Screen;
+using Microsoft.Extensions.Time.Testing;
+
+namespace Marquee.Core.Tests.Screen;
+
+public class ScreenModelTests
+{
+    private static TimeSpan S(double seconds) => TimeSpan.FromSeconds(seconds);
+
+    /// <param name="started">
+    /// True (most tests): playback has been Playing once, so a Paused state is a pause. False: still opening.
+    /// </param>
+    private static (ScreenModel Model, FakeTimeProvider Clock, List<ScreenState> Seen) Create(bool started = true)
+    {
+        var clock = new FakeTimeProvider();
+        var model = new ScreenModel(clock);
+        if (started) model.OnPlaying(); // before subscribing: it changes no visible state
+        var seen = new List<ScreenState>();
+        model.Changed += () => seen.Add(model.State);
+        return (model, clock, seen);
+    }
+
+    // ---- precedence ----
+
+    [Fact]
+    public void Starts_clean()
+    {
+        var (m, _, _) = Create();
+        Assert.Equal(new ScreenState(Card.None, false, false, false, false, null, null, Retrying: false), m.State);
+    }
+
+    [Fact]
+    public void Paused_shows_the_paused_card_and_dims()
+    {
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.True(m.State.Dim);
+    }
+
+    // ---- the opening's own Paused ----
+
+    [Fact]
+    public void The_openings_paused_state_before_the_first_playing_shows_no_card()
+    {
+        var (m, _, seen) = Create(started: false);
+        m.SetPaused(true); // Opening → Paused → Buffering → Paused → Playing, as Media Foundation reports a start
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.False(m.State.Dim);
+        Assert.False(m.State.BarVisible);
+        m.SetPaused(false);
+        m.SetPaused(true);
+        m.SetPaused(false); // Playing: the window reports not-paused, then OnPlaying
+        m.OnPlaying();
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.Empty(seen); // nothing ever flashed
+    }
+
+    [Fact]
+    public void A_user_pause_during_the_opening_shows_the_paused_card()
+    {
+        var (m, c, _) = Create(started: false);
+        m.UserPaused(); // Space or a click while the stream is still opening
+        m.SetPaused(true);
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.True(m.State.Dim);
+        Assert.True(m.State.BarVisible);
+        c.Advance(S(5));
+        Assert.True(m.State.BarVisible); // the bar stays while paused
+        Assert.True(m.State.CursorVisible);
+    }
+
+    [Fact]
+    public void A_user_pause_already_reported_paused_during_the_opening_shows_at_once()
+    {
+        var (m, _, _) = Create(started: false);
+        m.SetPaused(true); // the opening's Paused, then the user pauses
+        Assert.Equal(Card.None, m.State.Card);
+        m.UserPaused();
+        Assert.Equal(Card.Paused, m.State.Card);
+    }
+
+    [Fact]
+    public void After_the_first_playing_a_paused_state_is_a_pause()
+    {
+        var (m, _, _) = Create(started: false);
+        m.OnPlaying();
+        m.SetPaused(true);
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.True(m.State.Dim);
+    }
+
+    [Fact]
+    public void A_reopen_after_an_error_starts_the_opening_rule_again()
+    {
+        // Retry: the new item passes through Paused before its first Playing, like the first opening. That is no pause.
+        var (m, _, _) = Create(started: true);
+        m.UserPaused();
+        m.OnSourceError("Stream stopped responding");
+        Assert.Equal(Card.Error, m.State.Card);
+
+        m.ClearError();
+        m.Reopening();
+        m.SetPaused(true);
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.False(m.State.Dim);
+
+        m.SetPaused(false);
+        m.OnPlaying();
+        m.SetPaused(true); // a pause again once the new item has played
+        Assert.Equal(Card.Paused, m.State.Card);
+    }
+
+    [Fact]
+    public void Finished_beats_paused_and_dims()
+    {
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        m.OnEnded();
+        Assert.Equal(Card.Finished, m.State.Card);
+        Assert.True(m.State.Dim);
+    }
+
+    [Fact]
+    public void Error_after_the_end_wins_over_finished()
+    {
+        var (m, _, _) = Create();
+        m.OnEnded();
+        m.OnSourceError("Stream stopped responding");
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.True(m.State.Dim);
+        m.ClearError();
+        Assert.Equal(Card.Finished, m.State.Card);
+    }
+
+    [Fact]
+    public void Error_while_paused_shows_the_error_card_and_hides_the_bar()
+    {
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        Assert.True(m.State.BarVisible);
+        m.OnSourceError("Stream stopped responding");
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.False(m.State.BarVisible);
+        Assert.True(m.State.CursorVisible);
+        m.ClearError();
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.True(m.State.BarVisible);
+    }
+
+    [Fact]
+    public void Buffering_line_shows_only_with_no_card()
+    {
+        var (m, _, _) = Create();
+        m.SetBufferingLine(true);
+        Assert.True(m.State.BufferingLine);
+        m.SetPaused(true);
+        Assert.False(m.State.BufferingLine);
+        m.SetPaused(false);
+        Assert.True(m.State.BufferingLine);
+        m.OnSourceError("x");
+        Assert.False(m.State.BufferingLine);
+        m.ClearError();
+        m.SetBufferingLine(false);
+        Assert.False(m.State.BufferingLine);
+    }
+
+    // ---- finished ----
+
+    [Fact]
+    public void Finished_stays_through_unpause_and_only_playing_clears_it()
+    {
+        var (m, _, _) = Create();
+        m.OnEnded();
+        Assert.Equal(Card.Finished, m.State.Card);
+        m.SetPaused(false);
+        Assert.Equal(Card.Finished, m.State.Card);
+        m.OnPlaying();
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.False(m.State.Dim);
+    }
+
+    // ---- bar and cursor ----
+
+    [Fact]
+    public void Bar_and_cursor_are_hidden_at_start_and_show_on_pointer_move()
+    {
+        var (m, _, _) = Create();
+        Assert.False(m.State.BarVisible);
+        Assert.False(m.State.CursorVisible);
+        m.PointerMoved();
+        Assert.True(m.State.BarVisible);
+        Assert.True(m.State.CursorVisible);
+    }
+
+    [Fact]
+    public void Bar_and_cursor_hide_after_exactly_2s()
+    {
+        var (m, c, _) = Create();
+        m.PointerMoved();
+        c.Advance(S(1.999));
+        Assert.True(m.State.BarVisible);
+        Assert.True(m.State.CursorVisible);
+        c.Advance(S(0.001));
+        Assert.False(m.State.BarVisible);
+        Assert.False(m.State.CursorVisible);
+    }
+
+    [Fact]
+    public void A_move_restarts_the_2s()
+    {
+        var (m, c, _) = Create();
+        m.PointerMoved();
+        c.Advance(S(1.5));
+        m.PointerMoved();
+        c.Advance(S(1.5));
+        Assert.True(m.State.BarVisible);
+        c.Advance(S(0.5));
+        Assert.False(m.State.BarVisible);
+    }
+
+    [Fact]
+    public void Bar_stays_while_paused()
+    {
+        var (m, c, _) = Create();
+        m.SetPaused(true);
+        m.PointerMoved();
+        c.Advance(S(5));
+        Assert.True(m.State.BarVisible);
+        Assert.True(m.State.CursorVisible);
+    }
+
+    [Fact]
+    public void Bar_stays_while_over_the_bar()
+    {
+        var (m, c, _) = Create();
+        m.PointerMoved();
+        m.SetPointerOverBar(true);
+        c.Advance(S(5));
+        Assert.True(m.State.BarVisible);
+        m.SetPointerOverBar(false);
+        Assert.False(m.State.BarVisible);
+    }
+
+    [Fact]
+    public void Bar_stays_while_a_panel_is_open()
+    {
+        var (m, c, _) = Create();
+        m.PointerMoved();
+        m.SetPanelOpen(true);
+        c.Advance(S(5));
+        Assert.True(m.State.BarVisible);
+        m.SetPanelOpen(false);
+        Assert.False(m.State.BarVisible);
+    }
+
+    [Fact]
+    public void Cursor_stays_while_the_panel_is_open()
+    {
+        var (m, c, _) = Create();
+        m.PointerMoved();
+        m.SetPanelOpen(true);
+        c.Advance(S(5));
+        Assert.True(m.State.CursorVisible);
+        m.SetPanelOpen(false);
+        Assert.False(m.State.CursorVisible);
+    }
+
+    [Fact]
+    public void Cursor_stays_while_over_the_bar()
+    {
+        var (m, c, _) = Create();
+        m.PointerMoved();
+        m.SetPointerOverBar(true);
+        c.Advance(S(5));
+        Assert.True(m.State.CursorVisible);
+        m.SetPointerOverBar(false);
+        Assert.False(m.State.CursorVisible);
+    }
+
+    [Fact]
+    public void In_finished_and_error_the_bar_is_hidden_and_the_cursor_stays()
+    {
+        var (m, c, _) = Create();
+        m.PointerMoved();
+        m.OnEnded();
+        Assert.False(m.State.BarVisible);
+        Assert.True(m.State.CursorVisible);
+        c.Advance(S(5));
+        Assert.False(m.State.BarVisible);
+        Assert.True(m.State.CursorVisible);
+        m.OnPlaying();
+        m.OnSourceError("x");
+        Assert.False(m.State.BarVisible);
+        Assert.True(m.State.CursorVisible);
+    }
+
+    [Fact]
+    public void Cursor_stays_while_paused()
+    {
+        var (m, c, _) = Create();
+        m.SetPaused(true);
+        c.Advance(S(10));
+        Assert.True(m.State.CursorVisible);
+    }
+
+    // ---- notice ----
+
+    [Fact]
+    public void Notice_shows_and_is_gone_at_1_5s()
+    {
+        var (m, c, _) = Create();
+        m.ShowNotice("Volume 60%");
+        Assert.Equal("Volume 60%", m.State.Notice);
+        c.Advance(S(1.499));
+        Assert.Equal("Volume 60%", m.State.Notice);
+        c.Advance(S(0.001));
+        Assert.Null(m.State.Notice);
+    }
+
+    [Fact]
+    public void A_second_notice_replaces_the_first_and_lives_a_full_1_5s()
+    {
+        var (m, c, _) = Create();
+        m.ShowNotice("Volume 60%");
+        c.Advance(S(1));
+        m.ShowNotice("Volume 70%");
+        c.Advance(S(1.4));
+        Assert.Equal("Volume 70%", m.State.Notice);
+        c.Advance(S(0.1));
+        Assert.Null(m.State.Notice);
+    }
+
+    // ---- errors ----
+
+    [Fact]
+    public void Source_error_shows_at_once()
+    {
+        var (m, _, _) = Create();
+        m.OnSourceError("Stream stopped responding");
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.Equal("Stream stopped responding", m.State.ErrorMessage);
+    }
+
+    [Fact]
+    public void Player_error_shows_only_after_1s()
+    {
+        var (m, c, _) = Create();
+        m.OnPlayerError("Playback failed");
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.Null(m.State.ErrorMessage);
+        c.Advance(S(0.999));
+        Assert.Equal(Card.None, m.State.Card);
+        c.Advance(S(0.001));
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.Equal("Playback failed", m.State.ErrorMessage);
+    }
+
+    [Fact]
+    public void A_source_error_within_the_second_replaces_the_player_error()
+    {
+        var (m, c, seen) = Create();
+        m.OnPlayerError("Playback failed");
+        c.Advance(S(0.5));
+        m.OnSourceError("Stream stopped responding");
+        c.Advance(S(5));
+        Assert.Equal("Stream stopped responding", m.State.ErrorMessage);
+        Assert.DoesNotContain(seen, s => s.ErrorMessage == "Playback failed");
+    }
+
+    [Fact]
+    public void A_showing_source_error_is_not_replaced_by_a_later_player_error()
+    {
+        var (m, c, _) = Create();
+        m.OnSourceError("Stream stopped responding");
+        m.OnPlayerError("Playback failed");
+        c.Advance(S(5));
+        Assert.Equal("Stream stopped responding", m.State.ErrorMessage);
+    }
+
+    [Fact]
+    public void ClearError_returns_to_the_state_underneath_and_cancels_a_pending_player_error()
+    {
+        var (m, c, _) = Create();
+        m.OnSourceError("x");
+        m.ClearError();
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.Null(m.State.ErrorMessage);
+
+        m.OnPlayerError("Playback failed");
+        m.ClearError();
+        c.Advance(S(5));
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.Null(m.State.ErrorMessage);
+    }
+
+    [Fact]
+    public void An_error_while_the_panel_is_open_shows_the_error_card_and_a_click_still_only_closes_the_panel()
+    {
+        var (m, _, _) = Create();
+        m.PointerMoved();
+        m.SetPanelOpen(true);
+        Assert.True(m.State.BarVisible);
+        m.OnSourceError("Stream stopped responding");
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.True(m.State.Dim);
+        Assert.False(m.State.BarVisible);
+        Assert.True(m.State.CursorVisible);
+        Assert.Equal(TapResult.ClosePanel, m.Tap()); // the click outside the panel closes it, nothing else
+        m.SetPanelOpen(false);
+        Assert.Equal(TapResult.None, m.Tap()); // then, on the error card, a click does nothing
+    }
+
+    // ---- Retry's reconnecting state ----
+
+    [Fact]
+    public void Retrying_keeps_the_error_card_with_the_reconnecting_line_and_no_bar_or_click()
+    {
+        var (m, _, _) = Create();
+        m.OnSourceError("Stream stopped responding");
+        m.Retrying(true);
+        var s = m.State;
+        Assert.Equal(Card.Error, s.Card);
+        Assert.True(s.Retrying);
+        Assert.Equal(ScreenModel.ReconnectingLine, s.ErrorMessage);
+        Assert.Equal("Reconnecting…", s.ErrorMessage);
+        Assert.True(s.Dim);
+        Assert.False(s.BarVisible);
+        Assert.True(s.CursorVisible); // Close stays clickable
+        Assert.False(s.BufferingLine);
+        Assert.Equal(TapResult.None, m.Tap());
+    }
+
+    [Fact]
+    public void Retrying_stays_however_long_the_open_takes_and_never_shows_the_buffering_line()
+    {
+        var (m, c, _) = Create();
+        m.OnSourceError("Stream stopped responding");
+        m.Retrying(true);
+        m.ClearError(); // the window's clean slate: the reconnecting card stays
+        m.Reopening();
+        m.SetBufferingLine(true); // network retries while the server is down
+        c.Advance(S(120)); // past the 90 s give-up: no timer ends it
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.True(m.State.Retrying);
+        Assert.Equal(ScreenModel.ReconnectingLine, m.State.ErrorMessage);
+        Assert.False(m.State.BufferingLine);
+    }
+
+    [Fact]
+    public void The_new_media_attaching_ends_retrying_and_the_card_goes()
+    {
+        var (m, _, seen) = Create();
+        m.OnSourceError("Stream stopped responding");
+        m.Retrying(true);
+        m.Reopening();
+        m.Retrying(false);
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.False(m.State.Retrying);
+        Assert.Null(m.State.ErrorMessage);
+        Assert.False(m.State.Dim);
+        // Never a blank screen in between: from the error, to the reconnecting card, to the opening (no card).
+        Assert.Equal([(Card.Error, false), (Card.Error, true), (Card.None, false)], seen.Select(s => (s.Card, s.Retrying)));
+    }
+
+    [Fact]
+    public void A_source_error_while_retrying_shows_that_error_with_retry_enabled()
+    {
+        var (m, _, _) = Create();
+        m.OnSourceError("Stream stopped responding");
+        m.Retrying(true);
+        m.OnSourceError("Stream stopped responding"); // the reopen failed the same way
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.False(m.State.Retrying);
+        Assert.Equal("Stream stopped responding", m.State.ErrorMessage);
+        m.Retrying(false); // the window's safety clear afterwards keeps the error
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.Equal("Stream stopped responding", m.State.ErrorMessage);
+    }
+
+    [Fact]
+    public void An_error_already_raised_before_attach_survives_the_attach()
+    {
+        // The new source failed before the window subscribed: Attach ends retrying first, then catches up on the failure.
+        var (m, _, _) = Create();
+        m.OnSourceError("x");
+        m.Retrying(true);
+        m.Retrying(false);
+        m.OnSourceError("Stream stopped responding");
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.False(m.State.Retrying);
+        Assert.Equal("Stream stopped responding", m.State.ErrorMessage);
+    }
+
+    [Fact]
+    public void A_player_error_while_retrying_shows_after_its_second_with_retry_enabled()
+    {
+        var (m, c, _) = Create();
+        m.OnSourceError("x");
+        m.Retrying(true);
+        m.OnPlayerError("Playback failed");
+        c.Advance(S(0.999));
+        Assert.True(m.State.Retrying);
+        c.Advance(S(0.001));
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.False(m.State.Retrying);
+        Assert.Equal("Playback failed", m.State.ErrorMessage);
+    }
+
+    [Fact]
+    public void Retrying_cancels_a_pending_player_error()
+    {
+        var (m, c, _) = Create();
+        m.OnSourceError("x");
+        m.ClearError();
+        m.OnPlayerError("Playback failed"); // the old item's, a moment before the Retry
+        m.Retrying(true);
+        c.Advance(S(5));
+        Assert.True(m.State.Retrying);
+        Assert.Equal(ScreenModel.ReconnectingLine, m.State.ErrorMessage);
+        m.Retrying(false);
+        c.Advance(S(5));
+        Assert.Equal(Card.None, m.State.Card);
+    }
+
+    // ---- clicks ----
+
+    [Fact]
+    public void Tap_toggles_play_normally()
+    {
+        var (m, _, _) = Create();
+        Assert.Equal(TapResult.TogglePlay, m.Tap());
+        m.SetPaused(true);
+        Assert.Equal(TapResult.TogglePlay, m.Tap());
+    }
+
+    [Fact]
+    public void Tap_with_a_panel_open_closes_it()
+    {
+        var (m, _, _) = Create();
+        m.SetPanelOpen(true);
+        Assert.Equal(TapResult.ClosePanel, m.Tap());
+    }
+
+    [Fact]
+    public void Tap_does_nothing_in_finished_and_error()
+    {
+        var (m, _, _) = Create();
+        m.OnEnded();
+        Assert.Equal(TapResult.None, m.Tap());
+        m.OnPlaying();
+        m.OnSourceError("x");
+        Assert.Equal(TapResult.None, m.Tap());
+    }
+
+    [Fact]
+    public void Double_tap_after_a_toggling_tap_undoes_it_once()
+    {
+        var (m, _, _) = Create();
+        Assert.Equal(TapResult.TogglePlay, m.Tap());
+        Assert.Equal(new DoubleTapResult(true, true), m.DoubleTap());
+        Assert.Equal(new DoubleTapResult(true, false), m.DoubleTap());
+    }
+
+    [Fact]
+    public void Double_tap_after_a_close_panel_tap_does_not_undo()
+    {
+        var (m, _, _) = Create();
+        m.SetPanelOpen(true);
+        Assert.Equal(TapResult.ClosePanel, m.Tap());
+        Assert.Equal(new DoubleTapResult(true, false), m.DoubleTap());
+    }
+
+    // ---- Changed ----
+
+    [Fact]
+    public void Changed_is_raised_once_per_real_change_only()
+    {
+        var (m, c, seen) = Create();
+        m.SetPaused(false);
+        m.SetBufferingLine(false);
+        m.OnPlaying();
+        m.ClearError();
+        m.SetPointerOverBar(false);
+        m.SetPanelOpen(false);
+        Assert.Empty(seen);
+
+        m.SetPaused(true);
+        Assert.Single(seen);
+        m.SetPaused(true);
+        Assert.Single(seen);
+
+        m.PointerMoved(); // paused: bar already visible; cursor already visible, so nothing changes
+        Assert.Single(seen);
+
+        m.SetPaused(false); // bar and cursor stay (pointer active), card clears
+        Assert.Equal(2, seen.Count);
+        c.Advance(S(2)); // bar and cursor hide
+        Assert.Equal(3, seen.Count);
+        c.Advance(S(10));
+        Assert.Equal(3, seen.Count);
+    }
+
+    [Fact]
+    public void Inputs_after_dispose_do_nothing()
+    {
+        var (m, c, seen) = Create();
+        m.PointerMoved();
+        var before = m.State;
+        seen.Clear();
+        m.Dispose();
+        m.SetPaused(true);
+        m.ShowNotice("x");
+        c.Advance(S(10));
+        Assert.Equal(before, m.State);
+        Assert.Empty(seen);
+    }
+}

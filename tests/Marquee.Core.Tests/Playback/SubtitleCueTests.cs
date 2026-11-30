@@ -31,12 +31,14 @@ public class SubtitleCueTests
     /// <summary>The cues a source raises, collected from before playback starts (cues raised before are replayed).</summary>
     private sealed class Cues
     {
+        private readonly MarqueeSource _source;
         private readonly ConcurrentQueue<SubtitleCue> _raised = new();
         private readonly ConcurrentQueue<MarqueeSource.DecodedCue> _decoded = new();
         private int _pumpEnds;
 
         public Cues(MarqueeSource source)
         {
+            _source = source;
             source.SubtitleCueDecoded = _decoded.Enqueue;
             source.Ended += (reason, _) =>
             {
@@ -48,13 +50,24 @@ public class SubtitleCueTests
         public SubtitleCue[] Raised => _raised.ToArray();
         public MarqueeSource.DecodedCue[] Decoded => _decoded.ToArray();
 
-        /// <summary>How often the pump read the media to its end (every packet read, every sink fed).</summary>
+        /// <summary>
+        /// How often the pump read the media to its end (every packet read, every sink fed), as seen by the Ended event. The
+        /// source opens (and its pump reads ahead) before this subscribes, and Ended isn't replayed: a short clip's first end
+        /// can come before the subscription. <see cref="ReachedEnd"/> also counts that one.
+        /// </summary>
         public int PumpEnds => Volatile.Read(ref _pumpEnds);
+
+        /// <summary>
+        /// The pump has read the media to its end, seen either way: the Ended event, or <see cref="MarqueeSource.EndedWith"/>
+        /// (the app's pattern for an end before the subscription; the pump records it before it raises Ended). An "or", never
+        /// a sum: an end raised just as this subscribed can be seen both ways.
+        /// </summary>
+        public bool ReachedEnd => PumpEnds >= 1 || _source.EndedWith == EndReason.EndOfMedia;
 
         public SubtitleCue[] Of(int stream) => Raised.Where(c => c.StreamIndex == stream).OrderBy(c => c.Start).ToArray();
 
         public override string ToString() =>
-            $"pump ends={PumpEnds} raised=[{string.Join(" | ", Raised.Select(c => $"{c.StreamIndex}@{c.Start}+{c.Duration} '{c.Text}'"))}] " +
+            $"pump ends={PumpEnds} endedWith={_source.EndedWith?.ToString() ?? "none"} raised=[{string.Join(" | ", Raised.Select(c => $"{c.StreamIndex}@{c.Start}+{c.Duration} '{c.Text}'"))}] " +
             $"decoded={Decoded.Length} duplicates={Decoded.Count(d => d.Duplicate)}";
     }
 
@@ -84,7 +97,7 @@ public class SubtitleCueTests
         var result = await MarqueeSourceTests.PlayAsync(source);
 
         MarqueeSourceTests.AssertPlayedToEnd(source, result);
-        await Guard.WaitUntilAsync(() => cues.PumpEnds >= 1, $"the pump reading to the end: {cues}");
+        await Guard.WaitUntilAsync(() => cues.ReachedEnd, $"the pump reading to the end: {cues}");
         for (int ordinal = 0; ordinal < 4; ordinal++)
             AssertCues(SyntheticClips.MultiLanguageCues(ordinal), cues.Of(FirstSubtitle + ordinal), $"track {FirstSubtitle + ordinal}");
         Assert.Equal("Forced one\nsecond line", cues.Of(7)[0].Text); // the ASS track, in plain form
@@ -104,7 +117,7 @@ public class SubtitleCueTests
         var result = await MarqueeSourceTests.PlayAsync(source, length);
 
         MarqueeSourceTests.AssertPlayedToEnd(source, result, length);
-        await Guard.WaitUntilAsync(() => cues.PumpEnds >= 1, $"the pump reading to the end: {cues}");
+        await Guard.WaitUntilAsync(() => cues.ReachedEnd, $"the pump reading to the end: {cues}");
         var expected = SyntheticClips.MultiLanguageCues(0)
             .Select(c => (c.Start - source.StartPosition, c.End - source.StartPosition, c.Text)).ToList();
         AssertCues(expected, cues.Of(track.StreamIndex), "mov_text");
@@ -120,14 +133,16 @@ public class SubtitleCueTests
 
         var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: async session =>
         {
-            await Guard.WaitUntilAsync(() => cues.PumpEnds >= 1, $"the pump reading to the end: {cues}");
+            await Guard.WaitUntilAsync(() => cues.ReachedEnd, $"the pump reading to the end: {cues}");
             Assert.Equal(12, cues.Raised.Length); // all of them, before the seek
             session.Position = TimeSpan.Zero;
             // A no-op while playing. Had the media already ended (the pump is at the end before playback is), the player
             // would hold the seek until Play: this makes the seek happen either way, so nothing races the clip's end.
             session.MediaPlayer.Play();
             Assert.Equal(TimeSpan.Zero, await Guard.ResultAsync(landed.Task, "the seek back to 0 landing"));
-            await Guard.WaitUntilAsync(() => cues.PumpEnds >= 2, $"the pump reading to the end again: {cues}");
+            // The seek cleared the source's end (before it landed), so an end recorded now is the run after the seek, however
+            // the first end was observed. (A count of Ended events could also be met by the first end's late event.)
+            await Guard.WaitUntilAsync(() => source.EndedWith == EndReason.EndOfMedia, $"the pump reading to the end again: {cues}");
         });
 
         Assert.True(result.Failure is null, result.ToString());
@@ -153,7 +168,9 @@ public class SubtitleCueTests
         var result = await MarqueeSourceTests.PlayAsync(source, length);
 
         MarqueeSourceTests.AssertPlayedToEnd(source, result, length);
-        await Guard.WaitUntilAsync(() => cues.PumpEnds >= 1, $"the pump reading to the end: {cues}");
+        await Guard.WaitUntilAsync(() => cues.ReachedEnd, $"the pump reading to the end: {cues}");
+        Assert.Equal(EndReason.EndOfMedia, source.EndedWith); // one end, recorded whichever way it was seen
+        Assert.True(cues.PumpEnds <= 1, $"one run to the end raised Ended {cues.PumpEnds} times");
         Assert.Empty(cues.Raised);
         Assert.Empty(cues.Decoded);
     }

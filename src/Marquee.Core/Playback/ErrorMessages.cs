@@ -1,4 +1,6 @@
 using System.Text.RegularExpressions;
+using Marquee.Core.IO;
+using Marquee.Core.Video;
 
 namespace Marquee.Core.Playback;
 
@@ -26,4 +28,15 @@ public static partial class ErrorMessages
             Stall().IsMatch(detail)) return Stalled;
         return Unexpected;
     }
+
+    /// <summary>
+    /// The line for a failed open: an unsupported file's own message (written for the user), a source failure's friendly
+    /// line (<see cref="From"/>), anything else <see cref="Unexpected"/>. Never a type name: log the exception separately.
+    /// </summary>
+    public static string ForOpen(Exception ex) => ex switch
+    {
+        UnsupportedMediaException => ex.Message,
+        SourceFailedException => From(ex.Message),
+        _ => Unexpected,
+    };
 }

@@ -26,6 +26,17 @@ public sealed class LaunchArgsTests : IDisposable
     }
 
     [Fact]
+    public void Parses_volume_check()
+    {
+        var args = LaunchArgs.Parse(["--volume-check", "http://127.0.0.1:1/x/0"]);
+
+        Assert.True(args.VolumeCheck);
+        Assert.Equal("http://127.0.0.1:1/x/0", args.Source);
+        Assert.False(args.OverlayCheck);
+        Assert.False(LaunchArgs.Parse(["http://127.0.0.1:1/x/0"]).VolumeCheck);
+    }
+
+    [Fact]
     public void Flags_may_come_before_the_source()
     {
         var args = LaunchArgs.Parse(["--overlay-check", "http://127.0.0.1:1/x/0"]);

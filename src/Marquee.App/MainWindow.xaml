@@ -2,23 +2,37 @@
 <Window
     x:Class="Marquee.App.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <!-- Over the video: the one-line error text (only when playback failed). The rest is added in code, in this z-order from
-         the bottom: the status overlay's buffering line, the subtitle line (SubtitleOverlay), then the panel. -->
-    <Grid x:Name="Root" Background="Black">
-        <Grid.KeyboardAccelerators>
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Marquee.App">
+    <!-- Everything over the video layer is added in code (ScreenView, then the panel), in this z-order from the bottom: the
+         card's dim, the buffering line, the subtitle line, the notice line, the bottom bar, the card, the panel. They lay out
+         against the window, not the scaled player. The root hides the cursor over the window only (CursorGrid). -->
+    <!-- KeyboardAcceleratorPlacementMode Hidden: WinUI otherwise shows the first accelerator ("Esc") as a tooltip on hover. -->
+    <local:CursorGrid x:Name="Root" Background="Black" KeyboardAcceleratorPlacementMode="Hidden">
+        <local:CursorGrid.KeyboardAccelerators>
             <KeyboardAccelerator Key="Escape" Invoked="OnEscape" />
             <KeyboardAccelerator Key="Left" Invoked="OnSkipBack" />
             <KeyboardAccelerator Key="Right" Invoked="OnSkipForward" />
-            <KeyboardAccelerator Key="A" Invoked="OnTogglePanel" />
-            <KeyboardAccelerator Key="Up" Invoked="OnPanelUp" />
-            <KeyboardAccelerator Key="Down" Invoked="OnPanelDown" />
-            <KeyboardAccelerator Key="Enter" Invoked="OnPanelEnter" />
+            <KeyboardAccelerator Key="T" Invoked="OnTogglePanel" />
+            <KeyboardAccelerator Key="A" Invoked="OnAudioKey" />
+            <KeyboardAccelerator Key="S" Invoked="OnSubtitleKey" />
+            <KeyboardAccelerator Key="C" Invoked="OnCaptionsKey" />
+            <KeyboardAccelerator Key="F" Invoked="OnFullscreenKey" />
+            <KeyboardAccelerator Key="M" Invoked="OnMuteKey" />
+            <KeyboardAccelerator Key="Up" Invoked="OnUpKey" />
+            <KeyboardAccelerator Key="Down" Invoked="OnDownKey" />
+            <KeyboardAccelerator Key="Enter" Invoked="OnEnterKey" />
             <KeyboardAccelerator Key="Space" Invoked="OnPlayPause" />
-        </Grid.KeyboardAccelerators>
-        <MediaPlayerElement x:Name="Player" AreTransportControlsEnabled="False" Stretch="Uniform" />
-        <TextBlock x:Name="ErrorText" Visibility="Collapsed" Foreground="White" FontSize="20"
-                   TextWrapping="Wrap" TextAlignment="Center" MaxWidth="900"
-                   HorizontalAlignment="Center" VerticalAlignment="Center" />
-    </Grid>
+        </local:CursorGrid.KeyboardAccelerators>
+        <!-- The video layer. The player always has the monitor's size (MainWindow.SizeVideoToMonitor), so a full-screen toggle
+             never resizes its video surface; in a window the transform scales it to fit (PlaceVideo). The canvas neither
+             constrains nor clips it, fills the window, and takes the clicks on the picture and the letterbox. -->
+        <Canvas x:Name="VideoHost" Background="Black">
+            <MediaPlayerElement x:Name="Player" AreTransportControlsEnabled="False" Stretch="Uniform">
+                <MediaPlayerElement.RenderTransform>
+                    <CompositeTransform x:Name="VideoTransform" />
+                </MediaPlayerElement.RenderTransform>
+            </MediaPlayerElement>
+        </Canvas>
+    </local:CursorGrid>
 </Window>

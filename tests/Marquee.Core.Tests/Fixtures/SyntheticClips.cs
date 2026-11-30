@@ -126,6 +126,15 @@ public static class SyntheticClips
         "-map 0:v -map \"[a0]\" " +
         $"{HevcEncoder} -c:a eac3 -b:a 192k -disposition:a:0 default -t 60"));
 
+    // faststart: the index (moov) is written before the media, so it is read at open and a seek reads only media.
+    private static readonly Lazy<string> H264AacLong = new(() => Generate("h264-aac-60s.mp4", _ =>
+        "-f lavfi -i testsrc2=size=320x240:rate=24:duration=60 " +
+        "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=60 " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 0 {GopEvery2s} -sc_threshold 0 " +
+        "-c:a aac -b:a 128k -movflags +faststart -t 60"));
+
     // The audio track stops at 15 s while the video runs on to 45 s.
     private static readonly Lazy<string> ShortAudio = new(() => Generate("short-audio.mkv", _ =>
         "-f lavfi -i testsrc2=size=320x240:rate=24:duration=45 " +
@@ -230,6 +239,12 @@ public static class SyntheticClips
 
     /// <summary>HEVC 320x240 24 fps (a keyframe every 2 s) + E-AC-3 stereo, both 60 s, in MKV: for seeking.</summary>
     public static string HevcEac3LongMkv() => HevcEac3Long.Value;
+
+    /// <summary>
+    /// H.264 320x240 24 fps (a keyframe every 2 s) + AAC stereo, both 60 s, in MP4 with the index up front (faststart): for
+    /// seeking with a held byte range, since a seek reads nothing but media.
+    /// </summary>
+    public static string H264AacLongMp4() => H264AacLong.Value;
 
     /// <summary>HEVC 320x240 24 fps for 45 s + E-AC-3 stereo that ends at 15 s, in MKV.</summary>
     public static string ShortAudioMkv() => ShortAudio.Value;

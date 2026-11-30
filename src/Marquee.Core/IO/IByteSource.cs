@@ -54,7 +54,9 @@ public interface IByteSource : IDisposable
     /// <item>One lock (the consumer's own, taken before the source's) pairs the interrupt with its reason. The requester
     /// records its reason (e.g. the pending seek) <i>and</i> calls <see cref="InterruptRead"/> under that lock; the
     /// consumer calls <see cref="ClearInterrupt"/> <i>and</i> takes the reason under the same lock. A reason the consumer
-    /// takes therefore never leaves its interrupt behind, and an interrupt never arrives without a reason to find.</item>
+    /// takes therefore never leaves its interrupt behind, and an interrupt never arrives without a reason to find. A newer
+    /// reason may replace one not yet acted on (a seek retargeted before it landed), the same way: replaced and
+    /// interrupted again in one section of that lock; the consumer then takes only the newest.</item>
     /// <item>Defense in depth: if a Read (or <c>MediaDemuxer.TryReadPacket</c>) is interrupted and no reason is pending,
     /// treat it as a phantom and recover by re-seeking to the current resume point; never just read again, which with a
     /// demuxer would throw again forever.</item>

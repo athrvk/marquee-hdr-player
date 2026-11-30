@@ -43,10 +43,13 @@ public class MarqueeSourceTests
     /// player reports Paused, and the result has the positions at the pause and once it moves on again.</item>
     /// <item><paramref name="whilePlaying"/> runs right after playback starts (and the pause, if any); the end is awaited
     /// after it.</item>
+    /// <item>With <paramref name="start"/>, the player plays a <see cref="MediaPlaybackItem"/> whose position is set to that
+    /// start once it has opened, before Play (as Retry does).</item>
     /// </list>
     /// </summary>
     internal static async Task<PlayResult> PlayAsync(
-        MarqueeSource source, TimeSpan? length = null, TimeSpan? pauseAt = null, Func<MediaPlaybackSession, Task>? whilePlaying = null)
+        MarqueeSource source, TimeSpan? length = null, TimeSpan? pauseAt = null, Func<MediaPlaybackSession, Task>? whilePlaying = null,
+        TimeSpan? start = null)
     {
         var logs = new ConcurrentQueue<string>();
         source.Log += logs.Enqueue;
@@ -85,8 +88,18 @@ public class MarqueeSourceTests
             player.MediaFailed += (_, e) =>
                 failed.TrySetResult($"{e.Error} 0x{e.ExtendedErrorCode?.HResult ?? 0:X8} {e.ErrorMessage}");
 
-            player.Source = MediaSource.CreateFromMediaStreamSource(source.Mss);
+            var media = MediaSource.CreateFromMediaStreamSource(source.Mss);
             var watch = System.Diagnostics.Stopwatch.StartNew();
+            if (start is { } from)
+            {
+                // From a start time, as Retry starts its new item: the position is set once the media has opened, then
+                // Play. (Not new MediaPlaybackItem(media, start): that trims the item, so its positions count from the start.)
+                player.Source = new MediaPlaybackItem(media);
+                await Guard.CompletedAsync(Task.WhenAny(opened.Task, failed.Task), "the media opening");
+                if (!failed.Task.IsCompleted) player.PlaybackSession.Position = from;
+            }
+            else
+                player.Source = media;
             player.Play();
 
             TimeSpan? pausedAt = null, pausedServedEnd = null, resumedAt = null;
@@ -199,6 +212,40 @@ public class MarqueeSourceTests
         Assert.Equal(TimeSpan.FromSeconds(1), source.Mss.BufferTime);
 
         AssertPlayedToEnd(source, await PlayAsync(source));
+    }
+
+    [FfmpegFact]
+    public async Task Playback_from_a_start_time_begins_at_the_keyframe_at_or_before_it()
+    {
+        // Retry opens a new item and, once it has opened, sets the position to the start, then plays (PlayAsync's start).
+        // Media Foundation may already have prerolled from 0 by then (generation 0); the start is one seek, and the first
+        // video sample of its generation is the keyframe at or before the start (keyframes every 2 s). The timeline stays
+        // the media's own: playback ends at the clip's end, not 4.3 s short of it as a trimmed item
+        // (new MediaPlaybackItem(media, start)) would report, which would break the bar, the skips and seeking back.
+        foreach (var env in new[] { new PlaybackEnvironment(false, false), await PlaybackEnvironment.DetectAsync() })
+        {
+            using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
+            var served = new ConcurrentQueue<MarqueeSource.ServedSample>();
+            var reports = new ConcurrentQueue<MarqueeSource.ReportedStart>();
+            source.SeekReported = reports.Enqueue;
+            source.SampleServed = served.Enqueue;
+            var start = TimeSpan.FromSeconds(4.3);
+
+            var result = await PlayAsync(source, start: start);
+
+            Assert.True(result.Failure is null, $"({env}) {result}");
+            Assert.True(result.Ended, $"MediaEnded did not fire ({env}): {result}");
+            var seek = Assert.Single(reports); // one seek, to the start (a preroll from 0 is no seek)
+            Assert.Equal(TimeSpan.FromSeconds(4), seek.Start - source.StartPosition);
+            var firstVideo = served.First(s => s.Stream == source.Video!.Index && s.Generation == seek.Generation);
+            Assert.True(firstVideo.IsKeyframe, $"the first video sample at {firstVideo.Timestamp} is not a keyframe ({env})");
+            Assert.Equal(seek.Start, firstVideo.Timestamp);
+            var onTimeline = firstVideo.Timestamp - source.StartPosition;
+            Assert.True(onTimeline <= start && onTimeline > start - TimeSpan.FromSeconds(2),
+                $"the first video sample at {onTimeline} is not within one GOP at or before {start} ({env})");
+            Assert.DoesNotContain(served, s => s.Generation > seek.Generation); // no further seek
+            Assert.True(result.EndPosition >= ClipLength - TimeSpan.FromSeconds(0.5), $"ended early ({env}): {result}");
+        }
     }
 
     [FfmpegFact]

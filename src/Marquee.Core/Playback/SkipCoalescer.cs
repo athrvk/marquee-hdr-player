@@ -1,5 +1,8 @@
 namespace Marquee.Core.Playback;
 
+/// <summary>What the caller does after <see cref="SkipCoalescer.Scrub"/>.</summary>
+public enum ScrubAction { None, SetNow, TryRetarget, Queued }
+
 /// <summary>
 /// Where ← / → skips go, with at most one seek in flight and at most one queued behind it.
 /// <list type="bullet">
@@ -10,6 +13,9 @@ namespace Marquee.Core.Playback;
 /// held key can't pile up seeks.</item>
 /// <item><see cref="OnLanded"/> (the in-flight seek's start was reported): the queued target, if any and not the one that
 /// just landed, is the one seek to set next (it is now in flight); otherwise the coalescer is idle again.</item>
+/// <item><see cref="Scrub"/> (M4: the bar's line, Watch again): an absolute target. Idle, it is set now; with a seek in
+/// flight it replaces any queued skip and the caller asks the source to retarget the open seek (<see cref="OnRetargeted"/>
+/// when it did); during an audio switch it is queued like a press.</item>
 /// <item><see cref="Release"/> (playback or the seek's start request failed, the window closed) and a landing overdue by <see cref="LandingTimeout"/>
 /// (checked at the next press) drop both, so ← / → never die for the session.</item>
 /// <item>An audio switch (<see cref="BeginAudioSwitch"/> to <see cref="EndAudioSwitch"/>): Media Foundation runs 2, sometimes
@@ -24,7 +30,11 @@ namespace Marquee.Core.Playback;
 /// </summary>
 public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null)
 {
-    public static readonly TimeSpan Step = TimeSpan.FromSeconds(10);
+    /// <summary>← goes back 5 s (owner ruling 4).</summary>
+    public static readonly TimeSpan BackStep = TimeSpan.FromSeconds(5);
+
+    /// <summary>→ goes forward 10 s (owner ruling 4).</summary>
+    public static readonly TimeSpan ForwardStep = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// How long a seek may stay in flight before ← / → stop waiting for it: just above the longest real stall (8 s with no
@@ -84,8 +94,79 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
         }
     }
 
-    /// <summary>A seek landed: the queued target to set now (it is now in flight), or null.</summary>
-    public TimeSpan? OnLanded()
+    /// <summary>
+    /// A scrub (or Watch again): an absolute <paramref name="target"/>, clamped like a press. What the caller does next:
+    /// <list type="bullet">
+    /// <item><see cref="ScrubAction.None"/>: nothing. The duration is unknown (nothing changes), or the target is the seek
+    /// already in flight (any queued skip is dropped: the absolute target replaces it; e.g. a double-click's second click).</item>
+    /// <item><see cref="ScrubAction.SetNow"/>: idle; set the position to <see cref="InFlight"/> (the clamped target, now in flight).</item>
+    /// <item><see cref="ScrubAction.TryRetarget"/>: a seek is in flight; the target replaces any queued skip (<see cref="Queued"/>).
+    /// Ask the source to move the open seek there; on success call <see cref="OnRetargeted"/>, otherwise it stays queued and
+    /// <see cref="OnLanded"/> issues it.</item>
+    /// <item><see cref="ScrubAction.Queued"/>: an audio switch holds; the target replaces any queued skip and is set by
+    /// <see cref="EndAudioSwitch"/>.</item>
+    /// </list>
+    /// </summary>
+    public ScrubAction Scrub(TimeSpan target, TimeSpan duration)
+    {
+        if (duration <= TimeSpan.Zero) return ScrubAction.None;
+        (string? Message, bool EndedSwitch) released = default;
+        try
+        {
+            lock (_gate)
+            {
+                // The same expiry rules as a press, so a stale seek or switch can't trap scrubs.
+                if (SwitchExpired())
+                    released = ClearExpiredSwitch();
+                else if (_inFlight is not null && clock.GetElapsedTime(_issuedAt) >= LandingTimeout)
+                    released = Clear($"no landing within {LandingTimeout.TotalSeconds:0} s");
+                var clamped = Clamp(target, duration);
+                if (_switching)
+                {
+                    _queued = clamped;
+                    return ScrubAction.Queued;
+                }
+                if (_inFlight is { } flying)
+                {
+                    if (clamped == flying)
+                    {
+                        _queued = null;
+                        return ScrubAction.None;
+                    }
+                    _queued = clamped;
+                    return ScrubAction.TryRetarget;
+                }
+                Issue(clamped);
+                return ScrubAction.SetNow;
+            }
+        }
+        finally
+        {
+            Finish(released);
+        }
+    }
+
+    /// <summary>
+    /// The source moved the seek in flight to <paramref name="target"/> (after <see cref="ScrubAction.TryRetarget"/>): when it is
+    /// still the queued target, it becomes the seek in flight (its landing clock restarts: the retargeted seek reads afresh)
+    /// and nothing is queued. Otherwise (its landing came first, or a later scrub replaced it) nothing changes.
+    /// </summary>
+    public void OnRetargeted(TimeSpan target)
+    {
+        lock (_gate)
+        {
+            if (_switching || _queued != target) return;
+            _queued = null;
+            Issue(target);
+        }
+    }
+
+    /// <summary>
+    /// A seek landed on <paramref name="landedTarget"/> (the source's reported target): the queued target to set now (it is
+    /// now in flight), or null. A queued target equal to the landed one is dropped, not issued again: a retargeted seek
+    /// can land before the caller's <see cref="OnRetargeted"/>.
+    /// </summary>
+    public TimeSpan? OnLanded(TimeSpan landedTarget)
     {
         (string? Message, bool EndedSwitch) released = default;
         try
@@ -98,6 +179,11 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
                 if (_queued is { } next)
                 {
                     _queued = null;
+                    if (next == landedTarget)
+                    {
+                        _inFlight = null; // it just landed: idle
+                        return null;
+                    }
                     Issue(next);
                     return next;
                 }

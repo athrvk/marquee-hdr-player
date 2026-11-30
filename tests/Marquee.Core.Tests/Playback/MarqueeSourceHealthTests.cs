@@ -20,6 +20,9 @@ public class MarqueeSourceHealthTests
         using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
         var ended = new ConcurrentQueue<(EndReason Reason, string? Detail)>();
         source.Ended += (r, d) => ended.Enqueue((r, d));
+        // The pump reads ahead from Open, and Ended isn't replayed: a short clip can end before the subscription. Read
+        // EndedWith after subscribing, as the app does (the pump records the end before it raises Ended).
+        bool endedBeforeSubscribing = source.EndedWith == EndReason.EndOfMedia;
 
         var result = await MarqueeSourceTests.PlayAsync(source);
 
@@ -27,13 +30,21 @@ public class MarqueeSourceHealthTests
         // A seekable source parks at the end (the user may seek back), so the pump is still there until Dispose.
         Guard.WaitUntil(() => source.IsPumpIdle || source.PumpExited.IsCompleted, "the pump parking at the end");
         Assert.False(source.PumpExited.IsCompleted, "the pump exited at the end of a seekable source");
-        var single = Assert.Single(ended);
-        Assert.Equal(EndReason.EndOfMedia, single.Reason);
-        Assert.Null(single.Detail);
+        // Exactly one end, whichever way it was seen: the event (at most once, and then EndOfMedia with no detail), or, when
+        // it came before the subscription, the recorded end alone.
+        Assert.True(ended.Count <= 1, $"one run to the end raised Ended {ended.Count} times");
+        if (ended.TryPeek(out var single))
+        {
+            Assert.Equal(EndReason.EndOfMedia, single.Reason);
+            Assert.Null(single.Detail);
+        }
+        else Assert.True(endedBeforeSubscribing, "no Ended event, and the source had not ended before the subscription");
         Assert.Equal(EndReason.EndOfMedia, source.EndedWith);
+        Assert.Null(source.EndDetail);
+        int before = ended.Count;
         source.Dispose();
         await Guard.CompletedAsync(source.PumpExited, "the pump thread stopping");
-        Assert.Single(ended); // disposing afterwards adds nothing
+        Assert.Equal(before, ended.Count); // disposing afterwards adds nothing
     }
 
     [FfmpegFact]

@@ -16,11 +16,16 @@ internal static class GuardedOpen
     public static MarqueeSource Open(IByteSource source, PlaybackEnvironment env) =>
         Run(() => MarqueeSource.Open(source, env));
 
+    public static MarqueeSource Open(IByteSource source, PlaybackEnvironment env, int? preferredAudioStream) =>
+        Run(() => MarqueeSource.Open(source, env, preferredAudioStream));
+
     public static MarqueeSource Open(
         IByteSource source, PlaybackEnvironment env, Func<StreamInfo, PcmDecoder> createPcmDecoder,
         long overflowLimitBytes = PacketPump.DefaultOverflowLimitBytes,
-        long overflowCeilingBytes = PacketPump.DefaultOverflowCeilingBytes) =>
-        Run(() => MarqueeSource.Open(source, env, createPcmDecoder, overflowLimitBytes, overflowCeilingBytes));
+        long overflowCeilingBytes = PacketPump.DefaultOverflowCeilingBytes,
+        int? preferredAudioStream = null) =>
+        Run(() => MarqueeSource.Open(
+            source, env, createPcmDecoder, overflowLimitBytes, overflowCeilingBytes, preferredAudioStream: preferredAudioStream));
 
     private static MarqueeSource Run(Func<MarqueeSource> open)
     {

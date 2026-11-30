@@ -23,7 +23,9 @@ namespace Marquee.Core.Demux;
 /// <list type="number">
 /// <item>the requester records its reason (e.g. the pending seek) and calls <c>InterruptRead</c> under one consumer
 /// lock; the demux thread calls <c>ClearInterrupt</c> and takes the reason under that same lock (lock order: the
-/// consumer's lock, then the source's), so no interrupt outlives its reason;</item>
+/// consumer's lock, then the source's), so no interrupt outlives its reason; a newer reason replacing one not yet taken
+/// (a retargeted seek) is recorded and interrupted the same way, and an interrupted <see cref="Seek"/> is then simply
+/// followed by the newer one;</item>
 /// <item>if <see cref="TryReadPacket"/> throws <see cref="ReadInterruptedException"/> with no reason pending (a phantom),
 /// recover by seeking to the current resume point; reading again would only throw again, forever.</item>
 /// </list>
@@ -81,7 +83,20 @@ public sealed unsafe class MediaDemuxer : IDisposable
         StartTime = format->start_time != ffmpeg.AV_NOPTS_VALUE
             ? TimeSpan.FromTicks(Rescale(format->start_time, 1, ffmpeg.AV_TIME_BASE))
             : null;
+
+        FormatName = format->iformat == null ? "" : Marshal.PtrToStringAnsi((IntPtr)format->iformat->name) ?? "";
+        LoadsIndexOnFirstSeek = FormatName.Split(',').Contains("matroska", StringComparer.Ordinal);
     }
+
+    /// <summary>The FFmpeg input format's name, e.g. <c>matroska,webm</c> or <c>mov,mp4,m4a,3gp,3g2,mj2</c>.</summary>
+    public string FormatName { get; }
+
+    /// <summary>
+    /// The container's seek index is read by the first <see cref="Seek"/>, not at <see cref="Open"/>: Matroska and WebM,
+    /// whose Cues usually sit at the tail (FFmpeg defers reading them to the first seek). Interrupting that first seek can
+    /// lose the index for the session, so a caller must not interrupt it on purpose (a retargeted seek waits for it).
+    /// </summary>
+    public bool LoadsIndexOnFirstSeek { get; }
 
     public IReadOnlyList<StreamInfo> Streams { get; }
 
