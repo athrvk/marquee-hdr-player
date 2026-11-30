@@ -1,0 +1,448 @@
+# Marquee architecture
+
+How Marquee works, for contributors and curious users. Diagrams come first; the text explains them. Type names point into
+`src/Marquee.Core` and `src/Marquee.App`. [AGENTS.md](../AGENTS.md) is the rulebook, and the binding design is
+[docs/superpowers/specs/2026-11-29-marquee-playback-design.md](superpowers/specs/2026-11-29-marquee-playback-design.md).
+
+## 1. The big picture
+
+```mermaid
+flowchart LR
+  S["Stremio"] -->|"one http(s) URL, often in an .m3u"| M["Marquee"]
+  M -->|"compressed HEVC + Dolby Vision tags"| W["Windows Media Foundation"]
+  M -->|"compressed E-AC-3 when Dolby's decoder is installed"| W
+  M -->|"PCM for audio Windows can't decode"| W
+  W --> D["HDR / Dolby Vision display"]
+  W --> H["Dolby Atmos for Headphones"]
+```
+
+Stremio picks the stream and hands over a URL. Marquee reads the bytes itself, uses FFmpeg **only to demux** (and to decode audio
+Windows can't), and hands compressed video and Dolby audio straight to Windows. Windows' own decoders do the hard parts: the Dolby
+Vision plugin drives the display, and Dolby's decoder renders Atmos objects.
+
+### The layers
+
+```mermaid
+flowchart TB
+  subgraph App["Marquee.App (WinUI 3)"]
+    MW["MainWindow: keys, Retry, auto-HDR calls"]
+    MPL["MediaPipeline: one open of the media"]
+    V["Views: ScreenView, BottomBar, IntermissionCard, NoticeLine, StatusOverlay, SubtitleOverlay, TrackPanel"]
+  end
+  subgraph Core["Marquee.Core (no UI)"]
+    IO["IO: ResilientHttpSource, ReadAheadSource, FileByteSource"]
+    DX["Demux: AvioBridge, MediaDemuxer"]
+    PB["Playback: PacketPump, SeekGate, MarqueeSource"]
+    VA["Video / Audio: VideoFormatBuilder, AudioRouter, PcmDecoder"]
+    TS["Tracks / Subtitles: TrackRanking, TrackSelection, CueRouter"]
+    SC["Screen: ScreenModel, CardModel, PlaybackStatus"]
+    DI["Display: HdrSession, WindowsHdrDisplay"]
+  end
+  IO --> DX --> PB
+  VA --> PB
+  PB -->|"MediaStreamSource"| MP["MediaPlayer + MediaPlayerElement"]
+  MPL --> PB
+  MW --> MPL
+  MW --> SC
+  SC --> V
+  MW --> DI
+```
+
+The rule of thumb: **every decision lives in Core and is unit-tested**; the app only wires events and draws.
+
+### Project layout
+
+| Path | What it holds |
+|---|---|
+| `src/Marquee.Core/IO` | Byte sources: resilient HTTP, read-ahead buffer, local file; the interrupt contract (`IByteSource`) |
+| `src/Marquee.Core/Demux` | FFmpeg through a custom AVIO context (`AvioBridge`), `MediaDemuxer`, `StreamInfo`, `DoviConfig` |
+| `src/Marquee.Core/Video` | `VideoFormatBuilder` (HEVC/H.264/AV1 to Windows), `HevcBitstream` (Annex-B), `DolbyVisionSupport` |
+| `src/Marquee.Core/Audio` | `AudioRouter` (compressed or PCM), `PcmDecoder`, `DolbyDecoderProbe`, `ChannelMasks` |
+| `src/Marquee.Core/Playback` | `PacketPump`, `SeekGate`, `MarqueeSource`, `SkipCoalescer`, `PlaybackStatus`, `RetryPoint`, `ErrorMessages` |
+| `src/Marquee.Core/Tracks` | `TrackCatalog`, `TrackRanking`, `TrackSelection`, `TrackCycle`, `PanelModel`, `LanguageTag` |
+| `src/Marquee.Core/Subtitles` | `SubtitleDecoder`, `SubtitleText` (plain text), `SubtitleCue`, `CueRouter` |
+| `src/Marquee.Core/Screen` | `ScreenModel`, `CardModel`, `Notices`, `VolumeCurve` |
+| `src/Marquee.Core/Display` | Auto-HDR: `HdrSession`, `HdrContent`, `WindowsHdrDisplay` |
+| `src/Marquee.Core/Native` | `FFmpegRuntime`: loads the FFmpeg 8 DLLs and refuses a non-LGPL build |
+| `src/Marquee.App` | The window, the views, `MediaPipeline`, and the check modes (`OverlayCheck`, `SeekTest`, `VolumeCheck`) |
+| `tests/Marquee.Core.Tests` | xUnit tests; `Fixtures/SyntheticClips.cs` makes the test media with the ffmpeg CLI |
+| `dv-spike/` | The original proof of concept. [FINDINGS.md](../dv-spike/FINDINGS.md) is the normative DV and Atmos recipe |
+
+## 2. One sample's journey
+
+```mermaid
+flowchart LR
+  N["Server"] -->|"HTTP range reads"| R["ResilientHttpSource"]
+  R --> RA["ReadAheadSource: up to 64 MB ahead, own producer thread"]
+  RA -->|"IByteSource.Read"| AV["AvioBridge: FFmpeg's read and seek callbacks"]
+  AV --> MD["MediaDemuxer: libavformat"]
+  MD -->|"DemuxPacket"| PP["PacketPump: one bounded queue per lane"]
+  PP --> SG["SeekGate: drop, hold or trim after a seek"]
+  SG --> Q1["video lane"]
+  SG --> Q2["audio lane: compressed or PcmDecoder"]
+  MD -->|"text subtitle packets"| SK["sink lanes: SubtitleDecoder"]
+  Q1 & Q2 --> MS["MarqueeSource: SampleRequested"]
+  MS --> MSS["MediaStreamSource"] --> MF["Media Foundation"]
+  SK -->|"SubtitleCueReady"| TMT["TimedMetadataTrack cues"]
+```
+
+- **FFmpeg never opens anything itself.** `MediaDemuxer` gives it a custom AVIO context, denies nested `io_open`, sets a protocol
+  whitelist that matches nothing, and allows only single-file container formats (no hls, dash or concat).
+- **LGPL only.** `FFmpegRuntime` checks that `avutil_license()` says LGPL, or it refuses to start.
+- **Lanes.** The pump has one video lane and at most one audio lane (the selected track). Subtitles are *sink lanes*: packets go
+  straight to a callback, with no queue, so a sparse subtitle track can never hold up playback.
+- **Back-pressure.** A full lane blocks the pump, except when another lane is empty: then it overflows up to 64 MiB, with a soft
+  extension up to a 256 MiB ceiling only in the exact stall state (a consumer waiting on the empty lane). A lane that stopped early
+  is ended only when it is both stale (10 s behind the demux position) and causing pressure.
+
+### Threads
+
+| Thread | Who | Does |
+|---|---|---|
+| Read-ahead producer | `ReadAheadSource` | The only caller of the inner HTTP source: reads, seeks, retries |
+| Pump thread | `PacketPump` | The **only** caller of the demuxer and the decoders (PCM and subtitles); runs seeks |
+| Media Foundation threads | `MarqueeSource` handlers | `SampleRequested`, `Starting`, `SwitchStreamsRequested`; they wait on lane queues, never on FFmpeg |
+| UI thread | `MainWindow`, views | Keys, the screen model's output, cue routing. Never waits on the network |
+| Worker (MTA) | `MediaPipeline.Open` | Opens the container (it can block on the network) and builds the subtitle tracks |
+
+`IByteSource` has a single consumer. Only `InterruptRead`, `ClearInterrupt` and `Dispose` may come from other threads.
+
+### The interrupt protocol (seeks during a stall)
+
+A seek must not wait behind a read that is stuck on the network. So the seeker interrupts the read, and the pump takes the seek.
+The pairing of "interrupt" and "reason" is what keeps it safe.
+
+```mermaid
+sequenceDiagram
+  participant MF as Media Foundation
+  participant MS as MarqueeSource
+  participant P as PacketPump thread
+  participant RA as ReadAheadSource
+  P->>RA: Read (blocked by a stalled network)
+  MF->>MS: Starting with a position
+  MS->>P: SeekAsync(target)
+  Note over P: under the pump lock - new generation, set the pending seek, then InterruptRead
+  RA-->>P: ReadInterruptedException
+  Note over P: under the same lock - ClearInterrupt, take the pending seek
+  P->>P: demuxer Seek, flush decoders
+  P->>RA: Read (from the new place)
+  P-->>MS: actual start = first video keyframe
+  MS-->>MF: report the start, serve samples
+```
+
+- **One lock.** Setting the pending seek and calling `InterruptRead` happen under one pump lock. Taking the seek and
+  `ClearInterrupt` happen under the same lock. So an interrupt never outlives its reason.
+- **Phantoms.** An interrupt with nothing pending is a phantom: the pump re-seeks to the resume point (`SeekGate.ResumePoint`)
+  and skips again what it already handed on.
+- **Must-seek guard.** After an interrupt, `MediaDemuxer` refuses to read until a `Seek` succeeds.
+- `ReadAheadSource` interrupts are *sticky* (kept until they end a read or are cleared). `ResilientHttpSource` interrupts only
+  end a read in progress.
+
+## 3. Dolby Vision
+
+Marquee follows the recipe in [dv-spike/FINDINGS.md](../dv-spike/FINDINGS.md) exactly: compressed HEVC in Annex-B to a
+`MediaStreamSource`, with two extra attributes on the video descriptor.
+
+```mermaid
+flowchart TD
+  A["HEVC stream"] --> P7{"DV profile 7?"}
+  P7 -- yes --> D7["no tags, drop NAL 62 and 63: plays the HDR10 base layer"]
+  P7 -- no --> B{"Dolby Vision Extensions installed?"}
+  B -- no --> P["plain HEVC: the base layer"]
+  B -- yes --> C{"DOVI config record"}
+  C -- "profile 8, compatibility ID 1" --> D8["codec string dvhe.08 + RPU NAL type 62"]
+  C -- "profile 5" --> D5["codec string dvhe.05 + RPU NAL type 62 (experimental)"]
+  C -- "other, or none" --> P
+```
+
+| Piece | Where | Value |
+|---|---|---|
+| Codec string attribute `{8437d4b9-…}` | `VideoFormatBuilder` | `dvhe.08` or `dvhe.05`, two digits, no level suffix |
+| RPU NAL type attribute `{ed336efd-…}` | `VideoFormatBuilder` | `62` |
+| HDR10 colour (PQ streams only) | `VideoFormatBuilder` | transfer 15, primaries 9, matrix 4, nominal range 2 |
+| Parameter sets | `HevcBitstream`, `VideoFormatBuilder` | VPS/SPS/PPS as Annex-B, prefixed to each keyframe |
+| Profile and compatibility | `MediaDemuxer` | from FFmpeg's `AV_PKT_DATA_DOVI_CONF` side data (`DoviConfig`) |
+| "Is it DV?" (one source of truth) | `DolbyVisionSupport.CodecString` | shared by the video format, auto-HDR and the card's chip |
+
+H.264 and AV1 go to Windows compressed too, without DV tags.
+
+### Auto-HDR
+
+Dolby Vision only engages with Windows HDR on. So Marquee switches it on for HDR content, before the video opens, and puts it back
+afterwards.
+
+```mermaid
+sequenceDiagram
+  participant App as MainWindow
+  participant H as HdrSession
+  participant F as restore file
+  participant W as Windows display config
+  App->>H: PrepareFor(display, content is HDR?)
+  alt HDR content, HDR-capable display, HDR off
+    H->>F: add entry (display ids, pid, start time)
+    H->>W: switch HDR on
+  else SDR content, or HDR already on
+    Note over H: never touch the setting
+  end
+  App->>App: set the media on the player
+  Note over App,H: on close, crash handler or process exit
+  App->>H: Restore()
+  H->>W: switch HDR back off
+  H->>F: remove entry
+```
+
+- **Which content:** `HdrContent.IsHdr`: a PQ or HLG transfer, or a stream Marquee presents as Dolby Vision.
+- **Crash-safe:** the restore file lives in local app data (`Marquee\hdr-restore.json`). On the next launch,
+  `HdrSession.RestorePending` undoes entries whose owner process is gone. It finds the monitor by its device path, since adapter
+  LUIDs change across reboots. An entry stays until its display is really back off.
+- **Moving monitors:** `HdrSession.MoveTo` restores the old display and prepares the new one.
+- **Refused:** if Windows refuses, playback goes on and the log says why.
+- **Retry** never toggles HDR again: the session stays with the window.
+- **Tests never toggle the real setting:** they use `FakeHdrDisplay`.
+
+## 4. Atmos and audio routing
+
+```mermaid
+flowchart TD
+  A["audio track"] --> B{"codec"}
+  B -- "E-AC-3 or AC-3" --> C{"Dolby DD+ decoder MFT present?"}
+  C -- yes --> W["compressed to Windows: Dolby's decoder renders objects"]
+  C -- no --> F["FFmpeg decodes to float PCM: 5.1 bed only"]
+  B -- "AAC, MP3" --> W2["compressed to Windows"]
+  B -- "TrueHD, DTS, FLAC, Opus, Vorbis, PCM, ..." --> F
+```
+
+- **Why compressed matters:** Atmos objects in E-AC-3 ride as JOC data on top of a 5.1 bed. FFmpeg's decoder (like VLC's) decodes
+  only the bed. Dolby's "Dolby Digital Plus decoder for PC OEMs" Store package decodes the objects, and Dolby Atmos for Headphones
+  renders them. So when that decoder exists, Marquee must hand Windows the compressed stream.
+- **Detection:** `DolbyDecoderProbe` asks `CodecQuery` for a decoder of `CodecSubtypes.AudioFormatDolbyDDPlus`.
+- **Descriptor:** for E-AC-3 it is just subtype, channels, sample rate and bitrate (`AudioRouter`).
+- **PCM fallback:** `PcmDecoder` finds decoders by codec **id**, not name (DTS's decoder is `dca`), and outputs interleaved float
+  with a WAVE channel mask (`ChannelMasks`).
+- **TrueHD Atmos** always goes through FFmpeg, so it plays its bed only. That is why the ranking prefers E-AC-3 Atmos when the
+  decoder is present (below).
+
+## 5. Resilience: never freeze
+
+```mermaid
+stateDiagram-v2
+  [*] --> Streaming
+  Streaming --> Retrying: stall 8 s, reset, refused, 404, 5xx
+  Retrying --> Streaming: bytes flow again
+  Retrying --> Retrying: backoff 0.5, 1, 2, 4, then 4 s
+  Retrying --> Failed: 90 s of continuous failure
+  Streaming --> Failed: 416 or another 4xx
+  Failed --> [*]: error card with Retry
+```
+
+| Rule | Value | Where |
+|---|---|---|
+| Stall timeout (no bytes) | 8 s, then reissue the range from the same offset | `ResilienceOptions`, `ResilientHttpSource` |
+| Backoff | 0.5 / 1 / 2 / 4 s, then 4 s repeating | `ResilienceOptions.BackoffFor` |
+| Read-ahead | 64 MB ahead of the demuxer; a seek outside the window drops it | `ReadAheadSource` |
+| Give up | after 90 s of failed retries | `ResilientHttpSource` |
+| Retried | stalls, connection errors, HTTP 404 and 5xx | `ResilientHttpSource` |
+| Fatal at once | HTTP 416 and other 4xx | `ResilientHttpSource` |
+| Pump overflow | 64 MiB, soft extension to 256 MiB only in the exact stall state | `PacketPump` |
+
+### The 1 s buffering rule
+
+The "Buffering…" line (`PlaybackStatus`) shows after **1 s of real starvation**: a sample request, or a seek's Starting deferral,
+waiting on the pump (or Media Foundation reporting buffering), while not paused. **Network retries alone never show it**: the
+read-ahead keeps the picture going through an outage. A failed source ends starvation and shows the error card instead.
+
+All of these clocks (stall timeout, backoff, give-up, the 1 s rule) take an injected `TimeProvider`.
+
+## 6. Seeking
+
+```mermaid
+sequenceDiagram
+  participant U as Keys or bar
+  participant SC as SkipCoalescer
+  participant MF as Media Foundation
+  participant MS as MarqueeSource
+  participant P as PacketPump
+  U->>SC: Press(-5 s) or Scrub(target)
+  SC-->>U: position to set now (or queued)
+  U->>MF: Position = target
+  MF->>MS: Starting(target)
+  MS->>P: SeekAsync(target + StartPosition)
+  P-->>MS: actual start (keyframe)
+  MS-->>MF: SetActualStartPosition, SeekLanded
+  MS-->>SC: OnLanded: set the queued target, if any
+```
+
+- **Generations.** Every seek bumps the pump's generation. Each queued sample carries its generation, checked right before serving,
+  so a sample from before a seek is never served after it.
+- **Keyframe start.** `MediaDemuxer.Seek` goes backward to a keyframe. `SeekGate` drops video until the first keyframe, which is the
+  reported start. Audio that ends before it is dropped. PCM that straddles it is trimmed; compressed audio is kept whole.
+- **0-based timeline.** Media Foundation sees times shifted by `-StartPosition` (MPEG-TS files often start well after 0). The pump,
+  demuxer and tests use raw stream times.
+- **First start.** A first Starting at 0 reports the start without seeking. That also spares a network Matroska file the Cues fetch.
+- **Skip coalescer.** ← goes back 5 s, → forward 10 s. At most one seek is in flight and one queued behind it, so a held key can't
+  pile up seeks behind a stall. A scrub is an absolute target that replaces a queued skip.
+- **Retargeting.** A scrub while a seek is still waiting for its start moves that seek (`MarqueeSource.TryRetargetSeek` →
+  `PacketPump.TryRetarget`). Only the pending-seek slot changes, under the same lock and interrupt protocol, and the pump lands once,
+  on the newest target.
+- **Matroska first-seek guard.** Matroska's Cues usually sit at the end of the file, and FFmpeg reads them on the first seek
+  (`MediaDemuxer.LoadsIndexOnFirstSeek`). Interrupting that read could lose the index, so a retarget is refused until it is loaded;
+  the scrub stays queued instead.
+- **Failed seek.** If a seek's demuxer call fails (not an interrupt), the pump logs it and does a resume seek to the old position,
+  once. If that resume seek fails too, the pump ends with `SourceFailed` and the error card shows.
+
+## 7. Tracks and subtitles
+
+### Picking the audio (`TrackRanking.RankAudio`)
+
+Tracks are ordered, never removed (the panel still lists all of them). The first rule that separates two tracks wins:
+
+| # | Rule |
+|---|---|
+| 1 | In your language (the Windows display language, compared on ISO 639: `en` = `eng`). Untagged tracks are neutral |
+| 2 | Not commentary or audio description (by flag, or "commentary", "description", "AD" in the title) |
+| 3 | Plays with objects (E-AC-3 Atmos **and** Dolby's decoder present), then Atmos, then more channels, then higher bitrate |
+| 4 | The default-flagged track |
+| 5 | The lowest stream index |
+
+If the top track's decoder won't open, the next one is tried.
+
+### The subtitle rule (`TrackRanking.PickSubtitle`)
+
+```mermaid
+flowchart TD
+  A{"Is the chosen audio in your language? (untagged counts as yes)"}
+  A -- yes --> B["Off, except a forced track in your language"]
+  A -- no --> C{"A text track in your language?"}
+  C -- yes --> D["On: regular before SDH, never a forced-only track"]
+  C -- no --> E["Off"]
+```
+
+Forced and SDH come from the flags or from the title ("forced", "SDH", "CC", "hearing impaired"). Subtitles follow the audio
+(the rule re-runs on each audio switch) until you pick one yourself; then your pick sticks (`TrackSelection`).
+
+### Switching audio (re-seek in place)
+
+Every playable audio track gets its own descriptor at open, so Windows lists them as `AudioTracks`. Only the selected one is a live
+lane.
+
+```mermaid
+sequenceDiagram
+  participant App as MainWindow
+  participant MF as Media Foundation
+  participant MS as MarqueeSource
+  participant P as PacketPump
+  App->>MF: AudioTracks.SelectedIndex = new track
+  MF->>MS: Starting #1 (an ordinary seek in place)
+  MF->>MS: SwitchStreamsRequested
+  MS->>MS: record the track for the next seek
+  MF->>MS: Starting #2
+  MS->>P: SeekAsync, with the new lane bound to it
+  P->>P: swap the lane, SetActiveStreams, demuxer seek
+  MS-->>App: AudioSwitched
+```
+
+The picture jumps back to the last keyframe, then plays on in the new language. Dolby Vision stays on, because Windows keeps the same
+media source. While paused, Media Foundation holds the switch until Play.
+
+### Subtitles
+
+- All text subtitle streams stay active in the demuxer (SubRip, ASS/SSA, WebVTT, `mov_text`, plain text). Image subtitles (PGS,
+  VobSub) are only counted, and the panel says they aren't supported yet.
+- `SubtitleDecoder` decodes them on the pump thread; `SubtitleText` strips styling to plain text.
+- Each cue goes to a `TimedMetadataTrack` in app-presented mode, so Windows handles the timing (seeks, pauses).
+- `CueRouter` (UI thread) decides what's on screen: the presented track's active cues, oldest first, at most two lines, never a cue
+  cut in half. Switching subtitles is just `CueRouter.Show`, with no seek.
+
+### The panel
+
+`T` (or the language chip, or the bar's button) opens a sheet on the right: AUDIO rows, then SUBTITLES with Off. The current choice
+is ticked (`PanelModel`). Audio rows are disabled while a switch or a skip seek is in flight.
+
+## 8. The screen
+
+`ScreenModel` takes the inputs (player state, buffering line, errors, end, pointer, panel) and the clock, and says what is on
+screen. The views only draw it.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Playing
+  Playing --> Paused: Space or click
+  Paused --> Playing: Space or click
+  Playing --> Buffering: 1 s of real starvation
+  Buffering --> Playing: samples flow
+  Playing --> Finished: MediaEnded
+  Paused --> Finished: MediaEnded
+  Finished --> Playing: Watch again
+  Playing --> Error: source failed or player failed
+  Buffering --> Error: gave up after 90 s
+  Error --> Reconnecting: Retry
+  Reconnecting --> Playing: new media attached
+  Reconnecting --> Error: Retry failed
+```
+
+**Precedence:** Error > Finished > Paused > buffering line. At most one card shows. The panel sits above everything.
+
+| Element | Behaviour |
+|---|---|
+| Bottom bar | Shows on pointer move; fades after 2 s still. Stays while paused, while the pointer is over it, or the panel is open. Hidden on the Finished and Error cards |
+| Bar contents | Progress line (thickens on hover, click or drag to seek, seeks on release), current time, panel button, remaining time (click for total) |
+| Cursor | Hides after 2 s still; always shown with a card or the panel |
+| Paused card | Dims the frame to about 45%; "PAUSED" plus chips: DOLBY VISION / HDR10 / HLG, ATMOS / 7.1 / 5.1 / STEREO, language and "· CC" (`CardModel`) |
+| Finished card | "Finished" with Watch again (a seek to 0, then Play) and Close |
+| Error card | One friendly line (`ErrorMessages`, never an exception name) with Retry and Close |
+| Notice line | A short line such as "Audio · English · Dolby Atmos" or "Volume 60%"; fades after 1.5 s; a new one replaces it |
+| Player errors | Delayed 1 s, so the source's clearer error can replace them |
+
+### Keys
+
+| Key | Action |
+|---|---|
+| Space, or a click on the picture | Pause / play. On the error card: Retry. On the finished card: Watch again |
+| ← / → | Back 5 s / forward 10 s |
+| F, or double-click | Full screen on / off |
+| Esc | Closes the panel, else leaves full screen |
+| T | Audio & subtitles panel |
+| A | Next audio track |
+| S | Next subtitle track, then Off |
+| C | Subtitles on / off |
+| M | Mute |
+| ↑ / ↓ | Volume ±5% (a cubic curve, as mpv does), or move in the open panel |
+| Enter | Pick in the panel; Retry or Watch again on those cards |
+
+### Retry
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant W as MainWindow
+  participant RP as RetryPoint
+  participant MP as MediaPipeline
+  U->>W: Retry
+  W->>W: error card shows Reconnecting, Retry disabled
+  W->>RP: Take(): where it failed, or the seek target in flight
+  W->>MP: dispose the old pipeline
+  W->>MP: Open a new one, with the same track choice by stream index
+  MP-->>W: attached, play from the start point
+```
+
+Retry rebuilds only what is below the player: the `MarqueeSource`, its `MediaStreamSource` and the `MediaPlaybackItem`. The
+`MediaPlayer`, the window and the auto-HDR session stay, so Windows HDR is never toggled again. There is no cap on retries.
+
+## 9. Testing
+
+| Practice | How |
+|---|---|
+| Test media | Generated at test time by the ffmpeg CLI (`Fixtures/SyntheticClips.cs`): tiny MKV, MP4 and TS clips with known keyframes, audio tracks and subtitles. No media is committed |
+| ffmpeg | From env `MARQUEE_FFMPEG`, else PATH. A run only counts with **0 skipped** |
+| Network faults | `FakeHttpHandler` stalls, drops and fails on demand; `StallableSource` holds a read until the test releases it |
+| Time | Every timed rule takes a `TimeProvider`; tests drive it with `FakeTimeProvider` (`TestClock`) |
+| Real Media Foundation | Some tests run a real `MediaPlayer` in frame-server mode and assert content and order only |
+| Display | `FakeHdrDisplay`; tests never touch the real HDR setting |
+
+**No timing-sensitive tests. This is a hard rule.** No sleeps to "let things settle", no elapsed-time asserts, no short timeouts as a
+pass criterion. "Promptly" is proven causally: for example, a seek completes *while the source is still stalled*, because the stall
+is never released. A wait has a generous hang guard (at least 30 s) that only exists to fail a hung test.
+
+**Owner acceptance checks** cover what a machine can't judge: the Dolby Vision logo on the monitor, Atmos objects by ear (Dolby's JOC
+test file: patterned noise means objects, flat static means bed only), overlay brightness over DV, and stall recovery against the real
+Stremio server. See `.claude/skills/acceptance-checks` and the `docs/m*-acceptance.md` results.
