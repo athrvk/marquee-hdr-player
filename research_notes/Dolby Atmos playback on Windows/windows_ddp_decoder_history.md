@@ -1,11 +1,11 @@
 # Dolby Digital / Dolby Digital Plus (AC-3 / E-AC-3) decoding in Windows Media Foundation: history and current state (late 2026)
 
-Note on evidence labels: items tagged **[Local observation]** come from read-only inspection of the user's own PC (Windows 11 Home Single Language, EditionID `CoreSingleLanguage`, DisplayVersion 26H2, build 26300.9974, inspected 2026-11-29). There is no URL for them. The registry paths, file names and versions are given so the writer can quote them exactly.
+Note on evidence labels: items tagged **[Local observation]** come from read-only inspection of a Windows 11 test PC (inspected 2026-11-29). There is no URL for them. The registry paths, file names and versions are given so they can be quoted exactly.
 
 ## Q1. Which Windows versions shipped a Dolby Digital (Plus) decoder MFT, and when was it removed or made OEM-only?
 
 ### Takeaway
-Windows shipped an inbox "Microsoft Dolby Digital Plus Decoder MFT" (CLSID_CMSDDPlusDecMFT, {177C0AFE-900B-48d4-9E4C-57ADD250B3D4}) from Windows 8 through Windows 11 23H2. Starting with Windows 11 version 24H2 (build 26100), clean installs from Microsoft media no longer include it. Upgrades from older versions and OEM factory images keep it. On 24H2+ the OS ships only a redirect stub for that CLSID, plus the IEC-61937 passthrough "converter" MFTs in mfaudiocnv.dll. A real decoder is present only if an OEM- or Store-delivered package supplies it. That matches the user's 26300 PC.
+Windows shipped an inbox "Microsoft Dolby Digital Plus Decoder MFT" (CLSID_CMSDDPlusDecMFT, {177C0AFE-900B-48d4-9E4C-57ADD250B3D4}) from Windows 8 through Windows 11 23H2. Starting with Windows 11 version 24H2 (build 26100), clean installs from Microsoft media no longer include it. Upgrades from older versions and OEM factory images keep it. On 24H2+ the OS ships only a redirect stub for that CLSID, plus the IEC-61937 passthrough "converter" MFTs in mfaudiocnv.dll. A real decoder is present only if an OEM- or Store-delivered package supplies it. That matches the test PC.
 
 ### Cited Findings
 - Microsoft Learn describes the "Dolby audio decoder" as an MFT that decodes Dolby Digital (AC-3) and Dolby Digital Plus (E-AC-3). Details from the page:
@@ -40,14 +40,14 @@ Windows shipped an inbox "Microsoft Dolby Digital Plus Decoder MFT" (CLSID_CMSDD
   - `HKLM\SOFTWARE\Classes\MediaFoundation\Transforms\177c0afe-...` is absent.
   - It is not listed under the audio-decoder category `Transforms\Categories\9ea73fb4-ef7a-4559-8d5d-719d8f0426c7`.
   - That category contains only the following Dolby entries: "Dolby AC-3 and E-AC-3 IEC-61937 converter MFT" {A7E6022F-F78F-4AA9-A49A-567A60332635} and "Dolby TrueHD IEC-61937 converter MFT" {cf5eeedf-0e92-4b3b-a161-bd0ffe545e4b}. The DTS IEC-61937 converter is also listed.
-  - That explains why `MFTEnumEx` for E-AC-3 returns no decoder on this PC.
+  - That explains why `MFTEnumEx` for E-AC-3 returns no decoder on the test PC.
 - **[Local observation]** `msauddecmft.dll` (10.0.26100.9818) still exists. Strings show it no longer carries any Dolby decoder references. It still hosts the AAC, MP3, FLAC and other decoders listed in the category.
 - **[Local observation]** CBS packages `Multimedia-RestrictedCodecsDolby-Package~...~10.0.26100.4202` and its WOW64 counterpart are in state 112 (Installed). WinSxS holds `amd64_microsoft-windows-dolbydecmft-redirect_..._10.0.26100.4202` and wow64 redirect components. In other words, the "restricted codecs Dolby" servicing package that once carried the decoder now delivers only the redirect stub.
 - A third-party tool (AnWave, by GitHub user SimonMacer, posted 21 Sep 2024) offers a "Bringing back Dolby AC-3" Features-on-Demand install for 24H2. It also says playing Dolby Digital in Media Player (Microsoft.ZuneMusic) requires "Microsoft Dolby Audio Extensions". This is community tooling, not Microsoft guidance. — [AnWave Discussion #14](https://github.com/SimonMacer/AnWave/discussions/14)
 
 ### Inferences
 - The inbox MFT, CLSID_CMSDDPlusDecMFT, decoded both AC-3 and E-AC-3. Microsoft's public statement names only "AC-3", but in practice both disappeared together on clean 24H2 installs. That conclusion rests on the single-CLSID design, Dell's DD+ KB and the local registry state. Microsoft did not say so explicitly.
-- 24H2+ appears to work like this: the OS keeps a COM redirect stub at the old CLSID, and that stub forwards activation (`OnGetDDPlusDecoderActivate`) to a decoder supplied by an allow-listed package (see Q3). With no such package, there is no decoder, which matches the user's PC. This is inferred from strings and has not been tested. The test would be `CoCreateInstance(CLSID_CMSDDPlusDecMFT)` on a PC with and without the package.
+- 24H2+ appears to work like this: the OS keeps a COM redirect stub at the old CLSID, and that stub forwards activation (`OnGetDDPlusDecoderActivate`) to a decoder supplied by an allow-listed package (see Q3). With no such package, there is no decoder, which matches the test PC. This is inferred from strings and has not been tested. The test would be `CoCreateInstance(CLSID_CMSDDPlusDecMFT)` on a PC with and without the package.
 - The 26100.4202 version on the redirect DLL suggests the stub was updated by a 24H2-era cumulative update, roughly mid-2025, but no release note confirms that.
 - The "Windows 10 1607/1709" premise in the question has no support from what I found. Every source dates the change to Windows 11 24H2. Windows 10 retained the decoder, and the Learn page describes 7.1 decode as a Windows 10 behaviour.
 
@@ -103,7 +103,7 @@ The OEM package's MFT, "Dolby Digital Plus Decoder MFT", has been shown working 
   - `DolbyLaboratories.DolbyDigitalPlusDecoderOEM_rz1tebttyb220`
 
   This is first-party evidence that Media Foundation knows both Dolby audio packages by name. It is consistent with the packaged-codec allow-list mechanism that makes Store codec extensions visible to all apps.
-- **[Local observation]** On the user's PC the only Dolby packages for the current user are `DolbyLaboratories.DolbyAccess` 3.27.12250.0 and `DolbyLaboratories.DolbyVisionAccess` 2.20503.802.0. Neither decoder package is present for this user. The `-AllUsers` query was access-denied.
+- **[Local observation]** On the test PC the only Dolby packages for the current user are `DolbyLaboratories.DolbyAccess` 3.27.12250.0 and `DolbyLaboratories.DolbyVisionAccess` 2.20503.802.0. Neither decoder package is present for this user. The `-AllUsers` query was access-denied.
 - The plezy GitHub issue #3044 (author TheMasterDingo, 11–12 Nov 2026) tested Windows 11 26H2 build 26300.9818 with Dolby Access 3.27.12250.0 and a USB DAC using Dolby Atmos for Headphones. — [plezy issue #3044](https://github.com/edde746/plezy/issues/3044)
   - On that machine `DolbyLaboratories.DolbyDigitalPlusDecoderOEM` 1.2.591.0 was installed, and `MFTEnumEx` returned "Dolby Digital Plus Decoder MFT" for the DD+ subtype. The author did not know how widely it is preinstalled.
   - With E-AC-3 5.1/48 kHz input, the decoder offers IEC 61937, PCM, and two `MFAudioFormat_Float_SpatialObjects` output types. It reports `MF_MT_SPATIAL_AUDIO_MAX_DYNAMIC_OBJECTS` = 16 and `MF_MT_SPATIAL_AUDIO_MAX_METADATA_ITEMS` = 19.
@@ -124,7 +124,7 @@ The OEM package's MFT, "Dolby Digital Plus Decoder MFT", has been shown working 
 
 ### Inferences
 - A third-party app, packaged or unpackaged, can probably use the Dolby decoder through normal Media Foundation enumeration only when one of the two allow-listed packages is installed on the machine. When one is, the plezy evidence shows the MFT is reachable from Win32 and yields JOC objects as spatial audio through the MF pipeline (Media Session or the Streaming Audio Renderer). Using the MFT standalone in a custom pipeline appears to need MF-internal spatial sample types, per the `E_NOINTERFACE` result.
-- An app cannot legally bundle or redistribute the package. It must rely on it being preinstalled by an OEM or obtained by the user. On the user's PC (no decoder package), the only options are IEC-61937 passthrough via the converter MFTs, which needs an exclusive-mode endpoint for non-PCM output, or a separately licensed or third-party decoder such as FFmpeg for the 5.1 core. FFmpeg has no JOC decoder, per the plezy issue.
+- An app cannot legally bundle or redistribute the package. It must rely on it being preinstalled by an OEM or obtained by the user. On the test PC (no decoder package), the only options are IEC-61937 passthrough via the converter MFTs, which needs an exclusive-mode endpoint for non-PCM output, or a separately licensed or third-party decoder such as FFmpeg for the 5.1 core. FFmpeg has no JOC decoder, per the plezy issue.
 
 ### Gaps
 - I could not see whether the Store blocks installation of 9NVJQJBDKN97 on non-OEM hardware, for example through a hardware or driver-targeted listing, or whether it simply doesn't appear in search. The page body did not render.
@@ -144,7 +144,7 @@ On clean 24H2+ installs without a Dolby decoder package, the inbox Media Player 
 - On a PC that does have the OEM decoder package, Windows Media Player reaches spatial status 3 (Atmos rendering active) with Atmos content. — [plezy issue #3044](https://github.com/edde746/plezy/issues/3044)
 
 ### Inferences
-- Microsoft's apps have no private Dolby decoder: they use the same MF path as third-party apps. So on the user's PC (no decoder package), Media Player should also fail to decode E-AC-3 to PCM. This could be verified by playing an E-AC-3 MKV/MP4 in Media Player on that PC.
+- Microsoft's apps have no private Dolby decoder: they use the same MF path as third-party apps. So on the test PC (no decoder package), Media Player should also fail to decode E-AC-3 to PCM. This could be verified by playing an E-AC-3 MKV/MP4 in Media Player on that PC.
 
 ### Gaps
 - I found no first-party (Microsoft) description of Media Player or Films & TV behaviour with E-AC-3 on clean 24H2. The exact error code shown for E-AC-3 versus AC-3 was not confirmed from a primary source.

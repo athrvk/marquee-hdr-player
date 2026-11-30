@@ -1,7 +1,10 @@
-# Dolby Vision spike: findings (2026-11-29)
+# Dolby Vision and Atmos: findings (2026-11-29)
 
-Setup: unpackaged WinUI 3 (.NET 10, Windows App SDK 1.8 self-contained), `MediaPlayerElement`, Windows 11 26300,
-ASUS PG32UCDM3, Dolby Vision Extensions 2.20503.802, HEVC Video Extensions 2.4.151. Test content: DV profile 8.1 (level 6) MKV via Stremio.
+These are the results of the original Dolby Vision spike, a throwaway WinUI 3 test app that `Marquee.Core` has since replaced.
+**This is the normative recipe:** Marquee follows it exactly.
+
+Setup: unpackaged WinUI 3 (.NET 10, Windows App SDK 1.8 self-contained), `MediaPlayerElement`, Windows 11,
+a Dolby Vision HDR monitor, Dolby Vision Extensions 2.20503.802, HEVC Video Extensions 2.4.151. Test content: DV profile 8.1 (level 6) MKV via Stremio.
 
 Pass signal = the monitor's Dolby Vision logo **with a picture**. `DolbyVisionPlugin.dll` loading in-process is necessary but NOT sufficient (one run loaded it and showed black, no logo).
 
@@ -26,18 +29,18 @@ Pass signal = the monitor's Dolby Vision logo **with a picture**. `DolbyVisionPl
 - `MediaPlaybackSession.BufferingProgress` / `DownloadProgress` throw E_NOINTERFACE on MF network sources (crashed the app from a timer tick).
 - `VideoEncodingProperties.CreateHevc()` sets subtype `HEVS`; copy/override to `HEVC`.
 - ffprobe `pos` for MKV packets points at the Matroska block header (track vint + 2-byte timecode + flags), not the frame.
-- The SDK lives on D:, so the app is built `SelfContained` (the system host only sees runtimes in Program Files).
+- An SDK installed outside Program Files needs the app built `SelfContained` (the system host only sees runtimes in Program Files).
 - No E-AC-3 decoder MFT is enumerated (only the IEC-61937 passthrough converter). Atmos path is untested.
 
-## Atmos (E-AC-3 JOC) to the WH-1000XM4 over Bluetooth, Dolby Atmos for Headphones active
+## Atmos (E-AC-3 JOC) to Bluetooth headphones, Dolby Atmos for Headphones active
 
-| Player | Audio route (from DLLs loaded while playing) | XM4 |
+| Player | Audio route (from DLLs loaded while playing) | Headphones |
 |---|---|---|
-| Spike, MF native MKV path | no E-AC-3 decoder on this PC → MF inserts the IEC-61937 passthrough packer (`mfaudiocnv.dll`) | **silent**, no error raised |
+| Spike, MF native MKV path | no E-AC-3 decoder on the test PC → MF inserts the IEC-61937 passthrough packer (`mfaudiocnv.dll`) | **silent**, no error raised |
 | EMP | FFmpegInterop + `avcodec-62` + `swresample-6`; no `mfaudiocnv.dll` → decodes E-AC-3 to PCM itself | audio plays |
 
 - Windows here has no Dolby Digital Plus decoder MFT, only IEC-61937 converters. The Bluetooth Atmos-for-Headphones endpoint doesn't take the bitstream.
-- So EMP's "Atmos" on the XM4 is FFmpeg's 5.1 decode virtualized by Dolby Atmos for Headphones (channel bed). Object metadata (JOC) is dropped:
+- So EMP's "Atmos" on the headphones is FFmpeg's 5.1 decode virtualized by Dolby Atmos for Headphones (channel bed). Object metadata (JOC) is dropped:
   FFmpeg's E-AC-3 decoder doesn't render objects. Inferred from the DLLs, not measured on the output.
 - True object Atmos would need a Dolby-licensed decoder or a bitstream sink (HDMI to an AVR/soundbar). It's not reachable from an open-source app on headphones.
 - Parity with EMP = decode E-AC-3 to multichannel PCM (e.g. FFmpeg) and let Windows Spatial Sound virtualize. E-AC-3 patent status for bundling
@@ -65,7 +68,7 @@ its projection references Microsoft.Windows.SDK.NET 10.0.26100.38). Config `Vide
 - `GetMediaStreamSource()` returns null until `CreateMediaPlaybackItem()` has been called.
 - The library's video descriptor: subtype `HEVS`, size, frame rate, profile. **No HDR10 attributes** (no transfer/primaries/sequence header),
   even with `Video.HdrSupport = Enabled` (`HasHdrMetadata` = false for this file).
-- Audio: E-AC-3 decoded by FFmpeg to 6-ch float PCM, the same route as EMP. **Clear audio on the XM4.**
+- Audio: E-AC-3 decoded by FFmpeg to 6-ch float PCM, the same route as EMP. **Clear audio on the headphones.**
 - Hook: in the first `SampleRequested` whose `StreamDescriptor` is the `VideoStreamDescriptor`, set
   `{8437d4b9…}` = `"dvhe.08"` and `{ed336efd…}` = `62u` on `EncodingProperties.Properties`. MF takes it as a format change before the first
   frame, loads `DolbyVisionPlugin.dll`, and the **monitor shows DV logo + picture** (confirmed on the monitor OSD).
@@ -74,7 +77,7 @@ its projection references Microsoft.Windows.SDK.NET 10.0.26100.38). Config `Vide
 - Fragility: this depends on the library not snapshotting the descriptor before the first request. A library update could break it, so pin
   the version and keep the regression check (logo + DLL). The upstream patch is still the proper fix.
 
-## Atmos verification results (2026-11-29, XM4 wired into the PG32UCDM3 jack)
+## Atmos verification results (2026-11-29, headphones wired into the monitor's audio jack)
 
 | Test | Player path | Heard | Meaning |
 |---|---|---|---|
@@ -85,14 +88,14 @@ its projection references Microsoft.Windows.SDK.NET 10.0.26100.38). Config `Vide
 | same clip, Spatial = Off | spike via FFmpegInteropX | rears no longer behind | control: the difference is Dolby's processing |
 
 - The tray volume tooltip shows "Spatial Sound in use: Dolby Atmos for Headphones" while our player plays to that endpoint.
-- Native MF path, same special file, wired PG32UCDM3 endpoint with Atmos for Headphones active: the track is recognized (`EAC3`, 6 ch,
-  `IsSpatial=True`), then `MediaFailed` SourceNotSupported **0xC00D5212 (MF_E_TOPO_CODEC_NOT_FOUND)**. The endpoint doesn't take the DD+
-  bitstream (wired or Bluetooth), and there's no DD+ decoder MFT on this PC as it stands.
-  CORRECTED after research (reports/Dolby Atmos playback on Windows.md): Windows 11 24H2+ clean installs lack the decoder, but Dolby's free
-  Store package "Dolby Digital Plus decoder for PC OEMs" (`DolbyLaboratories.DolbyDigitalPlusDecoderOEM`, Store ID 9NVJQJBDKN97) provides an
-  MFT that outputs `MFAudioFormat_Float_SpatialObjects`. A single report (plezy #3044, same build 26300) got real Atmos for Headphones from an
-  unpackaged Win32 app through an MF media session with it. So object Atmos may be reachable by routing compressed E-AC-3 through MF, if the
-  package installs here (Dell says Dolby gates it to OEM images).
+- Native MF path, same special file, the monitor's wired audio endpoint with Atmos for Headphones active: the track is recognized (`EAC3`,
+  6 ch, `IsSpatial=True`), then `MediaFailed` SourceNotSupported **0xC00D5212 (MF_E_TOPO_CODEC_NOT_FOUND)**. The endpoint doesn't take the
+  DD+ bitstream (wired or Bluetooth), and there's no DD+ decoder MFT on the test PC as it stands.
+  CORRECTED after research ([Dolby Atmos playback on Windows](research/atmos-on-windows.md)): Windows 11 24H2+ clean installs lack the
+  decoder, but Dolby's free Store package "Dolby Digital Plus decoder for PC OEMs" (`DolbyLaboratories.DolbyDigitalPlusDecoderOEM`, Store ID
+  9NVJQJBDKN97) provides an MFT that outputs `MFAudioFormat_Float_SpatialObjects`. A single report (plezy #3044, on the same Windows build)
+  got real Atmos for Headphones from an unpackaged Win32 app through an MF media session with it. So object Atmos may be reachable by routing
+  compressed E-AC-3 through MF, if the package installs (Dell says Dolby gates it to OEM images).
 - Conclusion: on headphones the player matches EMP. 5.1 is decoded by FFmpeg and virtualized by Dolby Atmos for Headphones. Height/object
   information is lost in both. Real object Atmos needs a Dolby JOC decoder or a bitstream sink.
 - The regular `Audio_ID_6ch_640kbps_ddp_joc.mp4` core carries the content folded across all five main channels, so ordinary Atmos titles still
@@ -100,12 +103,12 @@ its projection references Microsoft.Windows.SDK.NET 10.0.26100.38). Config `Vide
 
 ## Object Atmos works with Dolby's OEM decoder package (2026-11-29, PASS)
 
-Installed `DolbyLaboratories.DolbyDigitalPlusDecoderOEM` 1.2.591.0 from the Store (9NVJQJBDKN97). It installed without issue on this
+Installed `DolbyLaboratories.DolbyDigitalPlusDecoderOEM` 1.2.591.0 from the Store (9NVJQJBDKN97). It installed without issue on a
 non-OEM PC. The manifest declares a `windows.mediaCodec` audioDecoder "Dolby Digital Plus Decoder MFT" (`MFT\x64\DolbyDDPDecMft.dll`) with
 inputs AC-3 / E-AC-3 and outputs including `MFAudioFormat_Float_SpatialObjects` ({fa39cd94-bc64-4ab1-9b71-dcd09d5a7e7a}), IEC-61937 DD+,
 and float/PCM. It doesn't appear under `HKLM\...\MediaFoundation\Transforms`, but `CodecQuery` from the unpackaged spike lists it (trusted=True).
 
-| Test (special JOC file, PG32UCDM3 endpoint, XM4 wired, Atmos for Headphones on) | Result |
+| Test (special JOC file, the monitor's audio endpoint, headphones wired, Atmos for Headphones on) | Result |
 |---|---|
 | Native MF path (`MediaSource.CreateFromStorageFile`, MP4) | opens and plays the full 20 s, loads `DolbyDDPDecMft.dll` in-process. Before the package: 0xC00D5212 |
 | Heard, native MF path | noise with a tonal / square-wave pattern on it |
@@ -115,7 +118,7 @@ and float/PCM. It doesn't appear under `HKLM\...\MediaFoundation\Transforms`, bu
   JOC carries no audio of its own, only time/frequency upmix matrices applied to the core, so a pattern on top of the noise can only come from
   the decoder applying the JOC layer. Conclusion: **the Dolby MFT decodes the object layer, and Atmos for Headphones renders it.**
 - What we can't see from WinRT: the negotiated output type (SpatialObjects vs 7.1.4 PCM). The A/B is the evidence.
-- Not yet tested: Bluetooth XM4 endpoint; a normal Atmos title (height placement by ear); E-AC-3 fed through a `MediaStreamSource` (MKV).
+- Not yet tested: a Bluetooth headphone endpoint; a normal Atmos title (height placement by ear); E-AC-3 fed through a `MediaStreamSource` (MKV).
 
 ### What this means for the player
 
@@ -128,7 +131,7 @@ and float/PCM. It doesn't appear under `HKLM\...\MediaFoundation\Transforms`, bu
 
 ## MKV Atmos (2026-11-29, PASS): route (2) proven, DV + Atmos together from a real stream
 
-| Test (PG32UCDM3 endpoint, XM4 wired, Atmos for Headphones on) | Loaded | Result (listening / OSD) |
+| Test (the monitor's audio endpoint, headphones wired, Atmos for Headphones on) | Loaded | Result (listening / OSD) |
 |---|---|---|
 | `special_joc.mkv` (special file remuxed, `-c copy`), MF native MKV source | `mfmkvsrcsnk` + `DolbyDDPDecMft` | patterned noise. Track reports `spatial=False` (MP4: True): the flag doesn't matter |
 | same MKV, audio-only `MediaStreamSource` (`AudioFeed.cs`) | `DolbyDDPDecMft` | patterned noise |
@@ -148,20 +151,20 @@ and float/PCM. It doesn't appear under `HKLM\...\MediaFoundation\Transforms`, bu
 
 ## Is Dolby Atmos for Headphones actually spatializing our 5.1? (method)
 
-Shown by logs: the player sends 6-ch float PCM, channel mask 63 (FL FR FC LFE BL BR), and the XM4 endpoint's active spatial format is
+Shown by logs: the player sends 6-ch float PCM, channel mask 63 (FL FR FC LFE BL BR), and the headphone endpoint's active spatial format is
 DolbyAtmosForHeadphones. Not yet shown: that Dolby places the channels (rather than a stereo fold-down).
 
-Test clip: `media/surround/surround_51_eac3.mkv` (39 s, E-AC-3 5.1(side), 640 kb/s). Windows TTS says "front left / front right / centre /
-rear left / rear right", each only on its own channel at 0.5 / 3 / 5.5 / 8 / 10.5 s, ×3; LFE silent. Verified per channel with ffmpeg.
+Test clip: a generated 39 s E-AC-3 5.1(side) clip at 640 kb/s. Windows TTS says "front left / front right / centre / rear left / rear
+right", each only on its own channel at 0.5 / 3 / 5.5 / 8 / 10.5 s, ×3; LFE silent. Verified per channel with ffmpeg.
 
 ```powershell
-.\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64\DvSpike.exe "<full path>\media\surround\surround_51_eac3.mkv" --ffmpeg --delay 10 --audio-device "Headphones (WH-1000XM4)"
+.\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64\DvSpike.exe "<clip.mkv>" --ffmpeg --delay 10 --audio-device "<your headphones>"
 ```
 
 - Run A: Spatial sound = Dolby Atmos for Headphones. Expect the rear labels behind you and the centre out in front.
 - Run B: Spatial sound = Off. Expect plain left/right only.
 - A clear A/B difference means Dolby is spatializing correctly.
-- The first attempt was invalid: the XM4 had dropped off Bluetooth, and the spike fell back to the laptop speakers. Since then `--audio-device`
+- The first attempt was invalid: the headphones had dropped off Bluetooth, and the spike fell back to the laptop speakers. Since then `--audio-device`
   refuses to play if that device is missing.
 
 ## Not yet tested

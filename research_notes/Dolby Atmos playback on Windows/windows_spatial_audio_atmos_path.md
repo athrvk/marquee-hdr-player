@@ -1,6 +1,6 @@
 # How Dolby Atmos reaches "Dolby Atmos for Headphones" through Windows Spatial Sound, and which PC apps deliver object Atmos
 
-Research date: 2026-11-29. Target: Windows 10/11 PCs. Older info is flagged. "Documented" means Microsoft, Dolby or vendor docs. "Anecdote" means a forum post, issue tracker or press. Local observations from the user's own machine (Windows 11 build 26300) are labeled **[LOCAL]**. They are not web research, but they bear directly on the observed failure.
+Research date: 2026-11-29. Target: Windows 10/11 PCs. Older info is flagged. "Documented" means Microsoft, Dolby or vendor docs. "Anecdote" means a forum post, issue tracker or press. Local observations from a Windows 11 test PC are labeled **[LOCAL]**. They are not web research, but they bear directly on the observed failure.
 
 ## 1. How the Windows spatial audio platform works, and what Dolby Atmos for Headphones accepts
 
@@ -40,14 +40,14 @@ Microsoft Spatial Sound is a sink API, `ISpatialAudioClient`. Apps feed it **PCM
 - The Dolby metadata format GUID and whether third-party apps may write that format themselves through `ISpatialAudioObjectRenderStreamForMetadata`. No public doc names it, and Dolby licensing would presumably govern it.
 - Whether `SpatialAudioFormatSubtype` (WinRT) values map one-to-one to these renderers was not confirmed in this pass.
 
-## 2. Does Windows/MF support passing DD+ (JOC) so Dolby renders it? Conditions, and why the user's pipeline fails
+## 2. Does Windows/MF support passing DD+ (JOC) so Dolby renders it? Conditions, and why the test pipeline fails
 
 ### Takeaway
 There is **no "encoded passthrough to the spatial endpoint" path**. What exists is an **in-process MF path**: a Dolby DD+ decoder MFT decodes E-AC-3 JOC to `MFAudioFormat_Float_SpatialObjects` plus Dolby metadata, the MF SAR accepts it, and Dolby Atmos for Headphones renders the objects. Two different decoders are easy to confuse:
 - The **documented in-box decoder** (msauddecmft, `CLSID_CMSDDPlusDecMFT`). It is documented as PCM/IEC 61937 output only and skips dependent substreams, so it produces no objects.
 - The **Dolby Store package "Dolby Digital Plus Decoder for PC OEMs"** (`DolbyLaboratories.DolbyDigitalPlusDecoderOEM`). A first-hand test shows it exposes SpatialObjects output. Its availability is OEM-gated, and it is missing from Microsoft and Enterprise images of Windows 11 24H2 and later.
 
-The user's `MF_E_TOPO_CODEC_NOT_FOUND` (0xC00D5212) fits that decoder being absent. **[LOCAL]** It is not installed on this machine.
+The test app's `MF_E_TOPO_CODEC_NOT_FOUND` (0xC00D5212) fits that decoder being absent. **[LOCAL]** It is not installed on the test PC.
 
 ### Cited Findings
 - **Documented in-box decoder (doc dated 2018):** the "Dolby audio decoder" MFT, `CLSID_CMSDDPlusDecMFT`, Msauddecmft.dll.
@@ -163,7 +163,7 @@ Yes, but only by **routing the compressed E-AC-3 through Media Foundation's own 
 ### Inferences
 - A third-party player wanting headphone object Atmos should hand E-AC-3 access units to MF and let the topology loader pick the Dolby decoder and SAR, either through a custom `IMFMediaSource` or by opening the file with an MF source / WinRT MediaPlayer. It should fall back to its own PCM decode when no object-capable decoder exists. Check via `MFTEnumEx` and test whether the decoder offers `MFAudioFormat_Float_SpatialObjects` outputs.
 - The player loses sample-level control over that audio path, since MF owns the renderer. A/V sync with the player's own video renderer has to be handled through presentation clocks.
-- On machines without the OEM DD+ decoder, for example **[LOCAL]** this machine and clean Microsoft-image 24H2+ installs, there is no supported way to get JOC objects to Dolby Atmos for Headphones. Bed virtualization of decoded 5.1/7.1 PCM is the ceiling.
+- On machines without the OEM DD+ decoder, for example **[LOCAL]** the test PC and clean Microsoft-image 24H2+ installs, there is no supported way to get JOC objects to Dolby Atmos for Headphones. Bed virtualization of decoded 5.1/7.1 PCM is the ceiling.
 
 ### Gaps
 - No official Microsoft or Dolby sample for third-party players doing this.
