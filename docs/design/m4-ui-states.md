@@ -191,6 +191,8 @@ a click outside it, as in M3.
     `MediaPlayer`, the window and the auto-HDR session stay, so Windows HDR stays on. The DV decoder re-initialises with the new
     source; whether that blanks the picture for a moment is an owner check over DV.
   - The start position is the player's position when the error was raised. If a seek was in flight, it is that seek's target.
+  - **A Retry's start seek goes through the skip coalescer.** *(Ruling at the M4 review: so a scrub during a stalled start
+    retargets it instead of queueing behind it.)*
   - The track choice (audio, subtitles, explicit pick) carries over by stream index.
   - While the new pipeline opens (it can retry the network for up to 90 s), the error card stays up and reads "Reconnecting…", with
     Retry disabled and Close live. It is never the "Buffering…" line, which AGENTS.md keeps for real starvation. *(Final review:
@@ -210,6 +212,13 @@ a click outside it, as in M3.
 - **Presses during a switch** *(my call)*: a press while an audio switch is still in flight moves a queued target and shows it on the
   notice line. When the switch lands, the queued track is applied as one more switch. So pressing `A` three times fast ends on the
   third track with at most two switches, never three overlapping ones. This mirrors how `SkipCoalescer` queues skips.
+- **A panel audio pick drops a queued `A`.** *(Ruling at the M4 review: the pick is the newest intent, also when it is the current
+  track.)*
+- **Audio waits for a skip seek:** while a skip or scrub seek is in flight, the panel's audio rows are disabled and `A` waits; both
+  come back when the seek lands or is released. *(Ruling at the M4 review: a switch is itself a seek, so it never starts on top of
+  one that hasn't landed.)*
+- **`A` on a non-seekable source with several tracks** is ignored and logged. *(Ruling at the M4 review: a switch needs a seek, so
+  a queued target could never apply.)*
 - **`S`** moves to the next subtitle track in the panel's order, then Off, then wraps to the first track. Instant, no seek.
 - **`C`** turns subtitles off when a track is on. When they're off, it turns on the last track shown in this playback, or, if none
   was, the first track in the panel's order. *(My call.)*
@@ -231,6 +240,8 @@ a click outside it, as in M3.
 - **T** opens and closes the panel. While the panel is open, ↑/↓ move and Enter picks, as in M3. *(My call: no common key exists
   for a panel, the owner gave `A` to audio, and T ("tracks") clashes with no common binding.)*
 - **F** toggles full screen. **Esc** only leaves full screen (today it toggles), and still closes the panel first.
+- **F, Esc and double-click work before the media opens.** *(Ruling at the M4 review: a slow or failed open must never trap the
+  user in full screen.)*
 - **M** mutes and unmutes. **↑ / ↓** change volume in 5% steps when the panel is closed. The steps are on a perceptual curve: the
   player's volume is the shown percentage cubed, as mpv does, because `MediaPlayer.Volume` is linear in amplitude and the owner heard
   0.4 as "just 70%" at the gate. *(My call; judged at the final acceptance.)* The notice line shows "Volume 60%" or

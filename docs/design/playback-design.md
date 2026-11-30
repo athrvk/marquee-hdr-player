@@ -97,6 +97,8 @@ flowchart LR
 
 - **Resilient reader.** HTTP range reads with a per-read stall timeout, retry with backoff, and read-ahead. FFmpeg reads only through
   it, via a custom `AVIOContext` with read and seek callbacks. FFmpeg never opens the network itself.
+  - **A server that ignores Range requests:** a stall on it is fatal. *(Ruling at the M1 review: without Range the read can't resume
+    where it stalled. Open to revisit; see [open items](../open-items.md).)*
 - **Demux.** libavformat via C# bindings (FFmpeg.AutoGen or equivalent), with the FFmpeg 7/8 LGPL shared DLLs. The demuxer produces packets, timestamps,
   codec parameters and side data (DOVI config record, HDR mastering metadata).
 - **One `MediaStreamSource`** carries video and audio, as in the spike (`MssSpike.cs`, `AudioFeed.cs`):

@@ -27,6 +27,8 @@ later", owner, 2026-11-30).
      "hearing impaired" in the title count as forced and SDH, as well as the disposition flags. Many real MKVs mark them only in the
      title. Without this, a forced-only track would be auto-picked as a regular one, and break G4.
 2. **Automatic subtitle choice:** follow the binding design's subtitle rule.
+   - **No second-language fallback.** *(Ruling at the M3 review, 2026-11-30: falling back to the next language in the Windows
+     language list, as Apple TV does, was offered to the owner and not requested, so the binding rule stands as it is.)*
 3. **Text subtitles:** shown as plain white text, bottom-centre, at the brightness that passed the M1 overlay check over DV.
 4. **Audio & subtitles panel (`A`):**
    - Lists the audio tracks, then the subtitle tracks plus Off, with the current choice ticked.
@@ -128,6 +130,10 @@ flowchart LR
 - **A switch while paused** stays paused. The new track plays when you press play: Media Foundation holds the switch until then.
   *(Ruling after the Task 1 spike. Forcing the switch while paused needs a racy paused seek that reports the wrong position. The
   panel's tick moves at once.)*
+- **A pick after the media ended** is held until Play, like a paused pick. *(Ruling at the M3 review: the same racy paused seek
+  would be needed to force it.)*
+- **Two or three seeks per switch** are accepted. *(Ruling at the M3 review: Media Foundation drives them (Starting, switch,
+  Starting), so Marquee can't merge them; each costs a network seek.)*
 - **The spike's recipe (b):** Media Foundation drives the switch itself once the app sets the selected audio track. It runs two
   Startings at the current position, with `SwitchStreamsRequested` between them, and the lane swaps in the second. So step 3 ("the app
   re-seeks") isn't needed: setting `Position` to itself is a no-op. See [m3-audio-switch-spike.md](m3-audio-switch-spike.md).
@@ -166,6 +172,9 @@ flowchart LR
     the text.
   - The shown track is the one presented. The others are added but hidden.
 - **De-duplication:** after a backward seek, cues already added come again. Drop exact repeats, keyed by track, start and text.
+- **After a long forward seek** into territory not yet read, the cue that began before the landing keyframe isn't shown, so up to
+  one line is missed. *(Ruling at the M3 review: accepted for now, because the fix needs an extra subtitle-only read from before the
+  keyframe on every seek; it is listed in [open items](../open-items.md).)*
 - **Threading:** cues are produced on the pump thread and handed to the app through an event. The app adds them to the
   `TimedMetadataTrack` on the UI thread, unless the spike shows `AddCue` is free-threaded.
 - **The overlay:** a `TextBlock` at the bottom centre that shows the presented track's active cues and clears each on its exit,
