@@ -3,6 +3,8 @@ bin/
 obj/
 *.user
 .vs/
+TestResults/
+*.binlog
 
 # Local run data: logs, test media, stream indexes (may contain stream URLs)
 logs/
@@ -12,5 +14,6 @@ media/
 # Brainstorming mockups and agent scratch (local only)
 .superpowers/
 
-# Per-user Claude Code settings
+# Per-user Claude Code settings and agent worktrees
 .claude/settings.local.json
+.claude/worktrees/

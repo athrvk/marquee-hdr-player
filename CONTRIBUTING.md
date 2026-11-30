@@ -1,0 +1,47 @@
+# Contributing to Marquee
+
+Thanks for helping. The short version is below; [AGENTS.md](AGENTS.md) is the full rulebook (for humans and AI agents alike),
+including the engine invariants that changes must not break.
+
+## Build and test
+
+You need Windows 11 x64 and the .NET 10 SDK. If the `dotnet` on your PATH has no SDK, call the SDK's `dotnet.exe` by its full path.
+
+```powershell
+dotnet build Marquee.sln -c Debug
+dotnet test tests/Marquee.Core.Tests -c Debug
+```
+
+The tests need the ffmpeg CLI, from the `MARQUEE_FFMPEG` environment variable or from PATH; they generate their own small test clips
+with it. A change only counts as passing with **0 skipped** tests.
+
+## No timing-sensitive tests (hard rule)
+
+A test must never pass or fail because of how fast the machine is:
+- no `Thread.Sleep` or `Task.Delay` to let things settle, and no asserts on elapsed time;
+- time-based production logic takes an injected `TimeProvider`, and tests drive it with `FakeTimeProvider`;
+- "promptly" is proven causally (for example, a seek completes while the source is still stalled);
+- waits are on events, signals or conditions, with a generous hang guard (30 s or more) that only exists to fail a hung test.
+
+Real-time behaviour (playback pacing, recovery against a real server) is checked by hand, in the acceptance runs. See AGENTS.md for
+the details.
+
+## Before you commit
+
+- **Run the hygiene scan** in [.claude/skills/repo-hygiene/SKILL.md](.claude/skills/repo-hygiene/SKILL.md). This is a public repo:
+  no personal info, local user paths, stream URLs, torrent infohashes, real release names, media or logs.
+- **No AI attribution** in commit messages: no `Co-Authored-By` or "generated with" lines.
+- Work on a feature branch, not on `main`.
+- **Display safety:** never toggle Windows HDR from automated tests, and use SDR clips for unattended app launches.
+- Marquee leaves choosing streams to Stremio: no torrent search, download or source tooling.
+
+## Where the docs live
+
+| Path | What |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | How Marquee works, with diagrams |
+| [docs/design/](docs/design/) | The binding [playback design](docs/design/playback-design.md) and the milestone designs. If a design and a plan disagree, the binding design wins |
+| [docs/dolby-vision-and-atmos.md](docs/dolby-vision-and-atmos.md) | The normative Dolby Vision and Atmos recipe |
+| [docs/research/](docs/research/) | Background research on Atmos playback on Windows |
+| [docs/acceptance/](docs/acceptance/) | Results of the hands-on checks for each milestone |
+| [docs/open-items.md](docs/open-items.md) | Known gaps and deferred work: a good place to find something to do |
