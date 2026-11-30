@@ -17,7 +17,7 @@ public class MarqueeSourceHealthTests
     public async Task Ended_reports_EndOfMedia_at_eof()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
         var ended = new ConcurrentQueue<(EndReason Reason, string? Detail)>();
         source.Ended += (r, d) => ended.Enqueue((r, d));
 

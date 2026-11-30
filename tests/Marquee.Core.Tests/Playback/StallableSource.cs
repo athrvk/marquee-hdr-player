@@ -15,6 +15,7 @@ internal sealed class StallableSource(string path) : IByteSource
     private long? _stallFrom;
     private bool _interrupted;
     private int _held;
+    private int _interrupts;
 
     public long Length => _inner.Length;
     public bool CanSeek => _inner.CanSeek;
@@ -24,6 +25,16 @@ internal sealed class StallableSource(string path) : IByteSource
     public int HeldCalls
     {
         get { lock (_gate) return _held; }
+    }
+
+    /// <summary>
+    /// How many times <see cref="InterruptRead"/> was called. Only <c>PacketPump.SeekAsync</c> calls it, and only after
+    /// the seek's Starting request has opened its deferral (and counted as starvation): once this grows, a seek is in
+    /// flight for certain, and while the stall holds it can't complete.
+    /// </summary>
+    public int Interrupts
+    {
+        get { lock (_gate) return _interrupts; }
     }
 
     public void Stall()
@@ -83,6 +94,7 @@ internal sealed class StallableSource(string path) : IByteSource
     {
         lock (_gate)
         {
+            _interrupts++;
             _interrupted = true;
             Monitor.PulseAll(_gate);
         }

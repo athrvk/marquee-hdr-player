@@ -154,7 +154,7 @@ public class SeekTests
     public async Task Twenty_random_seeks_each_land_within_one_gop()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
         Assert.True(source.Mss.CanSeek);
         using var session = new Session(source);
         await session.PlayAsync();
@@ -182,7 +182,7 @@ public class SeekTests
     public async Task Seek_to_end_and_past_duration_clamps_without_hanging()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
         using var session = new Session(source);
         await session.PlayAsync();
         var duration = source.Mss.Duration;
@@ -213,7 +213,7 @@ public class SeekTests
     public async Task SeekLanded_fires_once_per_seek_with_the_actual_start_within_one_gop()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
         var landings = new ConcurrentQueue<(TimeSpan Target, TimeSpan Actual)>();
         source.SeekLanded += (t, a) => landings.Enqueue((t, a));
         source.SeekLanded += (_, _) => throw new InvalidOperationException("a faulty subscriber must not break seeking");
@@ -243,7 +243,7 @@ public class SeekTests
     public async Task Resume_after_pause_does_not_rereport_start()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
         int starts = 0;
         source.StartReported = _ => Interlocked.Increment(ref starts);
         using var session = new Session(source);
@@ -275,7 +275,7 @@ public class SeekTests
         // end either stream.
         foreach (var env in new[] { await PlaybackEnvironment.DetectAsync(), new PlaybackEnvironment(false, false) })
         {
-            using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
+            using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
             using var session = new Session(source);
             await session.PlayAsync();
             await session.PlayingOnAsync($"playback under way ({env})");
@@ -300,12 +300,13 @@ public class SeekTests
     public async Task Back_to_back_seeks_behind_a_held_seek_settle_on_the_last_target_without_a_stale_sample()
     {
         // Held-down ← / →: Position sets, each before the last one finished. Made to overlap for certain: the source is
-        // stalled, so the first seek is held at it while the others are set.
+        // stalled, and the others are set only once the first seek has interrupted it (its Starting deferral is then
+        // open, and it can't complete while the stall holds).
         var last = TimeSpan.FromSeconds(35); // unique among the targets: its landing is the settle point
         foreach (var env in new[] { await PlaybackEnvironment.DetectAsync(), new PlaybackEnvironment(false, false) })
         {
             var file = new StallableSource(SyntheticClips.HevcEac3LongMkv());
-            using var source = MarqueeSource.Open(file, env);
+            using var source = GuardedOpen.Open(file, env);
             var served = new ConcurrentQueue<(int Epoch, MarqueeSource.ServedSample Sample)>();
             var starts = new ConcurrentQueue<TimeSpan>();
             int epoch = 0;
@@ -320,9 +321,9 @@ public class SeekTests
             await session.PlayingOnAsync($"playback under way ({env})");
 
             file.Stall();
-            int held = file.HeldCalls;
+            int interrupts = file.Interrupts;
             session.PlaybackSession.Position = TimeSpan.FromSeconds(40);
-            await session.UntilAsync(() => file.HeldCalls > held, $"the first seek held at the stalled source ({env})");
+            await session.UntilAsync(() => file.Interrupts > interrupts, $"the first seek in flight at the stalled source ({env})");
             foreach (var seconds in new[] { 30, 20 })
                 session.PlaybackSession.Position = TimeSpan.FromSeconds(seconds);
             session.PlaybackSession.Position = last;
@@ -356,7 +357,7 @@ public class SeekTests
         // Both routes: compressed to Windows (when the Dolby decoder is present) and decoded to PCM by FFmpeg.
         foreach (var env in new[] { await PlaybackEnvironment.DetectAsync(), new PlaybackEnvironment(false, false) })
         {
-            using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.Eac3OnlyMkv()), env);
+            using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.Eac3OnlyMkv()), env);
             var reported = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
             source.StartReported = t => reported.TrySetResult(t);
             using var session = new Session(source);
@@ -380,7 +381,7 @@ public class SeekTests
         // Both audio routes: with PCM the sample straddling the start is trimmed, so no audio at all is before it.
         foreach (var env in new[] { await PlaybackEnvironment.DetectAsync(), new PlaybackEnvironment(false, false) })
         {
-            using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
+            using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
             var served = new ConcurrentQueue<(int Epoch, MarqueeSource.ServedSample Sample)>();
             int epoch = 0;
             TimeSpan reported = TimeSpan.MinValue;
@@ -421,10 +422,12 @@ public class SeekTests
     {
         // MPEG-TS timestamps start at about 1.4 s; positions (and seek targets) count from the first sample.
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcAacTs()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcAacTs()), env);
         Assert.InRange(source.StartPosition.TotalSeconds, 1.0, 2.0);
         var reported = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
         source.StartReported = t => reported.TrySetResult(t);
+        var served = new ConcurrentQueue<MarqueeSource.ServedSample>();
+        source.SampleServed = served.Enqueue;
         using var session = new Session(source);
         await session.PlayAsync();
         // The position is within the media served so far on the 0-based timeline (read in that order: both only grow).
@@ -446,6 +449,10 @@ public class SeekTests
         int frames = session.Frames;
         session.Play();
         await session.UntilAsync(() => session.Frames >= frames + 10, "frames after the seek");
+        // Exactly, on what Media Foundation was handed: stream time minus the start, and the keyframe the seek starts
+        // from at the landing.
+        Assert.All(served, s => Assert.Equal(s.Timestamp - source.StartPosition, s.MediaTimestamp));
+        Assert.Contains(served, s => s.Stream == source.Video!.Index && s.Timestamp == start && s.IsKeyframe && s.MediaTimestamp == landed);
         Assert.True(session.Failure is null, session.ToString());
     }
 
@@ -529,7 +536,7 @@ public class SeekTests
         // itself today; the coalescer doesn't rely on it, and sets one Position instead of one per press.)
         var env = await PlaybackEnvironment.DetectAsync();
         var file = new StallableSource(SyntheticClips.HevcEac3LongMkv());
-        using var source = MarqueeSource.Open(file, env);
+        using var source = GuardedOpen.Open(file, env);
         var starts = new ConcurrentQueue<TimeSpan>();
         var landings = new ConcurrentQueue<(TimeSpan Target, TimeSpan Actual, TimeSpan Position)>();
         source.StartReported = t => starts.Enqueue(t - source.StartPosition);
@@ -562,11 +569,11 @@ public class SeekTests
         await session.PlayAsync();
         await session.PlayingOnAsync("playback under way");
         file.Stall();
-        int held = file.HeldCalls;
+        int interrupts = file.Interrupts;
         var step = TimeSpan.FromSeconds(10);
         Press(step);
         var first = Assert.Single(sets);
-        await session.UntilAsync(() => file.HeldCalls > held, $"the first seek held at the stalled source: [{Describe()}]");
+        await session.UntilAsync(() => file.Interrupts > interrupts, $"the first seek in flight at the stalled source: [{Describe()}]");
         for (int i = 0; i < 3; i++) Press(step);
         for (int i = 0; i < 10; i++) // a burst like held keys (auto-repeat), netting zero
         {
@@ -619,7 +626,7 @@ public class SeekTests
     {
         // OnStarting must never leave the Starting deferral, or the new generation's wait for its reported start, hanging.
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new ThrowingInterruptSource(SyntheticClips.HevcEac3LongMkv()), env);
+        using var source = GuardedOpen.Open(new ThrowingInterruptSource(SyntheticClips.HevcEac3LongMkv()), env);
         // ← / → wired as MainWindow does: a failed start releases the coalescer, so the keys don't wait out its timeout
         // (whose clock never moves here).
         var skips = new SkipCoalescer(new FakeTimeProvider());
@@ -657,7 +664,7 @@ public class SeekTests
         // still be signalled, or the buffering line never appears.
         var env = await PlaybackEnvironment.DetectAsync();
         var file = new StallableSource(SyntheticClips.HevcEac3LongMkv());
-        using var source = MarqueeSource.Open(file, env);
+        using var source = GuardedOpen.Open(file, env);
         var events = new ConcurrentQueue<bool>();
         source.StarvationChanged += events.Enqueue;
         using var session = new Session(source);
@@ -665,11 +672,12 @@ public class SeekTests
         await session.PlayingOnAsync("playback under way");
 
         file.Stall();
-        int held = file.HeldCalls;
+        int interrupts = file.Interrupts;
         var seek = session.SeekAsync(TimeSpan.FromSeconds(40));
 
-        // The seek is held at the stalled source: its deferral is open, so playback counts as starved.
-        await session.UntilAsync(() => file.HeldCalls > held, "the seek held at the stalled source");
+        // The seek has interrupted the stalled source, which happens only after its Starting deferral opened: playback
+        // counts as starved, and the seek can't complete while the stall holds.
+        await session.UntilAsync(() => file.Interrupts > interrupts, "the seek in flight at the stalled source");
         Assert.True(source.IsStarved, $"events: {string.Join(", ", events)}: {session}");
         Assert.True(events.Last(), $"events: {string.Join(", ", events)}");
         Assert.False(seek.IsCompleted, "the seek completed while the source was stalled");

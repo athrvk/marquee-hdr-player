@@ -288,9 +288,12 @@ public sealed class MarqueeSource : IDisposable
     internal TimeSpan? LastAudioTimestampServed =>
         Interlocked.Read(ref _lastAudioTimestampTicks) is var t and >= 0 ? TimeSpan.FromTicks(t) : null;
 
-    /// <summary>A sample as handed to Media Foundation (for the test seam).</summary>
+    /// <summary>
+    /// A sample as handed to Media Foundation (for the test seam): the streams' timestamps, and
+    /// <paramref name="MediaTimestamp"/>, the time the Media Foundation sample itself carries (its 0-based timeline).
+    /// </summary>
     internal readonly record struct ServedSample(
-        int Stream, TimeSpan Timestamp, TimeSpan? DecodeTimestamp, TimeSpan Duration, bool IsKeyframe);
+        int Stream, TimeSpan Timestamp, TimeSpan? DecodeTimestamp, TimeSpan Duration, bool IsKeyframe, TimeSpan MediaTimestamp = default);
 
     /// <summary>Test seam: called for each sample handed to Media Foundation (with the streams' timestamps), right after it is handed over.</summary>
     internal Action<ServedSample>? SampleServed
@@ -713,9 +716,11 @@ public sealed class MarqueeSource : IDisposable
                 stale = read.Stale;
                 if (read.Sample is not { } sample) break; // stale, or the stream ended
                 MediaStreamSample converted;
+                TimeSpan mediaTime;
                 try
                 {
                     converted = ToMediaSample(sample, isVideo);
+                    mediaTime = converted.Timestamp;
                 }
                 catch (Exception ex)
                 {
@@ -749,7 +754,7 @@ public sealed class MarqueeSource : IDisposable
                 if (!answered) continue;
 
                 Volatile.Read(ref _sampleServed)?.Invoke(new ServedSample(
-                    stream.Index, sample.Timestamp, sample.DecodeTimestamp, sample.Duration, sample.IsKeyframe));
+                    stream.Index, sample.Timestamp, sample.DecodeTimestamp, sample.Duration, sample.IsKeyframe, mediaTime));
                 if (isVideo) Interlocked.Increment(ref _videoSamplesServed);
                 else
                 {

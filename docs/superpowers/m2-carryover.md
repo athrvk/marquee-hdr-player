@@ -34,6 +34,9 @@ Deferred from M2's task reviews, its whole-branch review and acceptance. None of
 - The race in `A_seek_whose_start_request_throws…`: release before enqueue.
 - On machines without the Dolby decoder, the dual-environment tests never exercise the compressed route.
 
+## Test coverage
+- **Seek during a stall while the source is Retrying isn't covered.** `SeekDuringStallAsync` interrupts a body read with the source still Streaming. A variant would `FireStall` first, then seek while the reissue waits.
+
 ## App and UI
 - **Log details:** starvation/buffering-line log lines can come out in reverse order; "buffering line: hidden" is also logged on error;
   "queued" is logged for null skips.

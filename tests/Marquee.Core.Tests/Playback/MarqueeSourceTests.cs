@@ -20,13 +20,14 @@ public class MarqueeSourceTests
         bool Opened, bool Ended, string? Failure, TimeSpan EndPosition, TimeSpan Elapsed,
         int VideoSamples, int AudioSamples, int VideoFrames, IReadOnlyList<string> Logs,
         TimeSpan? PausedPosition = null, TimeSpan? PausedServedEnd = null, TimeSpan? ResumedPosition = null,
-        TimeSpan? AudioServedEnd = null)
+        TimeSpan? AudioServedEnd = null, int? FramesAtLastVideoServed = null, int? FramesAtEnd = null)
     {
         // Elapsed is diagnostics only: real-time pacing is an owner acceptance check, never asserted here.
         public override string ToString() =>
             $"opened={Opened} ended={Ended} failure={Failure ?? "none"} position={EndPosition} elapsed={Elapsed} " +
             $"video samples={VideoSamples} audio samples={AudioSamples} frames presented={VideoFrames} " +
             $"paused at={PausedPosition} (served to {PausedServedEnd}) resumed at={ResumedPosition} audio served to={AudioServedEnd} " +
+            $"frames at the last video sample served={FramesAtLastVideoServed} at the end={FramesAtEnd} " +
             $"log=[{string.Join(" | ", Logs)}]";
     }
 
@@ -49,10 +50,12 @@ public class MarqueeSourceTests
         var logs = new ConcurrentQueue<string>();
         source.Log += logs.Enqueue;
         long servedEndTicks = 0, audioEndTicks = -1;
+        int frames = 0, framesAtLastVideo = -1, framesAtEnd = -1;
         var priorServed = source.SampleServed;
         source.SampleServed = s =>
         {
             priorServed?.Invoke(s);
+            if (s.Stream == source.Video?.Index) Volatile.Write(ref framesAtLastVideo, Volatile.Read(ref frames));
             long end = (s.Timestamp + s.Duration - source.StartPosition).Ticks;
             Raise(ref servedEndTicks, end);
             if (s.Stream == source.Audio?.Index) Raise(ref audioEndTicks, end);
@@ -69,12 +72,15 @@ public class MarqueeSourceTests
         var failed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var player = new MediaPlayer { IsMuted = true, AutoPlay = false, IsVideoFrameServerEnabled = source.Video is not null };
-        int frames = 0;
         try
         {
             player.VideoFrameAvailable += (_, _) => Interlocked.Increment(ref frames);
             player.MediaOpened += (_, _) => opened.TrySetResult();
-            player.MediaEnded += (p, _) => ended.TrySetResult(p.PlaybackSession.Position);
+            player.MediaEnded += (p, _) =>
+            {
+                Volatile.Write(ref framesAtEnd, Volatile.Read(ref frames));
+                ended.TrySetResult(p.PlaybackSession.Position);
+            };
             player.MediaFailed += (_, e) =>
                 failed.TrySetResult($"{e.Error} 0x{e.ExtendedErrorCode?.HResult ?? 0:X8} {e.ErrorMessage}");
 
@@ -117,7 +123,9 @@ public class MarqueeSourceTests
                 pausedAt,
                 pausedServedEnd,
                 resumedAt,
-                Interlocked.Read(ref audioEndTicks) is var a and >= 0 ? TimeSpan.FromTicks(a) : null);
+                Interlocked.Read(ref audioEndTicks) is var a and >= 0 ? TimeSpan.FromTicks(a) : null,
+                Volatile.Read(ref framesAtLastVideo) is var l and >= 0 ? l : null,
+                Volatile.Read(ref framesAtEnd) is var e and >= 0 ? e : null);
         }
         finally
         {
@@ -130,7 +138,7 @@ public class MarqueeSourceTests
     private static async Task PlayFileToEndAsync(string path, PlaybackEnvironment? env = null)
     {
         env ??= await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(path), env);
+        using var source = GuardedOpen.Open(new FileByteSource(path), env);
         AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
@@ -155,8 +163,11 @@ public class MarqueeSourceTests
         if (source.Video is not null)
         {
             Assert.True(result.VideoSamples >= frames - 12, $"video was not consumed ({frames} frames): {result}");
-            // Frame-server events follow the display refresh, not the 24 fps content; a native source gives ~480 here.
-            Assert.True(result.VideoFrames >= 100, $"video was not decoded and presented: {result}");
+            // Decoded and presented to the end: the player was still presenting frames after the whole video stream had
+            // been handed to it (it presents what it holds before MediaEnded). A stream it dropped as undecodable shows
+            // none. Anchored in the content, not in how many frames the display refresh produced in real time:
+            // presentation cadence is an owner acceptance check.
+            Assert.True(result.FramesAtEnd > result.FramesAtLastVideoServed, $"video was not decoded and presented to the end: {result}");
         }
         else
             Assert.Equal(0, result.VideoSamples);
@@ -174,7 +185,7 @@ public class MarqueeSourceTests
     public async Task Plays_hevc_eac3_mkv_to_end()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
 
         Assert.Equal("hevc", source.Video?.CodecName);
         Assert.Equal("eac3", source.Audio?.CodecName);
@@ -195,7 +206,7 @@ public class MarqueeSourceTests
     public async Task Plays_h264_bframes_mp4_to_end()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.H264BframesMp4()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.H264BframesMp4()), env);
 
         // The first DTS is negative (edit list) but the first presented frame is at 0: playback starts at 0.
         Assert.Equal(TimeSpan.Zero, source.StartPosition);
@@ -208,7 +219,7 @@ public class MarqueeSourceTests
         var env = await PlaybackEnvironment.DetectAsync();
         foreach (var path in new[] { SyntheticClips.HevcBframesMkv(), SyntheticClips.H264BframesMp4() })
         {
-            using var source = MarqueeSource.Open(new FileByteSource(path), env);
+            using var source = GuardedOpen.Open(new FileByteSource(path), env);
             var served = new ConcurrentQueue<(int Stream, TimeSpan Pts, TimeSpan? Dts)>();
             source.SampleServed = s => served.Enqueue((s.Stream, s.Timestamp, s.DecodeTimestamp));
 
@@ -247,7 +258,7 @@ public class MarqueeSourceTests
     public async Task Plays_audio_only_mkv()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.Eac3OnlyMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.Eac3OnlyMkv()), env);
 
         Assert.Null(source.Video);
         Assert.Equal("eac3", source.Audio?.CodecName);
@@ -259,7 +270,7 @@ public class MarqueeSourceTests
     public async Task Plays_video_only_mkv()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcOnlyMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcOnlyMkv()), env);
 
         Assert.Null(source.Audio);
         Assert.Equal("hevc", source.Video?.CodecName);
@@ -273,7 +284,7 @@ public class MarqueeSourceTests
         var path = SyntheticClips.Vp9Mkv();
         var source = new TrackingSource(new FileByteSource(path));
 
-        Assert.Throws<UnsupportedMediaException>(() => MarqueeSource.Open(source, new PlaybackEnvironment(false, false)));
+        Assert.Throws<UnsupportedMediaException>(() => GuardedOpen.Open(source, new PlaybackEnvironment(false, false)));
         Assert.True(source.Disposed, "Open must dispose the source it was given when it throws");
     }
 
@@ -281,7 +292,7 @@ public class MarqueeSourceTests
     public async Task Undecodable_audio_is_dropped_and_the_video_plays()
     {
         // E-AC-3 without the Dolby MFT goes to FFmpeg; a decoder factory that fails stands in for a codec FFmpeg lacks.
-        using var source = MarqueeSource.Open(
+        using var source = GuardedOpen.Open(
             new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, false),
             _ => throw new NotSupportedException("no decoder in this test"));
 
@@ -300,7 +311,7 @@ public class MarqueeSourceTests
     {
         var source = new TrackingSource(new FileByteSource(SyntheticClips.Eac3OnlyMkv()));
 
-        Assert.Throws<UnsupportedMediaException>(() => MarqueeSource.Open(
+        Assert.Throws<UnsupportedMediaException>(() => GuardedOpen.Open(
             source, new PlaybackEnvironment(false, false), _ => throw new NotSupportedException("no decoder in this test")));
         Assert.True(source.Disposed);
     }
@@ -308,7 +319,7 @@ public class MarqueeSourceTests
     [FfmpegFact]
     public void Cover_art_is_not_taken_for_the_video_stream()
     {
-        using var source = MarqueeSource.Open(
+        using var source = GuardedOpen.Open(
             new FileByteSource(SyntheticClips.AudioWithCoverMkv()), new PlaybackEnvironment(false, false));
 
         Assert.Null(source.Video); // the PNG cover is an attached picture, not a video to hand to Windows
@@ -319,7 +330,7 @@ public class MarqueeSourceTests
     public async Task Plays_file_with_many_unselected_tracks()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.ManyTracksMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.ManyTracksMkv()), env);
 
         Assert.Equal(0, source.Video?.Index);
         Assert.Equal(4, source.Audio?.Index); // the default track, not the first audio track
@@ -332,7 +343,7 @@ public class MarqueeSourceTests
     public async Task Plays_poorly_interleaved_file()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.PoorlyInterleavedMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.PoorlyInterleavedMkv()), env);
 
         Assert.Equal("pcm_s16le", source.Audio?.CodecName); // decoded to PCM by FFmpeg
 
@@ -349,7 +360,7 @@ public class MarqueeSourceTests
     [FfmpegFact]
     public async Task Plays_hevc_dts_mkv_with_the_dts_decoded_to_pcm()
     {
-        using var source = MarqueeSource.Open(
+        using var source = GuardedOpen.Open(
             new FileByteSource(SyntheticClips.HevcDtsMkv()), new PlaybackEnvironment(false, false));
 
         // Not dropped as undecodable: a dropped track would still "play to the end", video only.
@@ -365,7 +376,7 @@ public class MarqueeSourceTests
         // Once open, the file holds reads from half way, so playback stops where the media before that runs out. (Open
         // itself reads most of a TS file to probe it, so the hold is set after it.)
         var file = new StallableSource(SyntheticClips.HevcAacTs());
-        using var source = MarqueeSource.Open(file, await PlaybackEnvironment.DetectAsync());
+        using var source = GuardedOpen.Open(file, await PlaybackEnvironment.DetectAsync());
         long openedAt = file.Position;
         file.StallFrom(file.Length / 2);
 
@@ -376,8 +387,10 @@ public class MarqueeSourceTests
         int starts = 0;
         source.StartReported = _ => Interlocked.Increment(ref starts);
         long servedEndTicks = 0;
+        var served = new ConcurrentQueue<MarqueeSource.ServedSample>();
         source.SampleServed = s =>
         {
+            served.Enqueue(s);
             long end = (s.Timestamp + s.Duration - source.StartPosition).Ticks;
             long seen;
             while (end > (seen = Interlocked.Read(ref servedEndTicks)) &&
@@ -400,7 +413,12 @@ public class MarqueeSourceTests
 
         // AssertPlayedToEnd also bounds the end position above.
         AssertPlayedToEnd(source, result);
-        // Only bounded above: the player cannot have played past what it was served. (It starts buffering with up to its
+        // The 0-based timeline, exactly, on what Media Foundation was handed: every sample carries its stream time minus
+        // the start, and the earliest first sample of the streams is at 0.
+        var all = served.ToArray();
+        Assert.All(all, s => Assert.Equal(s.Timestamp - source.StartPosition, s.MediaTimestamp));
+        Assert.Equal(TimeSpan.Zero, all.GroupBy(s => s.Stream).Min(g => g.First().MediaTimestamp));
+        // End to end, through the player's own position. Only bounded above: the player cannot have played past what it was served. (It starts buffering with up to its
         // BufferTime still queued, so how far below is its own business.)
         Assert.True(drainedAt <= servedEnd + TimeSpan.FromSeconds(0.1),
             $"position {drainedAt} when playback ran out of the media served to {servedEnd}: {result}");
@@ -413,7 +431,7 @@ public class MarqueeSourceTests
     [FfmpegFact]
     public void Start_position_is_zero_for_a_file_that_starts_at_zero()
     {
-        using var source = MarqueeSource.Open(
+        using var source = GuardedOpen.Open(
             new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, false));
 
         Assert.Equal(TimeSpan.Zero, source.StartPosition);
@@ -429,7 +447,7 @@ public class MarqueeSourceTests
         // well short of the 30 s of video that follow it.
         long budget = new FileInfo(path).Length * 12 / 45;
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(path), env, audio => new PcmDecoder(audio), budget);
+        using var source = GuardedOpen.Open(new FileByteSource(path), env, audio => new PcmDecoder(audio), budget);
 
         var result = await PlayAsync(source, length);
 
@@ -446,7 +464,7 @@ public class MarqueeSourceTests
         // pressure, so it must be served to the end.
         var length = TimeSpan.FromSeconds(30);
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.LaggingAudioMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.LaggingAudioMkv()), env);
 
         var result = await PlayAsync(source, length);
 
@@ -461,7 +479,7 @@ public class MarqueeSourceTests
     {
         var path = SyntheticClips.HevcEac3Mkv();
         var failAt = new FileInfo(path).Length / 2;
-        using var source = MarqueeSource.Open(
+        using var source = GuardedOpen.Open(
             new FailingSource(new FileByteSource(path), failAt), new PlaybackEnvironment(false, false));
 
         var result = await PlayAsync(source);
@@ -477,7 +495,7 @@ public class MarqueeSourceTests
         // Nobody consumes, so the pump fills its queues and waits (for room, or parked at the end). Nothing but Dispose
         // can end that wait, so the pump exiting proves Dispose stopped it.
         var source = new TrackingSource(new FileByteSource(SyntheticClips.HevcEac3Mkv()));
-        var marquee = MarqueeSource.Open(source, new PlaybackEnvironment(false, false));
+        var marquee = GuardedOpen.Open(source, new PlaybackEnvironment(false, false));
         Guard.WaitUntil(() => marquee.IsPumpIdle, "the pump filling its queues");
         Assert.False(marquee.PumpExited.IsCompleted);
 

@@ -135,7 +135,12 @@ public class HttpPlaybackTests
 
         MarqueeSourceTests.AssertPlayedToEnd(source, result);
         string trace = $"events: [{string.Join(", ", events.Select(e => $"{e.Starved}@v{e.Video}/a{e.Audio}{(e.Released ? "" : " (held)")}"))}] {result} {rig}";
-        // A request can only wait on a stream whose queue is empty: with both queues holding more than this, none did.
+        // Starvation raised while both streams were still under a second served. Both queues were asserted to hold more
+        // than that, so no queue was empty then: only a starvation not caused by an empty queue (one driven by the
+        // Retrying state, say) can trip this. That is the "Retrying alone never starves" rule at the MarqueeSource level.
+        // It is "and", not "or": the player can run one stream ahead of the other (audio preroll), so a stream that
+        // really did run dry while the other was under a second is not a failure. The line's own 1 s rule is covered,
+        // on a fake clock, by PlaybackStatusTests (Starvation_for_1s_shows_..., Source_retrying_alone_never_shows_the_line).
         Assert.DoesNotContain(events, e => e.Starved && e.Video < video && e.Audio < audio);
         Assert.Collection(
             rig.States,

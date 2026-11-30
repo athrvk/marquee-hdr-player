@@ -670,7 +670,7 @@ public class PacketPumpTests
     private static PumpStream VideoLane(int capacity) => Passthrough(Video, capacity) with { IsVideo = true };
 
     [Fact]
-    public async Task Seek_while_pump_blocked_in_read_completes_while_the_read_stays_blocked()
+    public async Task Seek_while_pump_blocked_in_read_completes_by_interrupting_a_read_that_is_never_released()
     {
         // The read at 10 s is never released: the seek can only complete by interrupting it.
         var logs = new ConcurrentQueue<string>();
