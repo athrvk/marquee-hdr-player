@@ -1,6 +1,6 @@
 ---
 name: acceptance-checks
-description: Run Marquee's owner-in-the-loop acceptance checks - Dolby Vision logo, Atmos objects by ear, auto-HDR on/off/crash restore, overlay safety over DV, 20-seek accuracy, and stall/restart recovery against the real Stremio server. Use when a milestone needs human verification on the owner's DV monitor and headphones; results go in docs/.
+description: Run Marquee's owner-in-the-loop acceptance checks - Dolby Vision logo, Atmos objects by ear, auto-HDR on/off/crash restore, overlay safety over DV, 20-seek accuracy, and stall/restart recovery against the real Stremio server. Use when a milestone needs human verification on the owner's DV monitor and headphones; results go in docs/acceptance/.
 ---
 
 # Acceptance checks (owner in the loop)
@@ -82,5 +82,5 @@ Afterwards, read the log for `source:`, `starvation:`, `buffering line:` and `co
 
 ## Recording
 
-Write the results to `docs/<milestone>-acceptance.md` (or extend `docs/overlay-check.md`). Use tables, with no URLs, device paths or
+Write the results to `docs/acceptance/<milestone>.md` (for example `docs/acceptance/m5.md`). Use tables, with no URLs, device paths or
 personal details. Run the repo-hygiene skill before committing.

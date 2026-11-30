@@ -11,7 +11,7 @@ Run this before every commit, and again before any push or merge to `main`.
 
 ```powershell
 git add <files you mean to commit>   # never blindly `git add -A`; check `git status --short` first
-git grep --cached -n -I -i -E "127\.0\.0\.1:11470/[0-9a-f]{20,}|[0-9a-f]{40}|tr[=]tracker|bt[i]h|\b[A-Z]:\\\\?[A-Za-z]|\\Users\\[A-Za-z]|/Users[/]|[@]gmail|DISPLAY#[A-Z]{3}[0-9]" -- . ":!dv-spike"
+git grep --cached -n -I -i -E "127\.0\.0\.1:11470/[0-9a-f]{20,}|[0-9a-f]{40}|tr[=]tracker|bt[i]h|\b[A-Z]:\\\\?[A-Za-z]|\\Users\\[A-Za-z]|/Users[/]|[@]gmail|DISPLAY#[A-Z]{3}[0-9]" -- .
 ```
 
 `git grep --cached` searches every tracked file (the index), not only your change. Run it from PowerShell: the pattern reaches
@@ -24,7 +24,7 @@ git grep --cached -n -I -i -E "127\.0\.0\.1:11470/[0-9a-f]{20,}|[0-9a-f]{40}|tr[
 
 Every hit is either fixed or a known exception:
 - synthetic test values: the `DISPLAY#TST…` device paths in the HDR tests, and the invented file path in the launch-argument
-  tests (and in the M1 plan that specified them);
+  tests;
 - Windows system folder paths in the research notes;
 - public FFmpeg commit hashes in the research notes.
 

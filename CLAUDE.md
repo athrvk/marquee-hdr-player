@@ -3,8 +3,8 @@
 ## Claude Code notes
 
 - **Workflow.** This repo is built with the superpowers flow:
-  - brainstorming → a design doc in `docs/superpowers/specs/`;
-  - writing-plans → a plan in `docs/superpowers/plans/`;
+  - brainstorming → a design doc in `docs/design/`;
+  - writing-plans → a plan in `.superpowers/plans/`: a local working file (gitignored), never committed;
   - subagent-driven-development, with a task review after each task and a whole-branch review at the end.
 
   Implementation goes to subagents. Their scratch files and ledgers live in `.superpowers/`, which is gitignored.
