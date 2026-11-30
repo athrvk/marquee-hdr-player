@@ -57,6 +57,7 @@ public sealed class ReadAheadSource : IByteSource, ISourceHealth
     // Producer side: it is inside an inner Seek/Read, for this generation.
     private bool _producerInInner;
     private int _innerGeneration;
+    private bool _producerParked; // waiting with nothing to do (buffer full, end of stream or error, no pending seek)
 
     public ReadAheadSource(IByteSource inner, long capacityBytes)
     {
@@ -138,6 +139,21 @@ public sealed class ReadAheadSource : IByteSource, ISourceHealth
             lock (_gate)
             {
                 return _readInProgress;
+            }
+        }
+    }
+
+    /// <summary>
+    /// True while the producer is parked with nothing to do: the buffer is full, or the inner source ended or failed,
+    /// and no seek is pending (for tests: it will not touch the inner source until the consumer makes room or seeks).
+    /// </summary>
+    internal bool IsProducerParked
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _producerParked;
             }
         }
     }
@@ -415,7 +431,15 @@ public sealed class ReadAheadSource : IByteSource, ISourceHealth
                         break;
                     }
 
-                    Monitor.Wait(_gate);
+                    _producerParked = true;
+                    try
+                    {
+                        Monitor.Wait(_gate);
+                    }
+                    finally
+                    {
+                        _producerParked = false;
+                    }
                 }
 
                 seek = _pendingSeek;

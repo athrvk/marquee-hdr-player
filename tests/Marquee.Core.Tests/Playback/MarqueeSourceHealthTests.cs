@@ -10,20 +10,6 @@ namespace Marquee.Core.Tests.Playback;
 /// <summary>Source health (Retrying/Streaming/Failed) and the typed end reason, as exposed by <see cref="MarqueeSource"/>.</summary>
 public class MarqueeSourceHealthTests
 {
-    private static readonly Uri Url = new("http://example.test/clip.mkv");
-    private static readonly TimeSpan Wait = TimeSpan.FromSeconds(5);
-
-    private static readonly ResilienceOptions Options = new(
-        StallTimeout: TimeSpan.FromMilliseconds(500),
-        Backoff: [TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(200)],
-        GiveUpAfter: TimeSpan.FromSeconds(2),
-        ReadAheadBytes: 128 * 1024);
-
-    /// <summary>The production chain over a fake server; health is observed only through the MarqueeSource events.</summary>
-    private static MarqueeSource OpenOverHttp(FakeHttpHandler handler, PlaybackEnvironment env) =>
-        MarqueeSource.Open(
-            new ReadAheadSource(new ResilientHttpSource(Url, Options, handler), Options.ReadAheadBytes), env);
-
     private static DemuxPacket Packet(int n) =>
         new(0, new byte[16], TimeSpan.FromMilliseconds(n), null, TimeSpan.Zero, true);
 
@@ -31,21 +17,22 @@ public class MarqueeSourceHealthTests
     public async Task Ended_reports_EndOfMedia_at_eof()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
         var ended = new ConcurrentQueue<(EndReason Reason, string? Detail)>();
         source.Ended += (r, d) => ended.Enqueue((r, d));
 
-        var result = await MarqueeSourceTests.PlayAsync(source, MarqueeSourceTests.EndTimeout);
+        var result = await MarqueeSourceTests.PlayAsync(source);
 
         MarqueeSourceTests.AssertPlayedToEnd(source, result);
         // A seekable source parks at the end (the user may seek back), so the pump is still there until Dispose.
+        Guard.WaitUntil(() => source.IsPumpIdle || source.PumpExited.IsCompleted, "the pump parking at the end");
         Assert.False(source.PumpExited.IsCompleted, "the pump exited at the end of a seekable source");
         var single = Assert.Single(ended);
         Assert.Equal(EndReason.EndOfMedia, single.Reason);
         Assert.Null(single.Detail);
         Assert.Equal(EndReason.EndOfMedia, source.EndedWith);
         source.Dispose();
-        await source.PumpExited.WaitAsync(Wait);
+        await Guard.CompletedAsync(source.PumpExited, "the pump thread stopping");
         Assert.Single(ended); // disposing afterwards adds nothing
     }
 
@@ -54,17 +41,18 @@ public class MarqueeSourceHealthTests
     {
         var bytes = File.ReadAllBytes(SyntheticClips.HevcEac3Mkv());
         var handler = new FakeHttpHandler(bytes) { DieAt = bytes.Length * 4L / 10 };
-        using var source = OpenOverHttp(handler, new PlaybackEnvironment(false, false));
+        var rig = NetworkRig.Open(handler, new PlaybackEnvironment(false, false), NetworkRig.WithBackoff);
+        using var source = rig.Source;
         var ended = new ConcurrentQueue<(EndReason Reason, string? Detail)>();
         var states = new ConcurrentQueue<SourceState>();
         source.Ended += (r, d) => ended.Enqueue((r, d));
         source.SourceStateChanged += states.Enqueue;
 
-        var result = await MarqueeSourceTests.PlayAsync(source, MarqueeSourceTests.EndTimeout);
+        var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: _ => Task.Run(rig.GiveUp));
 
-        Assert.True(result.Failure is null, $"MediaFailed: {result}");
-        Assert.True(result.Ended, $"playback did not end: {result}");
-        await source.PumpExited.WaitAsync(Wait);
+        Assert.True(result.Failure is null, $"MediaFailed: {result} {rig}");
+        Assert.True(result.Ended, $"playback did not end: {result} {rig}");
+        await Guard.CompletedAsync(source.PumpExited, "the pump thread stopping");
         var single = Assert.Single(ended);
         Assert.Equal(EndReason.SourceFailed, single.Reason);
         Assert.Contains("gave up", single.Detail, StringComparison.Ordinal);
@@ -77,25 +65,34 @@ public class MarqueeSourceHealthTests
     public async Task SourceStateChanged_forwards_Retrying_and_Streaming_through_ReadAhead()
     {
         var bytes = File.ReadAllBytes(SyntheticClips.HevcEac3Mkv());
-        // Early and longer than the media queued ahead of it: playback runs dry during the outage.
-        var handler = new FakeHttpHandler(bytes) { PauseAt = bytes.Length / 10, PauseFor = TimeSpan.FromSeconds(1.8) };
-        var env = await PlaybackEnvironment.DetectAsync();
-        using var source = OpenOverHttp(handler, env);
+        // Early: the media before the pause runs out while the server is still paused, which it is until released.
+        var handler = new FakeHttpHandler(bytes) { PauseAt = bytes.Length / 10 };
+        var rig = NetworkRig.Open(handler, await PlaybackEnvironment.DetectAsync());
+        using var source = rig.Source;
+        // Before the player starts: from here, starvation can only come from the stall draining playback.
+        rig.WaitUntilDrainedToThePause();
         var states = new ConcurrentQueue<SourceState>();
         source.SourceStateChanged += states.Enqueue;
+        bool starvedWhileRetrying = false;
 
-        var result = await MarqueeSourceTests.PlayAsync(source, MarqueeSourceTests.EndTimeout);
+        var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: async _ =>
+        {
+            await Task.Run(() => rig.FireStall(pauseWait: 1));
+            Assert.IsType<SourceState.Retrying>(source.SourceState); // forwarded synchronously, before the rig saw it
+            // The outage reaches playback: it runs dry while the source retries and the pause still holds.
+            await Guard.WaitUntilAsync(() => handler.PauseWaitsEntered == 2 && source.IsStarved, $"playback running dry: {rig}");
+            starvedWhileRetrying = source.SourceState is SourceState.Retrying && !handler.Released;
+            handler.Release();
+        });
 
         MarqueeSourceTests.AssertPlayedToEnd(source, result);
-        var seen = states.ToArray();
-        string trace = $"states: [{string.Join(", ", seen)}] {result}";
-        int firstRetry = Array.FindIndex(seen, s => s is SourceState.Retrying);
-        Assert.True(firstRetry >= 0, $"no Retrying forwarded: {trace}");
-        Assert.True(seen.Skip(firstRetry + 1).Any(s => s is SourceState.Streaming), $"no Streaming after Retrying: {trace}");
-        Assert.DoesNotContain(seen, s => s is SourceState.Failed);
+        string trace = $"states: [{string.Join(", ", states)}] {result} {rig}";
+        Assert.True(starvedWhileRetrying, trace);
+        Assert.Collection(
+            states,
+            s => Assert.Equal(1, Assert.IsType<SourceState.Retrying>(s).Attempt),
+            s => Assert.IsType<SourceState.Streaming>(s));
         Assert.IsType<SourceState.Streaming>(source.SourceState);
-        // Playback ran dry: the 8 s clip took clearly longer than 8 s because of the outage.
-        Assert.True(result.Elapsed >= TimeSpan.FromSeconds(8.5), $"playback was never starved: {trace}");
     }
 
     [Fact]
@@ -117,7 +114,7 @@ public class MarqueeSourceHealthTests
             reason = r;
         });
         pump.Start();
-        await pump.Exited.WaitAsync(Wait);
+        await Guard.CompletedAsync(pump.Exited, "the pump thread stopping");
         pump.Dispose();
         pump.Dispose();
 
@@ -142,7 +139,7 @@ public class MarqueeSourceHealthTests
 
         pump.Dispose();
         release.Set();
-        await pump.Exited.WaitAsync(Wait);
+        await Guard.CompletedAsync(pump.Exited, "the pump thread stopping");
 
         Assert.Equal(0, Volatile.Read(ref raised));
         Assert.Null(pump.EndedWith);
@@ -155,7 +152,7 @@ public class MarqueeSourceHealthTests
         var pump = new PacketPump(
             reader, [new PumpStream(0, 10, pk => [PumpSample.From(pk)])], onEnded: (_, _) => throw new InvalidOperationException("boom"));
         pump.Start();
-        await pump.Exited.WaitAsync(Wait); // onExit and Exited still happen
+        await Guard.CompletedAsync(pump.Exited, "the pump thread stopping"); // onExit and Exited still happen
         pump.Dispose();
     }
 }

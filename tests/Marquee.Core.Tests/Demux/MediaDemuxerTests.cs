@@ -2,6 +2,7 @@ using FFmpeg.AutoGen;
 using Marquee.Core.Demux;
 using Marquee.Core.IO;
 using Marquee.Core.Tests.Fixtures;
+using Marquee.Core.Tests.IO;
 
 namespace Marquee.Core.Tests.Demux;
 
@@ -298,12 +299,11 @@ public class MediaDemuxerTests
             var opened = demuxer;
             var reading = Task.Run(() => ReadAll(opened));
             background.Add(reading);
-            Assert.True(
-                SpinWait.SpinUntil(() => stalling.IsStalled && readAhead.IsReadInProgress, TimeSpan.FromSeconds(10)),
-                "the demuxer never blocked on the stall");
+            Guard.WaitUntil(() => stalling.IsStalled && readAhead.IsReadInProgress, "the demuxer blocking on the stall");
 
+            // The stall is never lifted here, so only the interrupt can end the blocked read.
             readAhead.InterruptRead();
-            Assert.True(Task.WaitAny([reading], TimeSpan.FromSeconds(1)) == 0, "TryReadPacket was not interrupted");
+            Guard.Completed(reading, "interrupting TryReadPacket");
             Assert.IsType<ReadInterruptedException>(reading.Exception?.InnerException);
             Assert.False(demuxer.IoAtEndOrFailed, "the interrupt left the AVIO context at EOF or failed");
 
@@ -313,7 +313,7 @@ public class MediaDemuxerTests
             {
                 var again = Task.Run(() => opened.TryReadPacket(out _));
                 background.Add(again);
-                Assert.True(Task.WaitAny([again], TimeSpan.FromSeconds(1)) == 0, "TryReadPacket without a seek blocked");
+                Guard.Completed(again, "TryReadPacket without a seek");
                 Assert.IsType<ReadInterruptedException>(again.Exception?.InnerException);
             }
 
@@ -342,7 +342,7 @@ public class MediaDemuxerTests
             if (background.Any(t => !t.IsCompleted))
             {
                 readAhead.Dispose();
-                Task.WaitAny([Task.WhenAll(background)], TimeSpan.FromSeconds(10));
+                Task.WaitAny([Task.WhenAll(background)], Guard.HangGuard);
             }
 
             demuxer?.Dispose();

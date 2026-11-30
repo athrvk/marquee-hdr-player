@@ -45,21 +45,21 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
     private readonly Queue<FakeStep> _script = new(script);
     private readonly List<long> _rangeStarts = [];
     private readonly object _gate = new();
+    private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _pauseTriggered;
-    private long _pauseUntilMs;
     private bool _dead;
     private int _hangs;
+    private int _pauseWaits;
 
     /// <summary>Caps every 206 response at this many bytes: a clean short 206 whose Content-Range ends early.</summary>
     public long? MaxResponseBytes { get; init; }
 
     /// <summary>
-    /// When a body first reaches this offset, the server stops responding for <see cref="PauseFor"/>, like a suspended
-    /// process: the body in flight and every new request's headers hang until the pause ends (or the client cancels).
+    /// When a body first reaches this offset, the server stops responding until the test calls <see cref="Release"/>,
+    /// like a suspended process: the body in flight and every new request's headers hang until then (or until the
+    /// client cancels). Held by a signal, never by a clock, so how long it lasts is up to the test, not the machine.
     /// </summary>
     public long? PauseAt { get; init; }
-
-    public TimeSpan PauseFor { get; init; }
 
     /// <summary>When a body reaches this offset the server dies: that connection is reset, every later request refused.</summary>
     public long? DieAt { get; init; }
@@ -78,17 +78,30 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
 
     public int RequestCount => RangeStarts.Count;
 
-    /// <summary>When the <see cref="PauseAt"/> pause ends (<see cref="Environment.TickCount64"/>), or null before it began.</summary>
-    public long? PauseEndsAt
+    /// <summary>Whether a body has reached <see cref="PauseAt"/> (the pause began; it holds until <see cref="Release"/>).</summary>
+    public bool PauseTriggered
     {
         get
         {
             lock (_gate)
             {
-                return _pauseTriggered ? _pauseUntilMs : null;
+                return _pauseTriggered;
             }
         }
     }
+
+    /// <summary>Whether <see cref="Release"/> was called.</summary>
+    public bool Released => _released.Task.IsCompleted;
+
+    /// <summary>
+    /// How many times a request's headers or a body read has started waiting on the pause, counted just before it
+    /// waits: a deterministic "the client is now blocked on the paused server" signal (separate from
+    /// <see cref="HangsEntered"/>, which counts the scripted hangs that never end).
+    /// </summary>
+    public int PauseWaitsEntered => Volatile.Read(ref _pauseWaits);
+
+    /// <summary>Ends the <see cref="PauseAt"/> pause: everything waiting on it goes on, and nothing waits on it again.</summary>
+    public void Release() => _released.TrySetResult();
 
     /// <summary>
     /// How many times a request has started hanging for good (headers never sent, or a body stalled), counted just
@@ -154,15 +167,16 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
 
     private async Task WaitWhilePausedAsync(CancellationToken cancellationToken)
     {
-        long wait;
+        bool paused;
         lock (_gate)
         {
-            wait = _pauseTriggered ? _pauseUntilMs - Environment.TickCount64 : 0;
+            paused = _pauseTriggered && !_released.Task.IsCompleted;
         }
 
-        if (wait > 0)
+        if (paused)
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(wait), cancellationToken).ConfigureAwait(false);
+            Interlocked.Increment(ref _pauseWaits);
+            await _released.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -240,7 +254,6 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
                 if (pauseAt is { } pause && before < pause && _pos >= pause && !owner._pauseTriggered)
                 {
                     owner._pauseTriggered = true;
-                    owner._pauseUntilMs = Environment.TickCount64 + (long)owner.PauseFor.TotalMilliseconds;
                 }
 
                 if (dieAt is { } die && before < die && _pos >= die)

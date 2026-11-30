@@ -4,6 +4,7 @@ using Marquee.Core.Demux;
 using Marquee.Core.IO;
 using Marquee.Core.Playback;
 using Marquee.Core.Tests.Fixtures;
+using Marquee.Core.Tests.IO;
 using Marquee.Core.Video;
 using Windows.Media.Core;
 using Windows.Media.Playback;
@@ -12,67 +13,103 @@ namespace Marquee.Core.Tests.Playback;
 
 public class MarqueeSourceTests
 {
-    internal static readonly TimeSpan EndTimeout = TimeSpan.FromSeconds(20);
+    /// <summary>The length of most synthetic clips.</summary>
+    internal static readonly TimeSpan ClipLength = TimeSpan.FromSeconds(8);
 
     internal sealed record PlayResult(
         bool Opened, bool Ended, string? Failure, TimeSpan EndPosition, TimeSpan Elapsed,
         int VideoSamples, int AudioSamples, int VideoFrames, IReadOnlyList<string> Logs,
-        TimeSpan? FirstPlayingPosition = null, TimeSpan? PausedPosition = null, TimeSpan? ResumedPosition = null)
+        TimeSpan? PausedPosition = null, TimeSpan? PausedServedEnd = null, TimeSpan? ResumedPosition = null,
+        TimeSpan? AudioServedEnd = null, int? FramesAtLastVideoServed = null, int? FramesAtEnd = null)
     {
+        // Elapsed is diagnostics only: real-time pacing is an owner acceptance check, never asserted here.
         public override string ToString() =>
             $"opened={Opened} ended={Ended} failure={Failure ?? "none"} position={EndPosition} elapsed={Elapsed} " +
             $"video samples={VideoSamples} audio samples={AudioSamples} frames presented={VideoFrames} " +
-            $"first playing position={FirstPlayingPosition} paused at={PausedPosition} resumed at={ResumedPosition} " +
+            $"paused at={PausedPosition} (served to {PausedServedEnd}) resumed at={ResumedPosition} audio served to={AudioServedEnd} " +
+            $"frames at the last video sample served={FramesAtLastVideoServed} at the end={FramesAtEnd} " +
             $"log=[{string.Join(" | ", Logs)}]";
     }
 
     /// <summary>
-    /// Plays the source muted in a headless MediaPlayer until it ends, fails, or the timeout passes. With video, the
-    /// player runs in frame-server mode and counts presented frames: Media Foundation pulls and silently discards
-    /// samples it cannot decode, so served samples alone don't prove the video plays.
-    /// With <paramref name="pauseAfter"/>, playback is paused that long after it starts, for 1 s, then resumed.
+    /// Plays the source muted in a headless MediaPlayer until it ends or fails. With video, the player runs in
+    /// frame-server mode and counts presented frames: Media Foundation pulls and silently discards samples it cannot
+    /// decode, so served samples alone don't prove the video plays.
+    /// <list type="bullet">
+    /// <item>The wait for the end is only a hang guard: the media's <paramref name="length"/> (8 s by default) plus
+    /// <see cref="Guard.HangGuard"/>, plus however long <paramref name="whilePlaying"/> takes.</item>
+    /// <item>With <paramref name="pauseAt"/>, playback is paused once the position reaches it, then resumed once the
+    /// player reports Paused, and the result has the positions at the pause and once it moves on again.</item>
+    /// <item><paramref name="whilePlaying"/> runs right after playback starts (and the pause, if any); the end is awaited
+    /// after it.</item>
+    /// </list>
     /// </summary>
-    internal static async Task<PlayResult> PlayAsync(MarqueeSource source, TimeSpan timeout, TimeSpan? pauseAfter = null)
+    internal static async Task<PlayResult> PlayAsync(
+        MarqueeSource source, TimeSpan? length = null, TimeSpan? pauseAt = null, Func<MediaPlaybackSession, Task>? whilePlaying = null)
     {
         var logs = new ConcurrentQueue<string>();
         source.Log += logs.Enqueue;
+        long servedEndTicks = 0, audioEndTicks = -1;
+        int frames = 0, framesAtLastVideo = -1, framesAtEnd = -1;
+        var priorServed = source.SampleServed;
+        source.SampleServed = s =>
+        {
+            priorServed?.Invoke(s);
+            if (s.Stream == source.Video?.Index) Volatile.Write(ref framesAtLastVideo, Volatile.Read(ref frames));
+            long end = (s.Timestamp + s.Duration - source.StartPosition).Ticks;
+            Raise(ref servedEndTicks, end);
+            if (s.Stream == source.Audio?.Index) Raise(ref audioEndTicks, end);
+        };
+
+        static void Raise(ref long max, long value)
+        {
+            long seen;
+            while (value > (seen = Interlocked.Read(ref max)) && Interlocked.CompareExchange(ref max, value, seen) != seen) { }
+        }
 
         var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var playing = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
         var ended = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
         var failed = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var player = new MediaPlayer { IsMuted = true, AutoPlay = false, IsVideoFrameServerEnabled = source.Video is not null };
-        int frames = 0;
         try
         {
             player.VideoFrameAvailable += (_, _) => Interlocked.Increment(ref frames);
             player.MediaOpened += (_, _) => opened.TrySetResult();
-            player.MediaEnded += (p, _) => ended.TrySetResult(p.PlaybackSession.Position);
+            player.MediaEnded += (p, _) =>
+            {
+                Volatile.Write(ref framesAtEnd, Volatile.Read(ref frames));
+                ended.TrySetResult(p.PlaybackSession.Position);
+            };
             player.MediaFailed += (_, e) =>
                 failed.TrySetResult($"{e.Error} 0x{e.ExtendedErrorCode?.HResult ?? 0:X8} {e.ErrorMessage}");
-            player.PlaybackSession.PlaybackStateChanged += (s, _) =>
-            {
-                if (s.PlaybackState == MediaPlaybackState.Playing) playing.TrySetResult(s.Position);
-            };
 
             player.Source = MediaSource.CreateFromMediaStreamSource(source.Mss);
             var watch = System.Diagnostics.Stopwatch.StartNew();
             player.Play();
 
-            TimeSpan? pausedAt = null, resumedAt = null;
-            if (pauseAfter is { } pause && await Task.WhenAny(playing.Task, failed.Task, Task.Delay(timeout)) == playing.Task)
+            TimeSpan? pausedAt = null, pausedServedEnd = null, resumedAt = null;
+            if (pauseAt is { } at)
             {
-                await Task.Delay(pause);
-                player.Pause();
-                await Task.Delay(TimeSpan.FromSeconds(1));
-                pausedAt = player.PlaybackSession.Position;
-                player.Play();
-                await Task.Delay(TimeSpan.FromMilliseconds(500));
-                resumedAt = player.PlaybackSession.Position;
+                var session = player.PlaybackSession;
+                await Guard.WaitUntilAsync(() => failed.Task.IsCompleted || session.Position >= at, $"playback reaching {at}");
+                if (!failed.Task.IsCompleted)
+                {
+                    player.Pause();
+                    await Guard.WaitUntilAsync(
+                        () => failed.Task.IsCompleted || session.PlaybackState == MediaPlaybackState.Paused, "the player pausing");
+                    pausedAt = session.Position;
+                    pausedServedEnd = TimeSpan.FromTicks(Interlocked.Read(ref servedEndTicks));
+                    player.Play();
+                    var paused = pausedAt.Value;
+                    await Guard.WaitUntilAsync(() => failed.Task.IsCompleted || session.Position > paused, "playback moving on after the resume");
+                    resumedAt = session.Position;
+                }
             }
 
-            await Task.WhenAny(ended.Task, failed.Task, Task.Delay(timeout));
+            if (whilePlaying is not null) await whilePlaying(player.PlaybackSession);
+
+            await Task.WhenAny(ended.Task, failed.Task, Task.Delay((length ?? ClipLength) + Guard.HangGuard));
             return new PlayResult(
                 opened.Task.IsCompleted,
                 ended.Task.IsCompleted,
@@ -83,9 +120,12 @@ public class MarqueeSourceTests
                 source.AudioSamplesServed,
                 Volatile.Read(ref frames),
                 logs.ToArray(),
-                playing.Task.IsCompleted ? playing.Task.Result : null,
                 pausedAt,
-                resumedAt);
+                pausedServedEnd,
+                resumedAt,
+                Interlocked.Read(ref audioEndTicks) is var a and >= 0 ? TimeSpan.FromTicks(a) : null,
+                Volatile.Read(ref framesAtLastVideo) is var l and >= 0 ? l : null,
+                Volatile.Read(ref framesAtEnd) is var e and >= 0 ? e : null);
         }
         finally
         {
@@ -98,41 +138,54 @@ public class MarqueeSourceTests
     private static async Task PlayFileToEndAsync(string path, PlaybackEnvironment? env = null)
     {
         env ??= await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(path), env);
-        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+        using var source = GuardedOpen.Open(new FileByteSource(path), env);
+        AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
     /// <summary>
-    /// The clip (8 s unless <paramref name="length"/> says otherwise, at 24 fps) played to its end in real time, with
-    /// every selected stream consumed: Media Foundation drops a stream it can't decode without failing, and the rest
-    /// then runs unpaced, so "MediaEnded fired" alone proves little.
+    /// The clip (8 s unless <paramref name="length"/> says otherwise, at 24 fps) played to its end with every selected
+    /// stream consumed: Media Foundation drops a stream it can't decode without failing, and the rest then runs unpaced,
+    /// so "MediaEnded fired" alone proves little. Every check is on content (positions, samples, frames), never on how
+    /// long it took: real-time pacing is an owner acceptance check.
     /// </summary>
-    internal static void AssertPlayedToEnd(MarqueeSource source, PlayResult result, TimeSpan? length = null)
+    /// <param name="audioLength">Where the audio track ends, when it ends before the clip.</param>
+    internal static void AssertPlayedToEnd(
+        MarqueeSource source, PlayResult result, TimeSpan? length = null, TimeSpan? audioLength = null)
     {
-        var clip = length ?? TimeSpan.FromSeconds(8);
+        var clip = length ?? ClipLength;
         int frames = (int)(clip.TotalSeconds * 24);
         Assert.True(result.Failure is null, $"MediaFailed: {result}");
         Assert.True(result.Opened, $"MediaOpened never fired: {result}");
-        Assert.True(result.Ended, $"MediaEnded did not fire in time: {result}");
-        Assert.True(result.Elapsed >= clip * 0.75, $"playback was not paced in real time: {result}");
+        Assert.True(result.Ended, $"MediaEnded did not fire: {result}");
+        // Both ways: a timeline that is not 0-based (the streams' raw timestamps) would end late.
         Assert.True(result.EndPosition >= clip - TimeSpan.FromSeconds(0.5), $"ended early: {result}");
+        Assert.True(result.EndPosition <= clip + TimeSpan.FromSeconds(0.5), $"ended past the clip's length: {result}");
         if (source.Video is not null)
         {
             Assert.True(result.VideoSamples >= frames - 12, $"video was not consumed ({frames} frames): {result}");
-            // Frame-server events follow the display refresh, not the 24 fps content; a native source gives ~480 here.
-            Assert.True(result.VideoFrames >= 100, $"video was not decoded and presented: {result}");
+            // Decoded and presented to the end: the player was still presenting frames after the whole video stream had
+            // been handed to it (it presents what it holds before MediaEnded). A stream it dropped as undecodable shows
+            // none. Anchored in the content, not in how many frames the display refresh produced in real time:
+            // presentation cadence is an owner acceptance check.
+            Assert.True(result.FramesAtEnd > result.FramesAtLastVideoServed, $"video was not decoded and presented to the end: {result}");
         }
         else
             Assert.Equal(0, result.VideoSamples);
         if (source.Audio is not null)
+        {
             Assert.True(result.AudioSamples >= 2, $"audio was not consumed: {result}");
+            var audioEnd = audioLength ?? clip;
+            // Where the last audio sample served ends (some files carry seconds of PCM per packet).
+            Assert.True(result.AudioServedEnd >= audioEnd - TimeSpan.FromSeconds(0.5),
+                $"audio was not served to its end at {audioEnd}: {result}");
+        }
     }
 
     [FfmpegFact]
     public async Task Plays_hevc_eac3_mkv_to_end()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), env);
 
         Assert.Equal("hevc", source.Video?.CodecName);
         Assert.Equal("eac3", source.Audio?.CodecName);
@@ -140,7 +193,7 @@ public class MarqueeSourceTests
         Assert.True(source.Mss.CanSeek); // a file, with a known duration
         Assert.Equal(TimeSpan.FromSeconds(1), source.Mss.BufferTime);
 
-        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+        AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
     [FfmpegFact]
@@ -153,11 +206,11 @@ public class MarqueeSourceTests
     public async Task Plays_h264_bframes_mp4_to_end()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.H264BframesMp4()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.H264BframesMp4()), env);
 
         // The first DTS is negative (edit list) but the first presented frame is at 0: playback starts at 0.
         Assert.Equal(TimeSpan.Zero, source.StartPosition);
-        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+        AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
     [FfmpegFact]
@@ -166,11 +219,11 @@ public class MarqueeSourceTests
         var env = await PlaybackEnvironment.DetectAsync();
         foreach (var path in new[] { SyntheticClips.HevcBframesMkv(), SyntheticClips.H264BframesMp4() })
         {
-            using var source = MarqueeSource.Open(new FileByteSource(path), env);
+            using var source = GuardedOpen.Open(new FileByteSource(path), env);
             var served = new ConcurrentQueue<(int Stream, TimeSpan Pts, TimeSpan? Dts)>();
             source.SampleServed = s => served.Enqueue((s.Stream, s.Timestamp, s.DecodeTimestamp));
 
-            AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+            AssertPlayedToEnd(source, await PlayAsync(source));
 
             var video = served.Where(s => s.Stream == source.Video!.Index).ToArray();
             Assert.True(video.Length >= 100, $"{Path.GetFileName(path)}: only {video.Length} video samples");
@@ -205,24 +258,24 @@ public class MarqueeSourceTests
     public async Task Plays_audio_only_mkv()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.Eac3OnlyMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.Eac3OnlyMkv()), env);
 
         Assert.Null(source.Video);
         Assert.Equal("eac3", source.Audio?.CodecName);
 
-        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+        AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
     [FfmpegFact]
     public async Task Plays_video_only_mkv()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcOnlyMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcOnlyMkv()), env);
 
         Assert.Null(source.Audio);
         Assert.Equal("hevc", source.Video?.CodecName);
 
-        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+        AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
     [FfmpegFact]
@@ -231,7 +284,7 @@ public class MarqueeSourceTests
         var path = SyntheticClips.Vp9Mkv();
         var source = new TrackingSource(new FileByteSource(path));
 
-        Assert.Throws<UnsupportedMediaException>(() => MarqueeSource.Open(source, new PlaybackEnvironment(false, false)));
+        Assert.Throws<UnsupportedMediaException>(() => GuardedOpen.Open(source, new PlaybackEnvironment(false, false)));
         Assert.True(source.Disposed, "Open must dispose the source it was given when it throws");
     }
 
@@ -239,14 +292,14 @@ public class MarqueeSourceTests
     public async Task Undecodable_audio_is_dropped_and_the_video_plays()
     {
         // E-AC-3 without the Dolby MFT goes to FFmpeg; a decoder factory that fails stands in for a codec FFmpeg lacks.
-        using var source = MarqueeSource.Open(
+        using var source = GuardedOpen.Open(
             new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, false),
             _ => throw new NotSupportedException("no decoder in this test"));
 
         Assert.Equal("hevc", source.Video?.CodecName);
         Assert.Null(source.Audio);
 
-        var result = await PlayAsync(source, EndTimeout);
+        var result = await PlayAsync(source);
         AssertPlayedToEnd(source, result);
         Assert.Equal(0, result.AudioSamples);
         // Noted during Open and replayed to the subscriber that PlayAsync attached afterwards.
@@ -258,7 +311,7 @@ public class MarqueeSourceTests
     {
         var source = new TrackingSource(new FileByteSource(SyntheticClips.Eac3OnlyMkv()));
 
-        Assert.Throws<UnsupportedMediaException>(() => MarqueeSource.Open(
+        Assert.Throws<UnsupportedMediaException>(() => GuardedOpen.Open(
             source, new PlaybackEnvironment(false, false), _ => throw new NotSupportedException("no decoder in this test")));
         Assert.True(source.Disposed);
     }
@@ -266,7 +319,7 @@ public class MarqueeSourceTests
     [FfmpegFact]
     public void Cover_art_is_not_taken_for_the_video_stream()
     {
-        using var source = MarqueeSource.Open(
+        using var source = GuardedOpen.Open(
             new FileByteSource(SyntheticClips.AudioWithCoverMkv()), new PlaybackEnvironment(false, false));
 
         Assert.Null(source.Video); // the PNG cover is an attached picture, not a video to hand to Windows
@@ -277,24 +330,24 @@ public class MarqueeSourceTests
     public async Task Plays_file_with_many_unselected_tracks()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.ManyTracksMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.ManyTracksMkv()), env);
 
         Assert.Equal(0, source.Video?.Index);
         Assert.Equal(4, source.Audio?.Index); // the default track, not the first audio track
         Assert.True(source.Audio?.IsDefault);
 
-        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+        AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
     [FfmpegFact]
     public async Task Plays_poorly_interleaved_file()
     {
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.PoorlyInterleavedMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.PoorlyInterleavedMkv()), env);
 
         Assert.Equal("pcm_s16le", source.Audio?.CodecName); // decoded to PCM by FFmpeg
 
-        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+        AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
     [FfmpegFact]
@@ -307,40 +360,78 @@ public class MarqueeSourceTests
     [FfmpegFact]
     public async Task Plays_hevc_dts_mkv_with_the_dts_decoded_to_pcm()
     {
-        using var source = MarqueeSource.Open(
+        using var source = GuardedOpen.Open(
             new FileByteSource(SyntheticClips.HevcDtsMkv()), new PlaybackEnvironment(false, false));
 
         // Not dropped as undecodable: a dropped track would still "play to the end", video only.
         Assert.Equal("dts", source.Audio?.CodecName);
         Assert.Equal("hevc", source.Video?.CodecName);
 
-        AssertPlayedToEnd(source, await PlayAsync(source, EndTimeout));
+        AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
     [FfmpegFact]
     public async Task Plays_hevc_aac_mpegts_to_end()
     {
-        var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.HevcAacTs()), env);
+        // Once open, the file holds reads from half way, so playback stops where the media before that runs out. (Open
+        // itself reads most of a TS file to probe it, so the hold is set after it.)
+        var file = new StallableSource(SyntheticClips.HevcAacTs());
+        using var source = GuardedOpen.Open(file, await PlaybackEnvironment.DetectAsync());
+        long openedAt = file.Position;
+        file.StallFrom(file.Length / 2);
 
         Assert.Equal("hevc", source.Video?.CodecName);
         Assert.Equal("aac", source.Audio?.CodecName);
         // TS timestamps start late (about 1.4 s here): the first Starting reports that as the actual start, not 0.
         Assert.InRange(source.StartPosition.TotalSeconds, 1.0, 2.0);
+        int starts = 0;
+        source.StartReported = _ => Interlocked.Increment(ref starts);
+        long servedEndTicks = 0;
+        var served = new ConcurrentQueue<MarqueeSource.ServedSample>();
+        source.SampleServed = s =>
+        {
+            served.Enqueue(s);
+            long end = (s.Timestamp + s.Duration - source.StartPosition).Ticks;
+            long seen;
+            while (end > (seen = Interlocked.Read(ref servedEndTicks)) &&
+                   Interlocked.CompareExchange(ref servedEndTicks, end, seen) != seen) { }
+        };
+        TimeSpan drainedAt = default, servedEnd = default;
 
-        // Paused 1 s in, then resumed: exercises a second Starting request.
-        var result = await PlayAsync(source, EndTimeout, pauseAfter: TimeSpan.FromSeconds(1));
+        // Paused once the position reaches 1 s, then resumed: exercises a second Starting request.
+        var result = await PlayAsync(source, pauseAt: TimeSpan.FromSeconds(1), whilePlaying: async session =>
+        {
+            // Playback uses up the media served before the stall and the player buffers: its position is then within the
+            // served media, on the 0-based timeline. On the raw timestamps it would be ~1.4 s further on.
+            await Guard.WaitUntilAsync(
+                () => file.HeldCalls >= 1 && source.IsStarved && session.PlaybackState == MediaPlaybackState.Buffering,
+                $"playback draining to the stall (Open ended at {openedAt} of {file.Length})");
+            drainedAt = session.Position;
+            servedEnd = TimeSpan.FromTicks(Interlocked.Read(ref servedEndTicks)); // fixed: nothing more until the release
+            file.Release();
+        });
+
+        // AssertPlayedToEnd also bounds the end position above.
         AssertPlayedToEnd(source, result);
-        // With the start reported, positions count from it: about 1 s after 1 s of playback (reporting 0 gave ~2.4 s,
-        // the raw timestamp), and the resume (no new start position) carries on from the pause.
-        Assert.True(result.PausedPosition is { } paused && paused.TotalSeconds is >= 0.5 and < 1.9, $"position at pause: {result}");
-        Assert.True(result.ResumedPosition >= result.PausedPosition, $"resume went back: {result}");
+        // The 0-based timeline, exactly, on what Media Foundation was handed: every sample carries its stream time minus
+        // the start, and the earliest first sample of the streams is at 0.
+        var all = served.ToArray();
+        Assert.All(all, s => Assert.Equal(s.Timestamp - source.StartPosition, s.MediaTimestamp));
+        Assert.Equal(TimeSpan.Zero, all.GroupBy(s => s.Stream).Min(g => g.First().MediaTimestamp));
+        // End to end, through the player's own position. Only bounded above: the player cannot have played past what it was served. (It starts buffering with up to its
+        // BufferTime still queued, so how far below is its own business.)
+        Assert.True(drainedAt <= servedEnd + TimeSpan.FromSeconds(0.1),
+            $"position {drainedAt} when playback ran out of the media served to {servedEnd}: {result}");
+        // The resume (no new start position) carries on from the pause without reporting a start.
+        Assert.True(result.PausedPosition is { } paused && paused >= TimeSpan.FromSeconds(1) && paused <= result.PausedServedEnd,
+            $"position at pause: {result}");
+        Assert.True(result.ResumedPosition > result.PausedPosition, $"resume did not carry on from the pause: {result}");
+        Assert.Equal(0, Volatile.Read(ref starts));
     }
-
     [FfmpegFact]
     public void Start_position_is_zero_for_a_file_that_starts_at_zero()
     {
-        using var source = MarqueeSource.Open(
+        using var source = GuardedOpen.Open(
             new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, false));
 
         Assert.Equal(TimeSpan.Zero, source.StartPosition);
@@ -356,11 +447,11 @@ public class MarqueeSourceTests
         // well short of the 30 s of video that follow it.
         long budget = new FileInfo(path).Length * 12 / 45;
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(path), env, audio => new PcmDecoder(audio), budget);
+        using var source = GuardedOpen.Open(new FileByteSource(path), env, audio => new PcmDecoder(audio), budget);
 
-        var result = await PlayAsync(source, length + TimeSpan.FromSeconds(25));
+        var result = await PlayAsync(source, length);
 
-        AssertPlayedToEnd(source, result, length);
+        AssertPlayedToEnd(source, result, length, audioLength: TimeSpan.FromSeconds(15));
         Assert.True(source.LastAudioTimestampServed >= TimeSpan.FromSeconds(14),
             $"audio was not played to its own end at 15 s (last {source.LastAudioTimestampServed}): {result}");
         Assert.Contains(result.Logs, l => l.Contains($"stream {source.Audio!.Index} ended", StringComparison.Ordinal));
@@ -373,9 +464,9 @@ public class MarqueeSourceTests
         // pressure, so it must be served to the end.
         var length = TimeSpan.FromSeconds(30);
         var env = await PlaybackEnvironment.DetectAsync();
-        using var source = MarqueeSource.Open(new FileByteSource(SyntheticClips.LaggingAudioMkv()), env);
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.LaggingAudioMkv()), env);
 
-        var result = await PlayAsync(source, length + TimeSpan.FromSeconds(25));
+        var result = await PlayAsync(source, length);
 
         AssertPlayedToEnd(source, result, length);
         Assert.True(source.LastAudioTimestampServed - source.StartPosition >= length - TimeSpan.FromSeconds(1),
@@ -388,10 +479,10 @@ public class MarqueeSourceTests
     {
         var path = SyntheticClips.HevcEac3Mkv();
         var failAt = new FileInfo(path).Length / 2;
-        using var source = MarqueeSource.Open(
+        using var source = GuardedOpen.Open(
             new FailingSource(new FileByteSource(path), failAt), new PlaybackEnvironment(false, false));
 
-        var result = await PlayAsync(source, EndTimeout);
+        var result = await PlayAsync(source);
 
         Assert.True(result.Failure is null, $"MediaFailed: {result}");
         Assert.True(result.Ended, $"playback did not end after the source failed: {result}");
@@ -399,19 +490,18 @@ public class MarqueeSourceTests
     }
 
     [FfmpegFact]
-    public void Dispose_stops_a_blocked_pump_promptly()
+    public void Dispose_stops_a_blocked_pump()
     {
-        // Nobody consumes, so the pump fills its queues and blocks; Dispose must still return quickly.
+        // Nobody consumes, so the pump fills its queues and waits (for room, or parked at the end). Nothing but Dispose
+        // can end that wait, so the pump exiting proves Dispose stopped it.
         var source = new TrackingSource(new FileByteSource(SyntheticClips.HevcEac3Mkv()));
-        var marquee = MarqueeSource.Open(source, new PlaybackEnvironment(false, false));
-        Thread.Sleep(500);
+        var marquee = GuardedOpen.Open(source, new PlaybackEnvironment(false, false));
+        Guard.WaitUntil(() => marquee.IsPumpIdle, "the pump filling its queues");
+        Assert.False(marquee.PumpExited.IsCompleted);
 
-        var watch = System.Diagnostics.Stopwatch.StartNew();
-        marquee.Dispose();
-        watch.Stop();
+        Guard.Completed(Task.Run(marquee.Dispose), "Dispose");
 
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"Dispose took {watch.Elapsed}");
-        Assert.True(marquee.PumpExited.Wait(TimeSpan.FromSeconds(5)), "pump thread did not exit");
+        Guard.Completed(marquee.PumpExited, "the pump thread exiting");
         Assert.True(source.Disposed);
         marquee.Dispose(); // idempotent
     }

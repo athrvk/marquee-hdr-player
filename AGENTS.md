@@ -79,3 +79,16 @@ dotnet test tests/Marquee.Core.Tests -c Debug
   - overlay brightness;
   - stall recovery against the real Stremio server.
 - **Spec authority:** if a plan conflicts with the spec, the spec wins. Record the decision.
+- **No timing-sensitive tests. This is a hard rule.** Tests must never pass or fail because of how fast the machine is.
+  - **Not allowed:**
+    - `Thread.Sleep` or `Task.Delay` to "let things settle" before an assertion;
+    - asserting elapsed-time bounds ("within 1.5 s", "elapsed ≥ 6 s");
+    - real-time pacing checks;
+    - short timeouts used as the pass criterion.
+  - **Time-based production logic** (stall timeout, backoff, give-up, the 1 s buffering rule, timeouts) takes an injected `TimeProvider`.
+    Tests drive it with `FakeTimeProvider`.
+  - **"Promptly" or "doesn't wait behind X"** is proven causally. For example, the seek completes **while the source is still
+    stalled**, because the stall is never released.
+  - **Waits:** event, signal or condition waits are allowed only with a generous hang guard (≥ 30 s). The guard exists only to fail a
+    test that hangs; it is never what's measured.
+  - **Real-time behaviour** (playback pacing, recovery against the real server) is verified in owner acceptance runs, not in unit tests.

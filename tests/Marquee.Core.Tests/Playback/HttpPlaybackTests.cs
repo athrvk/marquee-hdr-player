@@ -8,52 +8,38 @@ namespace Marquee.Core.Tests.Playback;
 
 /// <summary>
 /// The production network chain end to end: ResilientHttpSource → ReadAheadSource → AVIO → MediaDemuxer → PacketPump →
-/// MarqueeSource → MediaPlayer, against a fake HTTP server that serves a clip's bytes with Range support.
+/// MarqueeSource → MediaPlayer, against a fake HTTP server that serves a clip's bytes with Range support. The server's
+/// pauses hold until the test releases them, and the HTTP source's clock moves only when the test fires a stall
+/// (<see cref="NetworkRig"/>): every outcome follows from the order of events, never from how fast the machine is.
 /// </summary>
 public class HttpPlaybackTests
 {
-    private static readonly Uri Url = new("http://example.test/clip.mkv");
-
-    /// <summary>
-    /// Short timeouts keep the tests fast. A small read-ahead (instead of 64 MB) keeps the read-ahead from swallowing
-    /// the whole 1 MB clip while the header is parsed, so the network trouble lands while the pump is reading.
-    /// </summary>
-    private static readonly ResilienceOptions Options = new(
-        StallTimeout: TimeSpan.FromMilliseconds(500),
-        Backoff: [TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(200)],
-        GiveUpAfter: TimeSpan.FromSeconds(2),
-        ReadAheadBytes: 128 * 1024);
-
-    private static MarqueeSource OpenOverHttp(
-        FakeHttpHandler handler, PlaybackEnvironment env, ConcurrentQueue<SourceState> states)
-    {
-        var http = new ResilientHttpSource(Url, Options, handler);
-        http.StateChanged += states.Enqueue;
-        return MarqueeSource.Open(new ReadAheadSource(http, Options.ReadAheadBytes), env);
-    }
-
     [FfmpegFact]
     public async Task Plays_hevc_eac3_over_http_with_a_mid_stream_stall()
     {
         var bytes = File.ReadAllBytes(SyntheticClips.HevcEac3Mkv());
         long pauseAt = bytes.Length * 4L / 10;
-        var handler = new FakeHttpHandler(bytes) { PauseAt = pauseAt, PauseFor = TimeSpan.FromSeconds(1.5) };
-        var states = new ConcurrentQueue<SourceState>();
-        var env = await PlaybackEnvironment.DetectAsync();
-        using var source = OpenOverHttp(handler, env, states);
+        var handler = new FakeHttpHandler(bytes) { PauseAt = pauseAt };
+        var rig = NetworkRig.Open(handler, await PlaybackEnvironment.DetectAsync());
+        using var source = rig.Source;
 
-        var result = await MarqueeSourceTests.PlayAsync(source, MarqueeSourceTests.EndTimeout);
+        var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: _ => Task.Run(() =>
+        {
+            // Two stall timeouts during the outage: the body read, then the reissued request's headers.
+            rig.FireStall(pauseWait: 1);
+            rig.FireStall(pauseWait: 2);
+            Guard.WaitUntil(() => handler.PauseWaitsEntered == 3, $"the second reissue waiting on the server: {rig}");
+            handler.Release();
+        }));
 
         MarqueeSourceTests.AssertPlayedToEnd(source, result);
-        var seen = states.ToArray();
-        string trace = $"states: [{string.Join(", ", seen)}] range starts: [{string.Join(", ", handler.RangeStarts)}]";
-        int firstRetry = Array.FindIndex(seen, s => s is SourceState.Retrying);
-        Assert.True(firstRetry >= 0, $"no Retrying state: {trace}");
-        Assert.True(seen.Skip(firstRetry + 1).Any(s => s is SourceState.Streaming), $"no Streaming after Retrying: {trace}");
-        Assert.DoesNotContain(seen, s => s is SourceState.Failed);
-        // A 1.5 s outage against a 500 ms stall timeout: the reissues during the outage hang too.
-        Assert.True(seen.Count(s => s is SourceState.Retrying) >= 2, $"the outage did not outlast one stall timeout: {trace}");
-        Assert.Contains(pauseAt, handler.RangeStarts); // resumed from exactly where the body stopped
+        Assert.Collection(
+            rig.States,
+            s => Assert.Equal(1, Assert.IsType<SourceState.Retrying>(s).Attempt),
+            s => Assert.Equal(2, Assert.IsType<SourceState.Retrying>(s).Attempt),
+            s => Assert.IsType<SourceState.Streaming>(s));
+        // Both reissues asked for exactly where the body stopped.
+        Assert.Equal(2, handler.RangeStarts.Count(start => start == pauseAt));
     }
 
     [FfmpegFact]
@@ -61,25 +47,25 @@ public class HttpPlaybackTests
     {
         var bytes = File.ReadAllBytes(SyntheticClips.HevcEac3Mkv());
         var handler = new FakeHttpHandler(bytes) { DieAt = bytes.Length * 4L / 10 };
-        var states = new ConcurrentQueue<SourceState>();
-        using var source = OpenOverHttp(handler, new PlaybackEnvironment(false, false), states);
+        var rig = NetworkRig.Open(handler, new PlaybackEnvironment(false, false), NetworkRig.WithBackoff);
+        using var source = rig.Source;
 
-        var result = await MarqueeSourceTests.PlayAsync(source, MarqueeSourceTests.EndTimeout);
+        var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: _ => Task.Run(rig.GiveUp));
 
-        string trace = $"{result} states: [{string.Join(", ", states)}] range starts: [{string.Join(", ", handler.RangeStarts)}]";
+        string trace = $"{result} {rig}";
         Assert.True(result.Failure is null, $"MediaFailed: {trace}");
-        Assert.True(result.Ended, $"playback did not end within {MarqueeSourceTests.EndTimeout.TotalSeconds} s: {trace}");
+        Assert.True(result.Ended, $"playback did not end: {trace}");
         Assert.Contains(result.Logs, l => l.Contains("source failed", StringComparison.Ordinal));
         Assert.Contains(result.Logs, l => l.Contains("gave up", StringComparison.Ordinal));
-        Assert.IsType<SourceState.Failed>(states.Last());
-        await source.PumpExited.WaitAsync(TimeSpan.FromSeconds(5)); // the pump thread stopped: nothing hangs
+        Assert.IsType<SourceState.Failed>(rig.States[^1]);
+        await Guard.CompletedAsync(source.PumpExited, "the pump thread stopping"); // nothing hangs
     }
 
-    /// <summary>Starvation transitions with their <see cref="Environment.TickCount64"/> times.</summary>
-    private static ConcurrentQueue<(long Tick, bool Starved)> RecordStarvation(MarqueeSource source)
+    /// <summary>Starvation transitions, each with whether the server's pause had been released when it was raised.</summary>
+    private static ConcurrentQueue<(bool Starved, bool Released)> RecordStarvation(MarqueeSource source, FakeHttpHandler handler)
     {
-        var events = new ConcurrentQueue<(long, bool)>();
-        source.StarvationChanged += s => events.Enqueue((Environment.TickCount64, s));
+        var events = new ConcurrentQueue<(bool, bool)>();
+        source.StarvationChanged += s => events.Enqueue((s, handler.Released));
         return events;
     }
 
@@ -87,54 +73,79 @@ public class HttpPlaybackTests
     public async Task Starvation_is_signalled_when_a_stall_drains_playback()
     {
         var bytes = File.ReadAllBytes(SyntheticClips.HevcEac3Mkv());
-        // Early and longer than the media queued ahead of it: playback runs dry during the outage.
-        var handler = new FakeHttpHandler(bytes) { PauseAt = bytes.Length / 10, PauseFor = TimeSpan.FromSeconds(1.8) };
-        var states = new ConcurrentQueue<SourceState>();
-        var env = await PlaybackEnvironment.DetectAsync();
-        using var source = OpenOverHttp(handler, env, states);
-        var events = RecordStarvation(source);
+        // Early: the media before the pause runs out while the server is still paused, which it is until released.
+        var handler = new FakeHttpHandler(bytes) { PauseAt = bytes.Length / 10 };
+        var rig = NetworkRig.Open(handler, await PlaybackEnvironment.DetectAsync());
+        using var source = rig.Source;
+        // Before the player starts: from here, starvation can only come from the stall draining playback.
+        rig.WaitUntilDrainedToThePause();
+        var events = RecordStarvation(source, handler);
 
-        var result = await MarqueeSourceTests.PlayAsync(source, MarqueeSourceTests.EndTimeout);
+        var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: async _ =>
+        {
+            // Playback runs dry on the media before the pause: starvation is raised while the pause still holds.
+            await Guard.WaitUntilAsync(
+                () => handler.PauseWaitsEntered >= 1 && source.IsStarved && events.Any(e => e.Starved && !e.Released),
+                $"starvation while the server is paused: {rig}");
+            handler.Release();
+        });
 
         MarqueeSourceTests.AssertPlayedToEnd(source, result);
-        long end = handler.PauseEndsAt ?? throw new Xunit.Sdk.XunitException("the pause never began");
-        long start = end - 1800;
         var seen = events.ToArray();
-        string trace = $"events (ms from pause start): [{string.Join(", ", seen.Select(e => $"{e.Tick - start}:{e.Starved}"))}] {result}";
-        // Still starved a moment before the outage ended: raised during it, and not cleared until data came back.
-        var last = seen.LastOrDefault(e => e.Tick <= end - 300);
-        Assert.True(last.Tick != 0 && last.Starved, $"not starved late in the outage: {trace}");
-        var raised = seen.First(e => e.Starved && e.Tick >= start - 200);
-        Assert.True(raised.Tick - start < 1500, $"starvation came too late after the outage began: {trace}");
+        string trace = $"events: [{string.Join(", ", seen.Select(e => $"{e.Starved}{(e.Released ? "" : " (held)")}"))}] {result} {rig}";
         Assert.False(seen[^1].Starved, $"starvation never cleared: {trace}");
+        Assert.Contains(seen, e => !e.Starved && e.Released); // cleared once the data came back
         Assert.False(source.IsStarved);
     }
 
     [FfmpegFact]
-    public async Task A_short_stall_covered_by_buffered_data_never_starves_for_a_second()
+    public async Task A_short_stall_covered_by_buffered_data_never_starves()
     {
+        // The rule under test: a stalled, Retrying source does not starve playback while the pump still has data, so the
+        // buffering line (1 s of real starvation) never shows for it. Made causal: the pump drains the bytes before the
+        // pause into its queues before the player starts, so how much is buffered is fixed by the bytes alone; a stall
+        // timeout then puts the source into Retrying, and the pause holds until a second of media has been served.
         var bytes = File.ReadAllBytes(SyntheticClips.HevcEac3Mkv());
-        var handler = new FakeHttpHandler(bytes) { PauseAt = bytes.Length * 4L / 10, PauseFor = TimeSpan.FromMilliseconds(300) };
-        var states = new ConcurrentQueue<SourceState>();
-        var env = await PlaybackEnvironment.DetectAsync();
-        using var source = OpenOverHttp(handler, env, states);
-        var events = RecordStarvation(source);
+        var handler = new FakeHttpHandler(bytes) { PauseAt = bytes.Length * 4L / 10 };
+        var rig = NetworkRig.Open(handler, await PlaybackEnvironment.DetectAsync());
+        using var source = rig.Source;
+        rig.WaitUntilDrainedToThePause();
+        rig.FireStall(pauseWait: 1);
+        Guard.WaitUntil(() => handler.PauseWaitsEntered == 2, $"the reissue waiting on the server: {rig}");
+        Assert.IsType<SourceState.Retrying>(source.SourceState);
 
-        var result = await MarqueeSourceTests.PlayAsync(source, MarqueeSourceTests.EndTimeout);
+        // One second of media on each stream, and a margin below what is queued (asserted, not assumed).
+        const int video = 24, audio = 32, margin = 10;
+        int videoQueued = source.QueuedSamples(source.Video!.Index), audioQueued = source.QueuedSamples(source.Audio!.Index);
+        Assert.True(videoQueued >= video + margin && audioQueued >= audio + margin,
+            $"too little queued before the pause: video {videoQueued}, audio {audioQueued}: {rig}");
+
+        // Each starvation event with how much of each stream had been served when it was raised.
+        var events = new ConcurrentQueue<(bool Starved, int Video, int Audio, bool Released)>();
+        source.StarvationChanged += s => events.Enqueue((s, source.VideoSamplesServed, source.AudioSamplesServed, handler.Released));
+
+        var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: async _ =>
+        {
+            await Guard.WaitUntilAsync(
+                () => source.VideoSamplesServed >= video && source.AudioSamplesServed >= audio,
+                $"a second of media served from the queues while the source retries: {rig}");
+            Assert.IsType<SourceState.Retrying>(source.SourceState);
+            handler.Release();
+        });
 
         MarqueeSourceTests.AssertPlayedToEnd(source, result);
-        long start = (handler.PauseEndsAt ?? throw new Xunit.Sdk.XunitException("the pause never began")) - 300;
-        var seen = events.Where(e => e.Tick >= start - 200).ToArray();
-        string trace = $"events (ms from pause start): [{string.Join(", ", seen.Select(e => $"{e.Tick - start}:{e.Starved}"))}] {result}";
-        long? since = null;
-        foreach (var (tick, starved) in seen)
-        {
-            if (starved) since = tick;
-            else if (since is { } s)
-            {
-                Assert.True(tick - s < 1000, $"starved for {tick - s} ms: {trace}"); // the line's 1 s rule would not show
-                since = null;
-            }
-        }
+        string trace = $"events: [{string.Join(", ", events.Select(e => $"{e.Starved}@v{e.Video}/a{e.Audio}{(e.Released ? "" : " (held)")}"))}] {result} {rig}";
+        // Starvation raised while both streams were still under a second served. Both queues were asserted to hold more
+        // than that, so no queue was empty then: only a starvation not caused by an empty queue (one driven by the
+        // Retrying state, say) can trip this. That is the "Retrying alone never starves" rule at the MarqueeSource level.
+        // It is "and", not "or": the player can run one stream ahead of the other (audio preroll), so a stream that
+        // really did run dry while the other was under a second is not a failure. The line's own 1 s rule is covered,
+        // on a fake clock, by PlaybackStatusTests (Starvation_for_1s_shows_..., Source_retrying_alone_never_shows_the_line).
+        Assert.DoesNotContain(events, e => e.Starved && e.Video < video && e.Audio < audio);
+        Assert.Collection(
+            rig.States,
+            s => Assert.IsType<SourceState.Retrying>(s),
+            s => Assert.IsType<SourceState.Streaming>(s));
+        Assert.True(handler.Released, trace);
     }
 }
