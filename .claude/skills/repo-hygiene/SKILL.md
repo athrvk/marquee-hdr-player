@@ -11,10 +11,25 @@ Run this before every commit, and again before any push or merge to `main`.
 
 ```powershell
 git add <files you mean to commit>   # never blindly `git add -A`; check `git status --short` first
-git grep --cached -n -I -i -E "127\.0\.0\.1:11470/[0-9a-f]{20,}|[0-9a-f]{40}|tr=tracker|btih|C:\\\\Users\\\\|/Users/|@gmail|DISPLAY#[A-Z]{3}[0-9]" -- . ":!dv-spike"
+git grep --cached -n -I -i -E "127\.0\.0\.1:11470/[0-9a-f]{20,}|[0-9a-f]{40}|tr[=]tracker|bt[i]h|\b[A-Z]:\\\\?[A-Za-z]|\\Users\\[A-Za-z]|/Users[/]|[@]gmail|DISPLAY#[A-Z]{3}[0-9]" -- . ":!dv-spike"
 ```
 
-Expect no output. Every hit is either fixed or a deliberate synthetic test value, such as `DISPLAY#TST0001…` in the HDR tests.
+`git grep --cached` searches every tracked file (the index), not only your change. Run it from PowerShell: the pattern reaches
+`git` as written.
+- `\b[A-Z]:\\\\?[A-Za-z]` is any drive-letter absolute path: a drive letter, a colon, one backslash or an escaped pair, then a
+  name.
+- `\\Users\\[A-Za-z]` is a user profile path, with or without its drive.
+- `/Users[/]` is a macOS home path. Bracketed characters such as this `[/]` (and `tr[=]tracker`, `bt[i]h`, `[@]gmail`) keep
+  the pattern from matching its own line, so this file has no hits.
+
+Every hit is either fixed or a known exception:
+- synthetic test values: the `DISPLAY#TST…` device paths in the HDR tests, and the invented file path in the launch-argument
+  tests (and in the M1 plan that specified them);
+- Windows system folder paths in the research notes;
+- public FFmpeg commit hashes in the research notes.
+
+A new exception needs a reason. A machine's own paths (an SDK, a tools folder, a profile) never qualify: write "by its full
+path" instead, as AGENTS.md does.
 
 Also check:
 - **Media and logs:** no media or logs are staged. `git status --short` must not show `*.mkv`, `*.mp4`, `*.ts`, `*.log`, `logs/`,

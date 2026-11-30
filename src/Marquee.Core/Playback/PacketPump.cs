@@ -17,6 +17,12 @@ internal sealed record PumpSample(byte[] Data, TimeSpan Timestamp, TimeSpan? Dec
     /// <see cref="PacketPump.Generation"/> right before serving: a sample from before a seek must never be served.
     /// </summary>
     public int Generation { get; init; }
+
+    /// <summary>
+    /// The stream it was queued for (set by the pump): the lane's stream at the time, which an audio-lane swap changes
+    /// (see <see cref="PacketPump.ReplaceAudioLaneOnNextSeek"/>).
+    /// </summary>
+    public int StreamIndex { get; init; }
 }
 
 /// <summary>A read for a consumer of one generation: a sample, null at the end, or stale (a seek moved on).</summary>
@@ -37,6 +43,12 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
     /// then kept whole). Returns null to drop it. Runs on the pump thread.
     /// </summary>
     public Func<PumpSample, TimeSpan, PumpSample?>? TrimStart { get; init; }
+
+    /// <summary>
+    /// Makes this a sink lane (M3: a text subtitle track): each packet of the stream goes straight to it, on the pump thread,
+    /// instead of to a queue (<see cref="Capacity"/> and <see cref="Convert"/> are then unused). See the pump's class notes.
+    /// </summary>
+    public Action<DemuxPacket>? Sink { get; init; }
 }
 
 /// <summary>
@@ -86,6 +98,26 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// generation. At the end of the media a seekable pump parks instead of exiting, so a later seek can play on:
 /// <c>onEnded</c>(EndOfMedia) is raised once per run to the end. A failure stays terminal: the pump exits.
 /// </para>
+/// <para>
+/// Switching audio (M3): the pump has at most one audio lane, and <see cref="ReplaceAudioLaneOnNextSeek"/> stages another
+/// track's <see cref="PumpStream"/> for it. The next <see cref="SeekAsync"/> binds the staged stream to its generation,
+/// under the pump's lock; the pump thread applies it when it takes that seek (with the pending seek and the interrupt
+/// clear, under the same lock), before the seek callback runs: the lane's stream is replaced and the lane reset, packets
+/// are routed by the new index, the <see cref="SeekGate"/> follows, and <c>laneReplaced</c> runs (the demuxer's active
+/// streams), then the seek callback (the demuxer seek and the new track's decoder flush). So every sample of that
+/// generation and later is the new track's, and none of the old track's is queued after it. The lane keeps the key it was
+/// created with: <see cref="ReadAsync(int, int?)"/> and <see cref="QueuedCount"/> take the key, not the stream it plays.
+/// </para>
+/// <para>
+/// Sink lanes (M3: text subtitles): a stream given with <see cref="PumpStream.Sink"/> is not a lane at all. Its packets go to
+/// the sink on the pump thread as they are read, so it never queues, is never waited on or read, never ends, and plays no
+/// part in overflow, starvation, the per-stream end, EOF parking, idleness, the demux position or the <see cref="SeekGate"/>:
+/// a sparse subtitle track can't hold up playback, and the lanes behave exactly as they would without it. Only a packet read
+/// in the current generation is handed on (one read before a seek is dropped). After a seek the sink is fed from wherever the
+/// demuxer landed (the seek callback flushes its decoder); after a phantom recovery it sees packets again, so its consumer
+/// de-duplicates. An exception from a sink skips that packet only (logged): a sink never fails or ends playback. Sinks are
+/// fixed for the pump's life: an audio-lane swap never touches them.
+/// </para>
 /// </summary>
 internal sealed class PacketPump : IDisposable
 {
@@ -100,7 +132,10 @@ internal sealed class PacketPump : IDisposable
     public static readonly TimeSpan LaneEndAfter = TimeSpan.FromSeconds(10);
 
     private readonly PacketReader _reader;
-    private readonly Dictionary<int, Lane> _lanes;
+    private readonly Dictionary<int, Lane> _lanes; // by the index each lane was created with; never changes
+    private readonly Dictionary<int, Lane> _routes; // pump thread only: by the stream each lane plays now
+    private readonly Dictionary<int, PumpStream> _sinks; // by stream; never changes (see the class notes)
+    private readonly Action<PumpStream>? _laneReplaced;
     private readonly long _overflowLimit;
     private readonly long _overflowCeiling;
     private readonly Action<string>? _log;
@@ -127,6 +162,8 @@ internal sealed class PacketPump : IDisposable
     private PendingSeek? _pending;     // guarded by _gate: kept until a demuxer seek for it succeeds
     private TimeSpan _latestTarget;    // guarded by _gate: the newest SeekAsync target
     private readonly List<TaskCompletionSource<TimeSpan>> _startWaiters = []; // guarded by _gate
+    private PumpStream? _laneForNextSeek; // guarded by _gate: staged by ReplaceAudioLaneOnNextSeek, for the next SeekAsync
+    private PumpStream? _laneToApply;     // guarded by _gate: bound to a SeekAsync's generation; the pump thread applies it
     private int _started;
     private int _endReason = -1; // an EndReason, or -1; set before the streams end; -1 if Dispose cut the pump short or a seek reopened it
     private string? _endDetail;
@@ -146,6 +183,10 @@ internal sealed class PacketPump : IDisposable
     /// </param>
     /// <param name="interrupt">Wakes a blocked reader call (the byte source's <c>InterruptRead</c>); called under the pump's lock.</param>
     /// <param name="clearInterrupt">Drops a kept interrupt (the source's <c>ClearInterrupt</c>); called on the pump thread under the pump's lock.</param>
+    /// <param name="laneReplaced">
+    /// Runs on the pump thread when an audio-lane swap is applied, before that seek's callback (see the class notes): where
+    /// the demuxer's active streams follow. An exception from it fails the pump.
+    /// </param>
     public PacketPump(
         PacketReader reader,
         IReadOnlyList<PumpStream> streams,
@@ -156,13 +197,19 @@ internal sealed class PacketPump : IDisposable
         Action<EndReason, string?>? onEnded = null,
         Action<TimeSpan>? seek = null,
         Action? interrupt = null,
-        Action? clearInterrupt = null)
+        Action? clearInterrupt = null,
+        Action<PumpStream>? laneReplaced = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(streams);
-        if (streams.Count == 0) throw new ArgumentException("at least one stream is needed", nameof(streams));
+        var lanes = streams.Where(s => s.Sink is null).ToList();
+        if (lanes.Count == 0) throw new ArgumentException("at least one stream that is not a sink is needed", nameof(streams));
+        if (streams.Select(s => s.Index).Distinct().Count() != streams.Count)
+            throw new ArgumentException("each stream can be given once", nameof(streams));
         _reader = reader;
-        _lanes = streams.ToDictionary(s => s.Index, s => new Lane(s));
+        _lanes = lanes.ToDictionary(s => s.Index, s => new Lane(s));
+        _routes = new Dictionary<int, Lane>(_lanes);
+        _sinks = streams.Where(s => s.Sink is not null).ToDictionary(s => s.Index);
         ArgumentOutOfRangeException.ThrowIfLessThan(overflowCeilingBytes, overflowLimitBytes);
         _overflowLimit = overflowLimitBytes;
         _overflowCeiling = overflowCeilingBytes;
@@ -172,7 +219,8 @@ internal sealed class PacketPump : IDisposable
         _seek = seek;
         _interrupt = interrupt;
         _clearInterrupt = clearInterrupt;
-        _seekGate = new SeekGate(streams, Log);
+        _laneReplaced = laneReplaced;
+        _seekGate = new SeekGate(lanes, Log); // sinks are not gated
         _thread = new Thread(Run) { IsBackground = true, Name = "Marquee packet pump" };
     }
 
@@ -205,7 +253,7 @@ internal sealed class PacketPump : IDisposable
         }
     }
 
-    /// <summary>Test hook: the samples queued for a selected stream (regular and overflow).</summary>
+    /// <summary>Test hook: the samples queued for a lane (regular and overflow), by the key it was created with.</summary>
     internal int QueuedCount(int streamIndex)
     {
         lock (_gate) return _lanes[streamIndex].Count;
@@ -247,6 +295,12 @@ internal sealed class PacketPump : IDisposable
             Volatile.Write(ref _endDetail, null);
             _latestTarget = target;
             _pending = new PendingSeek(target, Phantom: false);
+            if (_laneForNextSeek is { } staged)
+            {
+                // This generation is the new track's: the pump thread applies the swap when it takes this seek (or a newer one).
+                _laneToApply = staged;
+                _laneForNextSeek = null;
+            }
             _startWaiters.Add(start);
             // With the pending seek, under the pump's lock (protocol (a)): the pump takes both, or neither, in one step.
             _interrupt?.Invoke();
@@ -257,11 +311,42 @@ internal sealed class PacketPump : IDisposable
         return start.Task;
     }
 
+    /// <summary>
+    /// Stages <paramref name="newLane"/> (another audio track) as the audio lane's stream from the next
+    /// <see cref="SeekAsync"/> on (see the class notes); null drops a staged one. A swap already bound to a seek is not
+    /// undone. Callable from any thread. Throws <see cref="NotSupportedException"/> without a seek callback,
+    /// <see cref="InvalidOperationException"/> unless the pump has exactly one audio lane, and
+    /// <see cref="ArgumentException"/> for a video stream, a sink, or a stream another lane or a sink plays.
+    /// </summary>
+    public void ReplaceAudioLaneOnNextSeek(PumpStream? newLane)
+    {
+        if (_seek is null) throw new NotSupportedException("this pump has no seek callback");
+        lock (_gate)
+        {
+            var audio = AudioLane();
+            if (newLane is not null)
+            {
+                if (newLane.IsVideo) throw new ArgumentException("the audio lane can't play a video stream", nameof(newLane));
+                if (newLane.Sink is not null) throw new ArgumentException("the audio lane can't be a sink", nameof(newLane));
+                if (_sinks.ContainsKey(newLane.Index) || _lanes.Values.Any(l => l != audio && l.Stream.Index == newLane.Index))
+                    throw new ArgumentException($"stream {newLane.Index} is played by another lane", nameof(newLane));
+            }
+            _laneForNextSeek = newLane;
+        }
+    }
+
+    /// <summary>The one audio lane. Called under the gate.</summary>
+    private Lane AudioLane()
+    {
+        var audio = _lanes.Values.Where(l => !l.Stream.IsVideo).ToList();
+        return audio.Count == 1 ? audio[0] : throw new InvalidOperationException($"the pump has {audio.Count} audio lanes, not one");
+    }
+
     /// <summary>The next sample of a selected stream, or null when the stream has ended, failed or the pump is disposed.</summary>
     public async Task<PumpSample?> ReadAsync(int streamIndex) => (await ReadAsync(streamIndex, generation: null).ConfigureAwait(false)).Sample;
 
     /// <summary>
-    /// The next sample of a selected stream for a consumer that belongs to <paramref name="generation"/>: once a seek
+    /// The next sample of a lane (by the key it was created with) for a consumer that belongs to <paramref name="generation"/>: once a seek
     /// has moved the pump past it, the result is <see cref="PumpRead.Stale"/> without taking a sample (it is left for
     /// the consumers of the new position), also for a consumer already waiting when the seek comes. Null generation:
     /// any.
@@ -330,14 +415,20 @@ internal sealed class PacketPump : IDisposable
                 // Take a pending seek together with clearing its interrupt, or park at the end until one comes.
                 PendingSeek? seek;
                 int generation;
+                (PumpStream Old, Lane Lane)? swapped = null;
                 lock (_gate)
                 {
                     while (!_stopping && _pending is null && _parked) WaitForWake();
                     if (_stopping) return;
                     seek = _pending;
-                    if (seek is not null) _clearInterrupt?.Invoke();
+                    if (seek is not null)
+                    {
+                        _clearInterrupt?.Invoke();
+                        swapped = ApplyLaneSwap(); // with the seek it is bound to, in one step
+                    }
                     generation = _generation;
                 }
+                if (swapped is { } swap) CompleteLaneSwap(swap.Old, swap.Lane);
                 if (seek is not null && !RunSeek(seek, generation)) continue;
 
                 DemuxPacket packet;
@@ -363,7 +454,12 @@ internal sealed class PacketPump : IDisposable
                     continue;
                 }
 
-                if (!_lanes.TryGetValue(packet.StreamIndex, out var lane)) continue; // not selected
+                if (_sinks.TryGetValue(packet.StreamIndex, out var sink))
+                {
+                    Feed(sink, packet, generation);
+                    continue;
+                }
+                if (!_routes.TryGetValue(packet.StreamIndex, out var lane)) continue; // not selected
                 if (!_seekGate.Admit(lane.Stream, packet)) continue;
                 if (!Arrived(lane, packet, generation)) continue; // stale, or a late packet for an ended lane: dropped
 
@@ -417,6 +513,49 @@ internal sealed class PacketPump : IDisposable
             if (announce) RaiseEnded(reason!.Value, detail); // outside the gate, and before onExit so Exited implies it
             Exit();
         }
+    }
+
+    /// <summary>
+    /// Hands a sink lane's packet on (see the class notes): only if no seek has moved the pump past the generation it was
+    /// read in. A sink's exception skips the packet (logged); it never fails the pump.
+    /// </summary>
+    private void Feed(PumpStream sink, DemuxPacket packet, int generation)
+    {
+        if (generation != Volatile.Read(ref _generation)) return; // read before a seek
+        try
+        {
+            sink.Sink!(packet);
+        }
+        catch (Exception ex)
+        {
+            Log($"skipped a packet on sink stream {packet.StreamIndex} at {packet.Timestamp}: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Takes a swap bound to a seek and replaces the audio lane's stream (the lane was emptied by that seek's
+    /// <see cref="SeekAsync"/>, and is reset again here). Null if none is bound. Called on the pump thread under the gate.
+    /// </summary>
+    private (PumpStream Old, Lane Lane)? ApplyLaneSwap()
+    {
+        if (_laneToApply is not { } replacement) return null;
+        _laneToApply = null;
+        var lane = AudioLane();
+        var old = lane.Stream;
+        lane.Stream = replacement;
+        lane.Reset();
+        return (old, lane);
+    }
+
+    /// <summary>The pump thread's side of a swap, outside the gate: packet routing, the seek gate, then <c>laneReplaced</c>.</summary>
+    private void CompleteLaneSwap(PumpStream old, Lane lane)
+    {
+        var replacement = lane.Stream; // only the pump thread writes it
+        _routes.Remove(old.Index);
+        _routes[replacement.Index] = lane;
+        _seekGate.Replace(old, replacement);
+        Log($"audio lane: stream {old.Index} replaced by stream {replacement.Index}");
+        _laneReplaced?.Invoke(replacement);
     }
 
     /// <summary>
@@ -518,7 +657,8 @@ internal sealed class PacketPump : IDisposable
     {
         foreach (var (stream, sample) in ready)
         {
-            var result = Push(_lanes[stream.Index], sample, generation);
+            if (!_routes.TryGetValue(stream.Index, out var lane)) continue; // a stream a swap replaced: never queued again
+            var result = Push(lane, sample, generation);
             if (result != PushResult.Added) return result;
         }
         return PushResult.Added;
@@ -567,7 +707,7 @@ internal sealed class PacketPump : IDisposable
     /// </summary>
     private PushResult Push(Lane lane, PumpSample sample, int generation)
     {
-        sample = sample with { Generation = generation };
+        sample = sample with { Generation = generation, StreamIndex = lane.Stream.Index };
         bool stallReported = false;
         while (true)
         {
@@ -838,7 +978,8 @@ internal sealed class PacketPump : IDisposable
         private readonly Queue<PumpSample> _regular = new();
         private readonly Queue<PumpSample> _overflow = new();
 
-        public PumpStream Stream { get; } = stream;
+        /// <summary>What the lane plays; replaced (under the gate, on the pump thread) by an audio-lane swap.</summary>
+        public PumpStream Stream { get; set; } = stream;
         public TaskCompletionSource? Waiter { get; set; }
 
         /// <summary>The newest packet timestamp seen for this lane, or null before its first packet.</summary>

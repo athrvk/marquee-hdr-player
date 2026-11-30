@@ -1,0 +1,247 @@
+using Marquee.Core.Demux;
+using Marquee.Core.Tracks;
+using static Marquee.Core.Tests.Tracks.TrackTestData;
+
+namespace Marquee.Core.Tests.Tracks;
+
+public class TrackRankingTests
+{
+    private static IReadOnlyList<AudioTrack> Rank(bool decoder, string user, params StreamInfo[] streams) =>
+        TrackRanking.RankAudio(TrackCatalog.From(streams, decoder).Audio, user);
+
+    [Fact]
+    public void Binding_case_english_atmos_beats_six_russian_tracks()
+    {
+        var streams = new List<StreamInfo>
+        {
+            Aud(1, "rus", channels: 2, isDefault: true), Aud(2, "rus", channels: 6), Aud(3, "rus", channels: 2),
+            Aud(4, "rus", channels: 6), Aud(5, "rus", channels: 2), Aud(6, "rus", channels: 6),
+            Aud(7, "eng", "eac3", 6, profile: 30),
+        };
+        Assert.Equal(7, Rank(true, "en", streams.ToArray())[0].StreamIndex);
+    }
+
+    [Fact]
+    public void Eac3_joc_beats_truehd_atmos_when_decoder_present_and_loses_when_absent()
+    {
+        var joc = Aud(1, "eng", "eac3", 6, profile: 30);
+        var truehd = Aud(2, "eng", "truehd", 8, title: "TrueHD Atmos 7.1");
+        Assert.Equal(1, Rank(true, "en", joc, truehd)[0].StreamIndex);
+        Assert.Equal(2, Rank(false, "en", joc, truehd)[0].StreamIndex);
+    }
+
+    [Fact]
+    public void Atmos_detection()
+    {
+        var cat = TrackCatalog.From([Aud(1, "eng", "eac3", 6, profile: 30), Aud(2, "fre", "truehd", 8, title: "Atmos"),
+            Aud(3, "eng", "truehd", 8), Aud(4, "eng", "eac3", 6)], dolbyDecoderPresent: true);
+        Assert.Equal([true, true, false, false], cat.Audio.Select(a => a.IsAtmos));
+        Assert.Equal([true, false, false, false], cat.Audio.Select(a => a.PlaysObjects));
+        Assert.Equal("English · Dolby Atmos", cat.Audio[0].Label);
+    }
+
+    [Fact]
+    public void Commentary_by_flag_ranks_below_main()
+    {
+        var r = Rank(false, "en", Aud(1, "eng", channels: 8, commentary: true), Aud(2, "eng", channels: 2));
+        Assert.Equal([2, 1], r.Select(a => a.StreamIndex));
+    }
+
+    [Fact]
+    public void Commentary_by_title_ranks_below_main()
+    {
+        var r = Rank(false, "en", Aud(1, "eng", channels: 8, title: "Director's Commentary"), Aud(2, "eng", channels: 2));
+        Assert.Equal([2, 1], r.Select(a => a.StreamIndex));
+        Assert.EndsWith(" · Commentary", r[1].Label);
+    }
+
+    [Fact]
+    public void Audio_description_by_flag_and_title_ranks_below_main()
+    {
+        var r = Rank(false, "en", Aud(1, "eng", channels: 8, visualImpaired: true), Aud(2, "eng", channels: 6, title: "English AD"),
+            Aud(3, "eng", channels: 2));
+        Assert.Equal(3, r[0].StreamIndex);
+        Assert.All(r.Skip(1), a => Assert.EndsWith(" · Description", a.Label));
+    }
+
+    [Fact]
+    public void Bad_audio_title_is_not_commentary()
+    {
+        var r = Rank(false, "en", Aud(1, "eng", channels: 2), Aud(2, "eng", channels: 8, title: "BAD Audio"));
+        Assert.Equal(2, r[0].StreamIndex);
+        Assert.False(r[0].IsCommentary);
+    }
+
+    [Fact]
+    public void Untagged_track_is_kept_when_nothing_matches()
+    {
+        var r = Rank(false, "en", Aud(1, "rus", channels: 2), Aud(2, null, channels: 6));
+        Assert.Equal(2, r.Count);
+        Assert.Equal(2, r[0].StreamIndex);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("und")]
+    public void Untagged_track_ranks_below_a_matching_track(string? untagged)
+    {
+        // Binding rule 1: untagged tracks don't match; they're kept only when nothing matches.
+        var better = Rank(false, "en", Aud(1, untagged, "truehd", 8), Aud(2, "eng", "ac3", 6));
+        Assert.Equal([2, 1], better.Select(a => a.StreamIndex));
+        var commentary = Rank(false, "en", Aud(1, untagged, channels: 6), Aud(2, "eng", channels: 2, title: "Director's Commentary"));
+        Assert.Equal([2, 1], commentary.Select(a => a.StreamIndex));
+    }
+
+    [Fact]
+    public void Matching_language_beats_other_language_with_better_specs()
+    {
+        var r = Rank(false, "en", Aud(1, "rus", "truehd", 8), Aud(2, "eng", channels: 2));
+        Assert.Equal(2, r[0].StreamIndex);
+    }
+
+    [Fact]
+    public void Default_flag_wins_then_lowest_index()
+    {
+        var withDefault = Rank(false, "en", Aud(1, "eng"), Aud(2, "eng", isDefault: true), Aud(3, "eng"));
+        Assert.Equal(2, withDefault[0].StreamIndex);
+        var none = Rank(false, "en", Aud(5, "eng"), Aud(3, "eng"), Aud(4, "eng"));
+        Assert.Equal([3, 4, 5], none.Select(a => a.StreamIndex));
+    }
+
+    // Subtitle rule
+
+    private static SubtitleTrack? Pick(StreamInfo audio, params StreamInfo[] subs)
+    {
+        var cat = TrackCatalog.From(new[] { audio }.Concat(subs).ToArray(), false);
+        return TrackRanking.PickSubtitle(cat.Audio[0], cat.Subtitles, "en");
+    }
+
+    [Fact]
+    public void Own_language_audio_with_forced_track_picks_it() =>
+        Assert.Equal(2, Pick(Aud(0, "eng"), Sub(1, "eng"), Sub(2, "eng", forced: true))?.StreamIndex);
+
+    [Fact]
+    public void Own_language_audio_with_only_regular_tracks_picks_none() =>
+        Assert.Null(Pick(Aud(0, "eng"), Sub(1, "eng"), Sub(2, "eng", sdh: true)));
+
+    [Fact]
+    public void Foreign_audio_prefers_regular_over_sdh() =>
+        Assert.Equal(2, Pick(Aud(0, "rus"), Sub(1, "eng", sdh: true), Sub(2, "eng"))?.StreamIndex);
+
+    [Fact]
+    public void Foreign_audio_with_only_sdh_picks_sdh() =>
+        Assert.Equal(1, Pick(Aud(0, "rus"), Sub(1, "eng", sdh: true))?.StreamIndex);
+
+    [Fact]
+    public void Foreign_audio_with_only_forced_picks_none() =>
+        Assert.Null(Pick(Aud(0, "rus"), Sub(1, "eng", forced: true)));
+
+    [Fact]
+    public void Untagged_audio_counts_as_own_language() =>
+        Assert.Null(Pick(Aud(0, null), Sub(1, "eng")));
+
+    [Fact]
+    public void Foreign_audio_without_user_language_subtitles_picks_none() =>
+        Assert.Null(Pick(Aud(0, "rus"), Sub(1, "fre"), Sub(2, "ger")));
+
+    [Fact]
+    public void Title_english_forced_without_flag_counts_as_forced()
+    {
+        var cat = TrackCatalog.From([Aud(0, "eng"), Sub(1, "eng", title: "English Forced")], false);
+        Assert.True(cat.Subtitles[0].IsForced);
+        Assert.Equal(1, TrackRanking.PickSubtitle(cat.Audio[0], cat.Subtitles, "en")?.StreamIndex);
+    }
+
+    [Theory]
+    [InlineData("English SDH")]
+    [InlineData("English CC")]
+    [InlineData("Hearing Impaired")]
+    public void Title_words_mark_sdh(string title)
+    {
+        var cat = TrackCatalog.From([Sub(1, "eng", title: title)], false);
+        Assert.True(cat.Subtitles[0].IsSdh);
+        Assert.EndsWith("(SDH)", cat.Subtitles[0].Label);
+    }
+
+    [Theory]
+    [InlineData("English (Non-Forced)")]
+    [InlineData("English non-forced")]
+    [InlineData("English (non forced)")]
+    [InlineData("NON FORCED")]
+    [InlineData("Not Forced")]
+    public void Negated_forced_title_is_not_forced(string title)
+    {
+        var cat = TrackCatalog.From([Aud(0, "eng"), Sub(1, "eng", title: title)], false);
+        Assert.False(cat.Subtitles[0].IsForced, title);
+        Assert.DoesNotContain("(Forced)", cat.Subtitles[0].Label);
+        // G4: own-language audio keeps a full-dialogue track off.
+        Assert.Null(TrackRanking.PickSubtitle(cat.Audio[0], cat.Subtitles, "en"));
+    }
+
+    [Theory]
+    [InlineData("English (Non-SDH)")]
+    [InlineData("non-SDH")]
+    [InlineData("Non-CC")]
+    [InlineData("Not Hearing Impaired")]
+    public void Negated_sdh_title_is_not_sdh(string title)
+    {
+        var cat = TrackCatalog.From([Sub(1, "eng", title: title)], false);
+        Assert.False(cat.Subtitles[0].IsSdh, title);
+        Assert.DoesNotContain("(SDH)", cat.Subtitles[0].Label);
+    }
+
+    [Fact]
+    public void Negation_applies_to_its_own_word_only()
+    {
+        var cat = TrackCatalog.From([Sub(1, "eng", title: "Forced (non-SDH)"), Sub(2, "eng", title: "SDH (Non-Forced)")], false);
+        Assert.True(cat.Subtitles[0].IsForced);
+        Assert.False(cat.Subtitles[0].IsSdh);
+        Assert.False(cat.Subtitles[1].IsForced);
+        Assert.True(cat.Subtitles[1].IsSdh);
+    }
+
+    [Theory]
+    [InlineData("Non-AD")]
+    [InlineData("English (non-AD)")]
+    [InlineData("Non-Commentary")]
+    [InlineData("Ad Stereo Mix")]
+    [InlineData("Main ad mix")]
+    public void Negated_or_lowercase_description_words_are_not_description(string title)
+    {
+        var r = Rank(false, "en", Aud(1, "eng", channels: 8, title: title), Aud(2, "eng", channels: 2));
+        Assert.Equal(1, r[0].StreamIndex);
+        Assert.False(r[0].IsCommentary, title);
+        Assert.DoesNotContain("Description", r[0].Label);
+        Assert.DoesNotContain("Commentary", r[0].Label);
+    }
+
+    [Theory]
+    [InlineData("English AD")]
+    [InlineData("Audio Description")]
+    [InlineData("audio description")]
+    public void Description_words_still_mark_description(string title)
+    {
+        var r = Rank(false, "en", Aud(1, "eng", channels: 8, title: title), Aud(2, "eng", channels: 2));
+        Assert.Equal([2, 1], r.Select(a => a.StreamIndex));
+        Assert.EndsWith(" · Description", r[1].Label);
+    }
+
+    [Fact]
+    public void Image_subtitles_are_counted_not_listed()
+    {
+        var cat = TrackCatalog.From([Sub(1, "eng"), Sub(2, "eng", "hdmv_pgs_subtitle"), Sub(3, "fre", "dvd_subtitle")], false);
+        Assert.Single(cat.Subtitles);
+        Assert.Equal(2, cat.ImageSubtitleCount);
+    }
+
+    [Fact]
+    public void Audio_labels_follow_the_format_table()
+    {
+        var cat = TrackCatalog.From([
+            Aud(1, "eng", "eac3", 6), Aud(2, "eng", "ac3", 6), Aud(3, "eng", "truehd", 8), Aud(4, "eng", "dts", 6),
+            Aud(5, "eng", "aac", 2), Aud(6, "eng", "flac", 2), Aud(7, "eng", "opus", 2), Aud(8, "eng", "mp3", 2)], false);
+        var formats = cat.Audio.Select(a => a.Label[(a.Label.IndexOf('·') + 2)..]);
+        Assert.Equal(["Dolby Digital Plus 5.1", "Dolby Digital 5.1", "TrueHD 7.1", "DTS 5.1", "AAC 2.0", "FLAC 2.0", "Opus 2.0", "mp3 2.0"],
+            formats);
+    }
+}

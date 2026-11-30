@@ -1,0 +1,116 @@
+using System.Text.RegularExpressions;
+using Marquee.Core.Demux;
+
+namespace Marquee.Core.Tracks;
+
+public sealed record AudioTrack(
+    int StreamIndex, string? Language, string Label, string CodecName, int Channels,
+    bool IsAtmos, bool PlaysObjects, bool IsCommentary, bool IsDefault, long BitRate);
+
+public sealed record SubtitleTrack(
+    int StreamIndex, string? Language, string Label, bool IsForced, bool IsSdh, bool IsDefault);
+
+/// <summary>The selectable tracks of one file. Image (bitmap) subtitle tracks are only counted.</summary>
+public sealed record TrackCatalog(
+    IReadOnlyList<AudioTrack> Audio, IReadOnlyList<SubtitleTrack> Subtitles, int ImageSubtitleCount)
+{
+    private static readonly HashSet<string> TextSubtitleCodecs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text",
+    };
+
+    private static readonly Regex CommentaryWord = Words("commentary");
+    private static readonly Regex DescriptionWord = Words("description", "(?-i:AD)"); // "AD" in capitals only, not the word "ad"
+    private static readonly Regex ForcedWord = Words("forced");
+    private static readonly Regex SdhWord = Words("SDH", "CC", @"hearing\s+impaired");
+
+    /// <summary>
+    /// Any of the <paramref name="patterns"/> as a whole word, case-insensitive unless a pattern says otherwise. A word
+    /// negated just before it ("Non-Forced", "non SDH", "(not forced)") doesn't count; the negation is local to that word.
+    /// </summary>
+    private static Regex Words(params string[] patterns) =>
+        new($@"(?<!\bnon\s*-?\s*)(?<!\bnot\s+)\b(?:{string.Join("|", patterns)})\b",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>Lists every audio stream; the playable filter is applied later by MarqueeSource.</summary>
+    public static TrackCatalog From(IReadOnlyList<StreamInfo> streams, bool dolbyDecoderPresent)
+    {
+        var audio = new List<(AudioTrack Track, string Title)>();
+        var subs = new List<(SubtitleTrack Track, string Title)>();
+        var images = 0;
+
+        foreach (var s in streams.OrderBy(x => x.Index))
+        {
+            var title = s.Title ?? "";
+            if (s.Kind == StreamKind.Audio)
+            {
+                var codec = s.CodecName ?? "";
+                var eac3 = codec.Equals("eac3", StringComparison.OrdinalIgnoreCase);
+                var truehd = codec.Equals("truehd", StringComparison.OrdinalIgnoreCase);
+                var atmos = (eac3 && s.Profile == 30) || (truehd && title.Contains("Atmos", StringComparison.OrdinalIgnoreCase));
+                var objects = eac3 && atmos && dolbyDecoderPresent;
+                var commentary = s.IsCommentary || CommentaryWord.IsMatch(title);
+                var description = s.IsVisualImpaired || DescriptionWord.IsMatch(title);
+                var label = $"{LanguageTag.DisplayName(s.Language)} · {AudioFormat(codec, s.Channels, atmos, eac3)}";
+                if (commentary) label += " · Commentary";
+                else if (description) label += " · Description";
+                audio.Add((new AudioTrack(s.Index, s.Language, label, codec, s.Channels, atmos, objects,
+                    commentary || description, s.IsDefault, s.BitRate), title));
+            }
+            else if (s.Kind == StreamKind.Subtitle)
+            {
+                if (!TextSubtitleCodecs.Contains(s.CodecName ?? "")) { images++; continue; }
+                var forced = s.IsForced || ForcedWord.IsMatch(title);
+                var sdh = s.IsHearingImpaired || SdhWord.IsMatch(title);
+                var label = LanguageTag.DisplayName(s.Language);
+                if (forced) label += " (Forced)";
+                else if (sdh) label += " (SDH)";
+                subs.Add((new SubtitleTrack(s.Index, s.Language, label, forced, sdh, s.IsDefault), title));
+            }
+        }
+
+        var audioTracks = Disambiguate(audio, (t, l) => t with { Label = l }, t => t.Label);
+        var subTracks = Disambiguate(subs, (t, l) => t with { Label = l }, t => t.Label);
+        return new TrackCatalog(audioTracks, subTracks, images);
+    }
+
+    private static string Channels(int ch) => ch switch { 6 => "5.1", 8 => "7.1", _ => $"{ch}.0" };
+
+    private static string AudioFormat(string codec, int ch, bool atmos, bool eac3)
+    {
+        if (atmos) return "Dolby Atmos";
+        var c = Channels(ch);
+        if (eac3) return $"Dolby Digital Plus {c}";
+        return codec.ToLowerInvariant() switch
+        {
+            "ac3" => $"Dolby Digital {c}",
+            "truehd" => $"TrueHD {c}",
+            "dts" => $"DTS {c}",
+            "aac" => $"AAC {c}",
+            "flac" => $"FLAC {c}",
+            "opus" => $"Opus {c}",
+            _ => $"{codec} {c}",
+        };
+    }
+
+    /// <summary>When labels in one list collide: append the title if the titles differ, else the stream-order number.</summary>
+    private static IReadOnlyList<T> Disambiguate<T>(
+        List<(T Track, string Title)> items, Func<T, string, T> relabel, Func<T, string> label)
+    {
+        var result = items.Select(i => i.Track).ToArray();
+        foreach (var group in items.Select((it, pos) => (it, pos)).GroupBy(x => label(x.it.Track)).Where(g => g.Count() > 1))
+        {
+            var members = group.ToList();
+            var titles = members.Select(m => m.it.Title).ToList();
+            var distinctTitles = titles.All(t => t.Length > 0) && titles.Distinct(StringComparer.Ordinal).Count() == titles.Count;
+            for (var n = 0; n < members.Count; n++)
+            {
+                var (it, pos) = members[n];
+                result[pos] = relabel(it.Track, distinctTitles
+                    ? $"{label(it.Track)} · {it.Title}"
+                    : $"{label(it.Track)} · #{n + 1}");
+            }
+        }
+        return result;
+    }
+}

@@ -149,6 +149,43 @@ public static class SyntheticClips
     private static readonly Lazy<string> LaggingAudio = new(() => Generate("lagging-audio.mkv", _ =>
         $"-i \"{LaggingAudioShifted.Value}\" -map 0 -c copy -bsf:a setts=ts=TS-12/TB -max_interleave_delta 1"));
 
+    // M3 track/subtitle fixtures. Audio 0 rus AC-3 2ch (default), 1 rus AC-3 5.1, 2 eng E-AC-3 5.1, 3 eng AAC 2ch commentary;
+    // subtitles 0 eng SRT, 1 eng SRT "English SDH", 2 eng ASS (forced), 3 rus SRT. Stream indices: video 0, audio 1-4, subs 5-8.
+    private static readonly Lazy<string> MultiLanguage = new(() => Generate("multi-language.mkv", _ =>
+        $"{Video} {Sine440} -i \"{SubFile("eng.srt")}\" -i \"{SubFile("eng-sdh.srt")}\" " +
+        $"-i \"{SubFile("eng-forced.ass")}\" -i \"{SubFile("rus.srt")}\" " +
+        "-filter_complex \"[1:a]asplit=4[b0][b1][b2][b3];" +
+        "[b0]aformat=sample_fmts=fltp:channel_layouts=stereo[a0];" +
+        "[b1]aformat=sample_fmts=fltp:channel_layouts=5.1(side)[a1];" +
+        "[b2]aformat=sample_fmts=fltp:channel_layouts=5.1(side)[a2];" +
+        "[b3]aformat=sample_fmts=fltp:channel_layouts=stereo[a3]\" " +
+        "-map 0:v -map \"[a0]\" -map \"[a1]\" -map \"[a2]\" -map \"[a3]\" -map 2:s -map 3:s -map 4:s -map 5:s " +
+        $"{HevcEncoder} " +
+        "-c:a:0 ac3 -b:a:0 192k -c:a:1 ac3 -b:a:1 384k -c:a:2 eac3 -b:a:2 384k -c:a:3 aac -b:a:3 128k " +
+        "-c:s:0 srt -c:s:1 srt -c:s:2 ass -c:s:3 srt " +
+        "-metadata:s:a:0 language=rus -metadata:s:a:1 language=rus -metadata:s:a:2 language=eng -metadata:s:a:3 language=eng " +
+        "-metadata:s:a:3 \"title=Director's Commentary\" " +
+        "-metadata:s:s:0 language=eng -metadata:s:s:1 language=eng -metadata:s:s:1 \"title=English SDH\" " +
+        "-metadata:s:s:2 language=eng -metadata:s:s:3 language=rus " +
+        "-disposition:v:0 default -disposition:a:0 default -disposition:a:1 0 -disposition:a:2 0 -disposition:a:3 0 " +
+        "-disposition:s:0 0 -disposition:s:1 0 -disposition:s:2 forced -disposition:s:3 0 " +
+        "-t 8"));
+
+    private static readonly Lazy<string> H264MovText = new(() => Generate("h264-movtext.mp4", _ =>
+        $"{Video} {Sine440} -i \"{SubFile("eng.srt")}\" " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" -map 2:s " +
+        $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 0 {GopEvery2s} -sc_threshold 0 " +
+        "-c:a aac -b:a 128k -c:s mov_text -metadata:s:s:0 language=eng -t 6"));
+
+    // ffmpeg cannot encode an image subtitle from text, so the fixture writes a tiny PGS .sup itself and copies it into MKV.
+    private static readonly Lazy<string> PgsOnly = new(() => Generate("pgs-only.mkv", _ =>
+        // -copyts keeps the .sup's own PTS (1 s and 2 s); without it ffmpeg shifts the input to start at 0.
+        $"-copyts {Video} {Sine440} -copyts -i \"{SubFile("image.sup")}\" " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" -map 2:s " +
+        $"{HevcEncoder} -c:a aac -b:a 128k -c:s copy -metadata:s:s:0 language=eng -t 4"));
+
     /// <summary>The resolved ffmpeg executable, or null when none is available.</summary>
     public static string? FfmpegPath => FfmpegPathLazy.Value;
 
@@ -203,6 +240,39 @@ public static class SyntheticClips
     /// </summary>
     public static string LaggingAudioMkv() => LaggingAudio.Value;
 
+    /// <summary>
+    /// HEVC + 4 audio (rus AC-3 2ch default, rus AC-3 6ch, eng E-AC-3 6ch, eng AAC 2ch "Director's Commentary") + 4 subtitles
+    /// (eng SRT, eng SRT "English SDH", eng ASS forced, rus SRT), 8 s. Stream indices: video 0, audio 1-4, subtitles 5-8.
+    /// </summary>
+    public static string MultiLanguageMkv() => MultiLanguage.Value;
+
+    /// <summary>H.264 + AAC stereo + one eng <c>mov_text</c> track with the same 3 cues as track 0 of <see cref="MultiLanguageCues"/>, 6 s.
+    /// mov_text has empty gap samples between cues (6 packets, 0-5 s).</summary>
+    public static string H264MovTextMp4() => H264MovText.Value;
+
+    /// <summary>HEVC + AAC + one image subtitle track (PGS, <c>hdmv_pgs_subtitle</c>; one cue at 1-2 s), 4 s.</summary>
+    public static string PgsOnlyMkv() => PgsOnly.Value;
+
+    /// <summary>
+    /// Expected cues for subtitle track <paramref name="subtitleOrdinal"/> (0-3) of <see cref="MultiLanguageMkv"/>, at 1-2 s, 3-4 s
+    /// and 5-6 s. The ASS track's text is in plain form: <c>{...}</c> blocks removed, <c>\N</c> turned into a line break.
+    /// </summary>
+    public static IReadOnlyList<(TimeSpan Start, TimeSpan End, string Text)> MultiLanguageCues(int subtitleOrdinal)
+    {
+        var words = new[] { "one", "two", "three" };
+        var texts = subtitleOrdinal switch
+        {
+            0 => words.Select(w => $"English {w}"),
+            1 => words.Select(w => $"SDH {w}"),
+            2 => words.Select(w => $"Forced {w}\nsecond line"),
+            3 => words.Select(w => $"Russian {w}"),
+            _ => throw new ArgumentOutOfRangeException(nameof(subtitleOrdinal)),
+        };
+        return texts.Select((t, i) => (TimeSpan.FromSeconds(1 + 2 * i), TimeSpan.FromSeconds(2 + 2 * i), t)).ToList();
+    }
+
+    private static string SubFile(string name) => Path.Combine(Folder.Value, name);
+
     private static string Generate(string fileName, Func<string, string> buildInputsAndOutputArgs)
     {
         var ffmpeg = FfmpegPath ?? throw new InvalidOperationException(MissingFfmpegMessage);
@@ -241,7 +311,80 @@ public static class SyntheticClips
         File.WriteAllText(Path.Combine(folder, "subs.srt"),
             "1\r\n00:00:00,500 --> 00:00:02,000\r\nHola\r\n\r\n" +
             "2\r\n00:00:04,000 --> 00:00:06,000\r\nAdios\r\n");
+        WriteM3Subtitles(folder);
         return folder;
+    }
+
+    private static string Srt(string prefix) =>
+        string.Concat(new[] { "one", "two", "three" }.Select((w, i) =>
+            $"{i + 1}\r\n00:00:0{1 + 2 * i},000 --> 00:00:0{2 + 2 * i},000\r\n{prefix} {w}\r\n\r\n"));
+
+    private static void WriteM3Subtitles(string folder)
+    {
+        File.WriteAllText(Path.Combine(folder, "eng.srt"), Srt("English"));
+        File.WriteAllText(Path.Combine(folder, "eng-sdh.srt"), Srt("SDH"));
+        File.WriteAllText(Path.Combine(folder, "rus.srt"), Srt("Russian"));
+
+        var ass = new System.Text.StringBuilder(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 240\n\n" +
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, " +
+            "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n" +
+            "Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n" +
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+        var words = new[] { "one", "two", "three" };
+        for (var i = 0; i < 3; i++)
+            ass.Append($"Dialogue: 0,0:00:0{1 + 2 * i}.00,0:00:0{2 + 2 * i}.00,Default,,0,0,0,,Forced {{\\i1}}{words[i]}{{\\i0}}\\Nsecond line\n");
+        File.WriteAllText(Path.Combine(folder, "eng-forced.ass"), ass.ToString());
+
+        File.WriteAllBytes(Path.Combine(folder, "image.sup"), BuildPgsSup());
+    }
+
+    /// <summary>A raw PGS (.sup) stream: one 8x2 white box shown at 1 s and cleared at 2 s.</summary>
+    private static byte[] BuildPgsSup()
+    {
+        var output = new List<byte>();
+        void U16(List<byte> b, int v) { b.Add((byte)(v >> 8)); b.Add((byte)v); }
+        void Segment(int pts90k, byte type, List<byte> payload)
+        {
+            output.Add((byte)'P'); output.Add((byte)'G');
+            U16(output, pts90k >> 16); U16(output, pts90k & 0xFFFF);
+            U16(output, 0); U16(output, 0); // DTS
+            output.Add(type);
+            U16(output, payload.Count);
+            output.AddRange(payload);
+        }
+        List<byte> Pcs(bool show)
+        {
+            var p = new List<byte>();
+            U16(p, 320); U16(p, 240); p.Add(0x10); U16(p, show ? 1 : 2);
+            p.Add(show ? (byte)0x80 : (byte)0x00); p.Add(0); p.Add(0); p.Add(show ? (byte)1 : (byte)0);
+            if (show) { U16(p, 0); p.Add(0); p.Add(0); U16(p, 100); U16(p, 200); }
+            return p;
+        }
+        List<byte> Wds()
+        {
+            var p = new List<byte> { 1, 0 };
+            U16(p, 100); U16(p, 200); U16(p, 8); U16(p, 2);
+            return p;
+        }
+
+        const int show90k = 90000, hide90k = 180000;
+        Segment(show90k, 0x16, Pcs(true));
+        Segment(show90k, 0x17, Wds());
+        Segment(show90k, 0x14, [0, 0, 1, 235, 128, 128, 255]);
+        var ods = new List<byte>();
+        U16(ods, 0); ods.Add(0); ods.Add(0xC0);
+        byte[] rle = [0x00, 0x88, 0x01, 0x00, 0x00, 0x00, 0x88, 0x01, 0x00, 0x00]; // two rows of 8 px, colour 1
+        var len = rle.Length + 4;
+        ods.Add((byte)(len >> 16)); U16(ods, len & 0xFFFF);
+        U16(ods, 8); U16(ods, 2);
+        ods.AddRange(rle);
+        Segment(show90k, 0x15, ods);
+        Segment(show90k, 0x80, []);
+        Segment(hide90k, 0x16, Pcs(false));
+        Segment(hide90k, 0x17, Wds());
+        Segment(hide90k, 0x80, []);
+        return [.. output];
     }
 
     private static string? ResolveFfmpeg()

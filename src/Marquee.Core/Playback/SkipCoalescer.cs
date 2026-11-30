@@ -12,6 +12,13 @@ namespace Marquee.Core.Playback;
 /// just landed, is the one seek to set next (it is now in flight); otherwise the coalescer is idle again.</item>
 /// <item><see cref="Release"/> (playback or the seek's start request failed, the window closed) and a landing overdue by <see cref="LandingTimeout"/>
 /// (checked at the next press) drop both, so ← / → never die for the session.</item>
+/// <item>An audio switch (<see cref="BeginAudioSwitch"/> to <see cref="EndAudioSwitch"/>): Media Foundation runs 2, sometimes
+/// 3, seeks of its own, and each lands. None of those landings is a skip's: <see cref="OnLanded"/> is ignored, and a press
+/// only moves the queued target (built on the queued, else the in-flight target, else the position), as during a seek in
+/// flight. When the switch is in effect the seek in flight counts as landed and the queued target is the one to set.
+/// <see cref="Release"/> and the same timeout end a switch too, raising <see cref="AudioSwitchEnded"/>. The timeout runs
+/// from the pick, or, for a pick made while paused (Media Foundation holds that switch until Play), from
+/// <see cref="OnPlaying"/>: a paused switch never times out, so a skip pressed while paused waits for it.</item>
 /// </list>
 /// Thread-safe. It never touches the player: the caller sets the returned position (on the UI thread).
 /// </summary>
@@ -30,6 +37,8 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
     private readonly object _gate = new();
     private TimeSpan? _inFlight, _queued;
     private long _issuedAt;
+    private bool _switching, _switchClockRunning;
+    private long _switchStartedAt;
 
     /// <summary>The target in flight, or null when idle.</summary>
     public TimeSpan? InFlight { get { lock (_gate) return _inFlight; } }
@@ -41,13 +50,22 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
     public TimeSpan? Press(TimeSpan delta, TimeSpan position, TimeSpan duration)
     {
         if (duration <= TimeSpan.Zero) return null;
-        string? released = null;
+        (string? Message, bool EndedSwitch) released = default;
         try
         {
             lock (_gate)
             {
-                if (_inFlight is not null && clock.GetElapsedTime(_issuedAt) >= LandingTimeout)
+                if (SwitchExpired())
+                    released = ClearExpiredSwitch();
+                else if (_inFlight is not null && clock.GetElapsedTime(_issuedAt) >= LandingTimeout)
                     released = Clear($"no landing within {LandingTimeout.TotalSeconds:0} s");
+                if (_switching)
+                {
+                    var from = _inFlight ?? position;
+                    var next = Clamp((_queued ?? from) + delta, duration);
+                    _queued = next == from ? null : next;
+                    return null;
+                }
                 if (_inFlight is { } flying)
                 {
                     var next = Clamp((_queued ?? flying) + delta, duration);
@@ -62,33 +80,118 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
         }
         finally
         {
-            Log(released);
+            Finish(released);
         }
     }
 
     /// <summary>A seek landed: the queued target to set now (it is now in flight), or null.</summary>
     public TimeSpan? OnLanded()
     {
-        lock (_gate)
+        (string? Message, bool EndedSwitch) released = default;
+        try
         {
-            if (_inFlight is null) return null; // a seek this did not issue (e.g. the seek test's)
-            if (_queued is { } next)
+            lock (_gate)
             {
-                _queued = null;
-                Issue(next);
-                return next;
+                if (SwitchExpired()) released = ClearExpiredSwitch();
+                if (_switching) return null; // one of the audio switch's own seeks
+                if (_inFlight is null) return null; // a seek this did not issue (e.g. the seek test's)
+                if (_queued is { } next)
+                {
+                    _queued = null;
+                    Issue(next);
+                    return next;
+                }
+                _inFlight = null;
+                return null;
             }
-            _inFlight = null;
-            return null;
+        }
+        finally
+        {
+            Finish(released);
         }
     }
 
-    /// <summary>Drops the seek in flight and the queued one (logged when there was one): ← / → start afresh.</summary>
+    /// <summary>
+    /// True from <see cref="BeginAudioSwitch"/> until <see cref="EndAudioSwitch"/>, <see cref="Release"/>, or the timeout
+    /// (<see cref="LandingTimeout"/> after the switch's clock started). Reading it when the timeout has passed ends the hold
+    /// (logged, and <see cref="AudioSwitchEnded"/> is raised), as a press or a landing would: one expiry rule for all three.
+    /// </summary>
+    public bool AudioSwitchInFlight
+    {
+        get
+        {
+            (string? Message, bool EndedSwitch) released = default;
+            bool switching;
+            lock (_gate)
+            {
+                if (SwitchExpired()) released = ClearExpiredSwitch();
+                switching = _switching;
+            }
+            Finish(released);
+            return switching;
+        }
+    }
+
+    /// <summary>
+    /// The audio-switch hold ended without the switch taking effect: <see cref="Release"/>, or the timeout. Not raised by
+    /// <see cref="EndAudioSwitch"/> (the caller acts on that itself). Raised on the calling thread, outside the lock;
+    /// exceptions from handlers are swallowed.
+    /// </summary>
+    public event Action? AudioSwitchEnded;
+
+    /// <summary>
+    /// An audio switch was asked for (its seeks are Media Foundation's): landings are ignored until it is in effect.
+    /// <paramref name="waitsForPlay"/>: the pick was made while paused, and Media Foundation runs the switch only at Play, so
+    /// the timeout starts at <see cref="OnPlaying"/>, not now.
+    /// </summary>
+    public void BeginAudioSwitch(bool waitsForPlay = false)
+    {
+        lock (_gate)
+        {
+            _switching = true;
+            _switchClockRunning = !waitsForPlay;
+            _switchStartedAt = clock.GetTimestamp();
+        }
+    }
+
+    /// <summary>
+    /// Playback is Playing: a switch that was waiting for Play starts its timeout now. A switch whose timeout is already
+    /// running is not extended (Playing comes again after buffering).
+    /// </summary>
+    public void OnPlaying()
+    {
+        lock (_gate)
+        {
+            if (!_switching || _switchClockRunning) return;
+            _switchClockRunning = true;
+            _switchStartedAt = clock.GetTimestamp();
+        }
+    }
+
+    /// <summary>
+    /// The audio switch is in effect (its seeks have landed): the seek in flight, if any, counts as landed, and the queued
+    /// target, if any, is the one to set now (it is now in flight). Null, and nothing changes, when no switch is in flight.
+    /// </summary>
+    public TimeSpan? EndAudioSwitch()
+    {
+        lock (_gate)
+        {
+            if (!_switching) return null;
+            _switching = _switchClockRunning = false;
+            _inFlight = null;
+            if (_queued is not { } next) return null;
+            _queued = null;
+            Issue(next);
+            return next;
+        }
+    }
+
+    /// <summary>Drops the seek in flight, the queued one and an audio switch (logged when there was one): ← / → start afresh.</summary>
     public void Release(string reason)
     {
-        string? released;
+        (string? Message, bool EndedSwitch) released;
         lock (_gate) released = Clear(reason);
-        Log(released);
+        Finish(released);
     }
 
     private void Issue(TimeSpan target)
@@ -97,20 +200,41 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
         _issuedAt = clock.GetTimestamp();
     }
 
-    /// <summary>Drops both; the line to log (outside the lock), or null when nothing was in flight.</summary>
-    private string? Clear(string reason)
+    /// <summary>Under the lock: the hold is on, its clock is running, and the timeout has passed since the clock started.</summary>
+    private bool SwitchExpired() =>
+        _switching && _switchClockRunning && clock.GetElapsedTime(_switchStartedAt) >= LandingTimeout;
+
+    private (string? Message, bool EndedSwitch) ClearExpiredSwitch() =>
+        Clear($"the audio switch was not in effect within {LandingTimeout.TotalSeconds:0} s");
+
+    /// <summary>
+    /// Drops all three; the line to log (outside the lock), or null when nothing was in flight, and whether an audio switch
+    /// was held (then <see cref="AudioSwitchEnded"/> is raised, outside the lock).
+    /// </summary>
+    private (string? Message, bool EndedSwitch) Clear(string reason)
     {
-        if (_inFlight is not { } flying) return null;
-        var queued = _queued;
+        if (_inFlight is null && !_switching) return default;
+        var (flying, queued, switching) = (_inFlight, _queued, _switching);
         _inFlight = _queued = null;
-        return $"released the seek in flight to {flying}{(queued is { } q ? $" and the queued {q}" : "")}: {reason}";
+        _switching = _switchClockRunning = false;
+        var what = new List<string>();
+        if (switching) what.Add("the audio switch");
+        if (flying is { } f) what.Add($"the seek in flight to {f}");
+        if (queued is { } q) what.Add($"the queued {q}");
+        return ($"released {string.Join(" and ", what)}: {reason}", switching);
     }
 
-    private void Log(string? message)
+    /// <summary>Outside the lock: logs a release and raises <see cref="AudioSwitchEnded"/> when it ended a switch.</summary>
+    private void Finish((string? Message, bool EndedSwitch) released)
     {
-        if (message is null) return;
-        try { log?.Invoke(message); }
-        catch { /* logging must not break skipping */ }
+        if (released.Message is { } message)
+        {
+            try { log?.Invoke(message); }
+            catch { /* logging must not break skipping */ }
+        }
+        if (!released.EndedSwitch) return;
+        try { AudioSwitchEnded?.Invoke(); }
+        catch { /* a subscriber must not break skipping */ }
     }
 
     private static TimeSpan Clamp(TimeSpan target, TimeSpan duration)

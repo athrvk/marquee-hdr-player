@@ -60,6 +60,83 @@ public class MediaDemuxerTests
     }
 
     [FfmpegFact]
+    public void Lists_multi_language_tracks_with_titles_and_flags()
+    {
+        using var source = new FileByteSource(SyntheticClips.MultiLanguageMkv());
+        using var demuxer = MediaDemuxer.Open(source);
+
+        Assert.Equal(9, demuxer.Streams.Count);
+        Assert.Equal(StreamKind.Video, demuxer.Streams[0].Kind);
+
+        (string Codec, int Channels, string Lang, string? Title, bool Default)[] audio =
+        [
+            ("ac3", 2, "rus", null, true),
+            ("ac3", 6, "rus", null, false),
+            ("eac3", 6, "eng", null, false),
+            ("aac", 2, "eng", "Director's Commentary", false),
+        ];
+        for (var i = 0; i < audio.Length; i++)
+        {
+            var a = demuxer.Streams[1 + i];
+            Assert.Equal(StreamKind.Audio, a.Kind);
+            Assert.Equal(audio[i].Codec, a.CodecName);
+            Assert.Equal(audio[i].Channels, a.Channels);
+            Assert.Equal(audio[i].Lang, a.Language);
+            Assert.Equal(audio[i].Title, a.Title);
+            Assert.Equal(audio[i].Default, a.IsDefault);
+            Assert.False(a.IsForced);
+        }
+
+        (string Codec, string Lang, string? Title, bool Forced)[] subs =
+        [
+            ("subrip", "eng", null, false),
+            ("subrip", "eng", "English SDH", false),
+            ("ass", "eng", null, true),
+            ("subrip", "rus", null, false),
+        ];
+        for (var i = 0; i < subs.Length; i++)
+        {
+            var s = demuxer.Streams[5 + i];
+            Assert.Equal(StreamKind.Subtitle, s.Kind);
+            Assert.Equal(subs[i].Codec, s.CodecName);
+            Assert.Equal(subs[i].Lang, s.Language);
+            Assert.Equal(subs[i].Title, s.Title);
+            Assert.Equal(subs[i].Forced, s.IsForced);
+        }
+
+        for (var ordinal = 0; ordinal < 4; ordinal++)
+        {
+            var cues = SyntheticClips.MultiLanguageCues(ordinal);
+            Assert.Equal(3, cues.Count);
+            Assert.Equal(TimeSpan.FromSeconds(1), cues[0].Start);
+            Assert.Equal(TimeSpan.FromSeconds(6), cues[2].End);
+        }
+    }
+
+    [FfmpegFact]
+    public void Lists_mov_text_and_image_subtitle_tracks()
+    {
+        using (var source = new FileByteSource(SyntheticClips.H264MovTextMp4()))
+        using (var demuxer = MediaDemuxer.Open(source))
+        {
+            var sub = Assert.Single(demuxer.Streams, s => s.Kind == StreamKind.Subtitle);
+            Assert.Equal("mov_text", sub.CodecName);
+            Assert.Equal("eng", sub.Language);
+        }
+
+        using (var source = new FileByteSource(SyntheticClips.PgsOnlyMkv()))
+        using (var demuxer = MediaDemuxer.Open(source))
+        {
+            var sub = Assert.Single(demuxer.Streams, s => s.Kind == StreamKind.Subtitle);
+            Assert.Equal("hdmv_pgs_subtitle", sub.CodecName);
+
+            // The cue is carried at 1 s (show) and 2 s (clear), not shifted to 0.
+            var first = ReadAll(demuxer).First(p => p.StreamIndex == sub.Index);
+            Assert.Equal(TimeSpan.FromSeconds(1), first.Timestamp);
+        }
+    }
+
+    [FfmpegFact]
     public void First_video_packet_is_keyframe_and_timestamps_increase()
     {
         using var source = new FileByteSource(SyntheticClips.HevcEac3Mkv());

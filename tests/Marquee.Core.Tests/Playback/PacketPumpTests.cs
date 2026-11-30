@@ -930,4 +930,219 @@ public class PacketPumpTests
         Guard.Completed(pump.Exited, "the pump thread exiting");
         Assert.Equal(1, Volatile.Read(ref exited));
     }
+
+    private const int OtherAudio = 2;
+
+    /// <summary><see cref="Interleaved"/> with a second audio track (stream 2) beside the first, as a multi-language file.</summary>
+    private static List<DemuxPacket> TwoAudioTracks(int seconds, bool withVideo = true)
+    {
+        var packets = new List<DemuxPacket>();
+        for (int ms = 0; ms < seconds * 1000; ms += 250)
+        {
+            if (withVideo && ms % 500 == 0) packets.Add(Frame(Video, ms, 500, keyframe: ms % 2000 == 0));
+            packets.Add(Frame(Audio, ms, 250, keyframe: true));
+            packets.Add(Frame(OtherAudio, ms, 250, keyframe: true));
+        }
+        return packets;
+    }
+
+    [Fact]
+    public async Task Audio_lane_swap_takes_effect_at_the_next_seek_and_runs_on_the_pump_thread_before_its_seek()
+    {
+        var reader = new TimelineReader(TwoAudioTracks(20), Video);
+        var calls = new ConcurrentQueue<string>();
+        using var pump = new PacketPump(
+            reader.TryRead, [VideoLane(4), Passthrough(Audio, 4)],
+            seek: t => { calls.Enqueue($"seek on {Thread.CurrentThread.Name}"); reader.Seek(t); },
+            interrupt: reader.Interrupt, clearInterrupt: reader.ClearInterrupt,
+            laneReplaced: s => calls.Enqueue($"lane {s.Index} on {Thread.CurrentThread.Name}"));
+        pump.Start();
+        Assert.Equal(Audio, (await pump.ReadAsync(Audio).WaitAsync(Wait))!.StreamIndex);
+
+        pump.ReplaceAudioLaneOnNextSeek(Passthrough(OtherAudio, 4));
+        // Staged only: without a seek the lane plays on as it was.
+        for (int i = 0; i < 8; i++)
+        {
+            var sample = (await pump.ReadAsync(Audio).WaitAsync(Wait))!;
+            Assert.Equal(Audio, sample.StreamIndex);
+            Assert.Equal(0, sample.Generation);
+        }
+        Assert.Empty(calls);
+
+        var actual = await pump.SeekAsync(TimeSpan.FromSeconds(9)).WaitAsync(Wait);
+        Assert.Equal(TimeSpan.FromSeconds(8), actual);
+        Assert.Equal(["lane 2 on Marquee packet pump", "seek on Marquee packet pump"], calls.ToArray());
+        var video = (await pump.ReadAsync(Video).WaitAsync(Wait))!;
+        Assert.True(video.IsKeyframe && video.Timestamp == actual, $"first video at {video.Timestamp}");
+        var audio = new List<PumpSample>();
+        for (int i = 0; i < 12; i++) audio.Add((await pump.ReadAsync(Audio).WaitAsync(Wait))!); // the lane keeps its key
+        Assert.All(audio, s => Assert.Equal(OtherAudio, s.StreamIndex));
+        Assert.All(audio, s => Assert.Equal(pump.Generation, s.Generation));
+        Assert.Equal(actual, audio[0].Timestamp);
+
+        // A plain seek later keeps the new track; no second swap.
+        await pump.SeekAsync(TimeSpan.FromSeconds(3)).WaitAsync(Wait);
+        Assert.Equal(OtherAudio, (await pump.ReadAsync(Audio).WaitAsync(Wait))!.StreamIndex);
+        Assert.Single(calls, c => c.StartsWith("lane", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_lane_staged_while_a_seek_is_in_flight_waits_for_the_next_seek()
+    {
+        // Starting #1's seek is still running (held in its callback, then interrupted and retried, as behind a stall) when
+        // SwitchStreamsRequested stages the new lane: the swap must not land in that seek's generation, or the old
+        // descriptor would be served the new track.
+        var reader = new TimelineReader(TwoAudioTracks(20), Video);
+        using var hold = new ManualResetEventSlim();
+        using var entered = new ManualResetEventSlim();
+        int seeks = 0;
+        using var pump = new PacketPump(
+            reader.TryRead, [VideoLane(4), Passthrough(Audio, 4)],
+            seek: t =>
+            {
+                if (Interlocked.Increment(ref seeks) == 1)
+                {
+                    entered.Set();
+                    Assert.True(hold.Wait(Wait), "hung: the held seek");
+                    throw new ReadInterruptedException(); // the pump retries the same seek
+                }
+                reader.Seek(t);
+            },
+            interrupt: reader.Interrupt, clearInterrupt: reader.ClearInterrupt);
+        pump.Start();
+
+        var first = pump.SeekAsync(TimeSpan.FromSeconds(9));
+        Assert.True(entered.Wait(Wait), "hung: the first seek's callback");
+        pump.ReplaceAudioLaneOnNextSeek(Passthrough(OtherAudio, 4));
+        hold.Set();
+        Assert.Equal(TimeSpan.FromSeconds(8), await first.WaitAsync(Wait));
+        int firstGeneration = pump.Generation;
+        for (int i = 0; i < 8; i++)
+            Assert.Equal(Audio, (await pump.ReadAsync(Audio, firstGeneration).WaitAsync(Wait)).Sample!.StreamIndex);
+
+        Assert.Equal(TimeSpan.FromSeconds(8), await pump.SeekAsync(TimeSpan.FromSeconds(9)).WaitAsync(Wait));
+        for (int i = 0; i < 8; i++)
+            Assert.Equal(OtherAudio, (await pump.ReadAsync(Audio, pump.Generation).WaitAsync(Wait)).Sample!.StreamIndex);
+    }
+
+    [Fact]
+    public async Task Audio_only_swap_moves_the_seek_anchor_to_the_new_track()
+    {
+        var logs = new ConcurrentQueue<string>();
+        var reader = new TimelineReader(TwoAudioTracks(20, withVideo: false), videoStream: null);
+        using var pump = SeekablePump(reader, [Passthrough(Audio, 4)], log: logs.Enqueue);
+        pump.Start();
+        Assert.Equal(Audio, (await pump.ReadAsync(Audio).WaitAsync(Wait))!.StreamIndex);
+
+        pump.ReplaceAudioLaneOnNextSeek(Passthrough(OtherAudio, 4));
+        var actual = await pump.SeekAsync(TimeSpan.FromSeconds(7)).WaitAsync(Wait);
+
+        Assert.Equal(TimeSpan.FromSeconds(7), actual); // the first sample of the new track that doesn't end by the target
+        var sample = (await pump.ReadAsync(Audio).WaitAsync(Wait))!;
+        Assert.Equal((OtherAudio, actual), (sample.StreamIndex, sample.Timestamp));
+        Assert.DoesNotContain(logs, l => l.Contains("no start after seeking", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Replacing_the_audio_lane_is_refused_without_a_seek_a_single_audio_lane_or_for_video()
+    {
+        var packets = TwoAudioTracks(2);
+        using var cannotSeek = new PacketPump(new TimelineReader(packets, Video).TryRead, [VideoLane(4), Passthrough(Audio, 4)]);
+        Assert.Throws<NotSupportedException>(() => cannotSeek.ReplaceAudioLaneOnNextSeek(Passthrough(OtherAudio, 4)));
+
+        var reader = new TimelineReader(packets, Video);
+        using var twoAudio = SeekablePump(reader, [VideoLane(4), Passthrough(Audio, 4), Passthrough(OtherAudio, 4)]);
+        Assert.Throws<InvalidOperationException>(() => twoAudio.ReplaceAudioLaneOnNextSeek(Passthrough(3, 4)));
+
+        using var pump = SeekablePump(new TimelineReader(packets, Video), [VideoLane(4), Passthrough(Audio, 4)]);
+        Assert.Throws<ArgumentException>(() => pump.ReplaceAudioLaneOnNextSeek(VideoLane(4)));
+        Assert.Throws<ArgumentException>(() => pump.ReplaceAudioLaneOnNextSeek(Passthrough(Video, 4))); // the video lane's stream
+        pump.ReplaceAudioLaneOnNextSeek(Passthrough(OtherAudio, 4));
+        pump.ReplaceAudioLaneOnNextSeek(null); // drops it
+    }
+
+    private const int Subtitle = 3;
+
+    /// <summary>A sink lane (a text subtitle track): its packets go straight to <paramref name="sink"/>, never to a queue.</summary>
+    private static PumpStream SinkLane(int index, Action<DemuxPacket> sink) => new(index, 0, _ => []) { Sink = sink };
+
+    [Fact]
+    public async Task A_sink_lane_is_fed_on_the_pump_thread_and_never_queues_starves_or_holds_up_the_end()
+    {
+        var fed = new ConcurrentQueue<(TimeSpan Timestamp, string? Thread)>();
+        // Video fills up while audio holds a packet. An empty sink must not count as starving: the pump stops reading
+        // (backpressure) instead of overflowing the video queue for it.
+        var packets = new[] { Packet(Audio, 0), Packet(Subtitle, 1) }.Concat(Enumerable.Range(2, 50).Select(i => Packet(Video, i)));
+        var reader = new FakeReader(packets);
+        using var pump = new PacketPump(
+            reader.TryRead, [Passthrough(Video, 10), Passthrough(Audio, 10), SinkLane(Subtitle, p => fed.Enqueue((p.Timestamp, Thread.CurrentThread.Name)))]);
+        pump.Start();
+
+        Guard.WaitUntil(() => pump.IsIdle, "the pump waiting for room");
+        Assert.Equal(13, reader.Reads); // audio, the subtitle, 10 video queued, and the 11th video packet held
+        Assert.Equal([(TimeSpan.FromMilliseconds(1), "Marquee packet pump")], fed.ToArray());
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => pump.ReadAsync(Subtitle)); // not a lane anyone reads
+
+        for (int i = 2; i < 52; i++) Assert.Equal(TimeSpan.FromMilliseconds(i), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        Assert.Null(await pump.ReadAsync(Video).WaitAsync(Wait));
+        Assert.NotNull(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+    }
+
+    [Fact]
+    public async Task A_sink_that_throws_skips_that_packet_only()
+    {
+        var logs = new ConcurrentQueue<string>();
+        var fed = new ConcurrentQueue<TimeSpan>();
+        var reader = new FakeReader([Packet(Subtitle, 0), Packet(Video, 1), Packet(Subtitle, 2), Packet(Video, 3)]);
+        using var pump = new PacketPump(reader.TryRead, [Passthrough(Video, 10), SinkLane(Subtitle, p =>
+        {
+            if (p.Timestamp == TimeSpan.Zero) throw new InvalidOperationException("a broken subtitle decoder");
+            fed.Enqueue(p.Timestamp);
+        })], log: logs.Enqueue);
+        pump.Start();
+
+        Assert.Equal(TimeSpan.FromMilliseconds(1), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        Assert.Equal(TimeSpan.FromMilliseconds(3), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        Assert.Null(await pump.ReadAsync(Video).WaitAsync(Wait));
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+        Assert.Equal([TimeSpan.FromMilliseconds(2)], fed.ToArray());
+        Assert.Contains(logs, l => l.Contains("a broken subtitle decoder", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_pump_needs_a_lane_besides_its_sinks()
+    {
+        var reader = new FakeReader([]);
+        Assert.Throws<ArgumentException>(() => new PacketPump(reader.TryRead, [SinkLane(Subtitle, _ => { })]));
+    }
+
+    [Fact]
+    public async Task A_sink_lane_stays_through_an_audio_lane_swap_and_is_fed_from_the_seek_on()
+    {
+        // Two audio tracks plus a subtitle packet every second. A sink is not an audio lane: the swap still sees exactly one.
+        var packets = TwoAudioTracks(20);
+        for (int s = 19; s >= 0; s--)
+            // Right after that second's first packet (a video keyframe at even seconds), so a seek to it reads the subtitle too.
+            packets.Insert(packets.FindIndex(p => p.Timestamp == TimeSpan.FromSeconds(s)) + 1, Frame(Subtitle, s * 1000, 500, keyframe: true));
+        var reader = new TimelineReader(packets, Video);
+        var fed = new ConcurrentQueue<(TimeSpan Timestamp, int Generation)>();
+        PacketPump? self = null;
+        using var pump = new PacketPump(
+            reader.TryRead, [VideoLane(4), Passthrough(Audio, 4), SinkLane(Subtitle, p => fed.Enqueue((p.Timestamp, self!.Generation)))],
+            seek: reader.Seek, interrupt: reader.Interrupt, clearInterrupt: reader.ClearInterrupt);
+        self = pump;
+        Assert.Throws<ArgumentException>(() => pump.ReplaceAudioLaneOnNextSeek(Passthrough(Subtitle, 4))); // the sink's stream
+        pump.ReplaceAudioLaneOnNextSeek(Passthrough(OtherAudio, 4));
+        pump.Start();
+
+        var actual = await pump.SeekAsync(TimeSpan.FromSeconds(9)).WaitAsync(Wait);
+        Assert.Equal(TimeSpan.FromSeconds(8), actual);
+        for (int i = 0; i < 12; i++) Assert.Equal(OtherAudio, (await pump.ReadAsync(Audio).WaitAsync(Wait))!.StreamIndex);
+        Guard.WaitUntil(() => fed.Any(f => f.Generation == 1 && f.Timestamp == TimeSpan.FromSeconds(9)), "the subtitle at 9 s after the seek");
+        // From the seek on, the sink is fed in file order from where the demuxer landed.
+        var after = fed.Where(f => f.Timestamp >= actual && f.Generation == 1).Select(f => f.Timestamp).ToArray();
+        Assert.Equal(TimeSpan.FromSeconds(8), after[0]);
+    }
 }

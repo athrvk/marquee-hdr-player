@@ -35,6 +35,7 @@ The list feeds the M2 plan, starting with the "First" items.
 - **hvcC header:** it's copied wholesale (SEI arrays included) as the keyframe prefix. Filter it to VPS/SPS/PPS.
 - **AV1:** no av1C sequence header and no fixture. Unverified.
 - **Undecodable default audio:** the audio is dropped instead of trying the next audio track. M3 ranking should fall through.
+  **Done in M3:** an undecodable track falls through to the next ranked playable one.
 - **ADTS detection:** uses the "empty extradata" heuristic. Sniff the 0xFFF sync word instead.
 - **No PCM drain at end of stream:** decoder-delay codecs lose their last frame.
 - **Format whitelist:** limits the containers Marquee opens. Extend it deliberately.
@@ -54,4 +55,5 @@ The list feeds the M2 plan, starting with the "First" items.
 - ReadAheadSource: the stale-generation path, Length = -1, and the sleep-based negative checks.
 - `ParseHvcC`/`ParseAvcC` on malformed input.
 - A DV keyframe test (prefix plus RPU), and the guarded stored-pair fallback in `HdrSession`.
-- Hearing- and visual-impaired dispositions and commentary detected from the title (M3 ranking).
+- Hearing- and visual-impaired dispositions and commentary detected from the title (M3 ranking). **Done in M3**, with the negated
+  forms ("Non-Forced", "Non-SDH", "Non-AD") left unflagged.

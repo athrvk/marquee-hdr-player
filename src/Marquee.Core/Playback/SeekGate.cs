@@ -26,7 +26,7 @@ internal sealed class SeekGate
     /// <summary>Held samples are released at the target if the anchor has not shown up this far past it.</summary>
     public static readonly TimeSpan AnchorWait = PacketPump.LaneEndAfter;
 
-    private readonly PumpStream _anchor;
+    private PumpStream _anchor;
     private readonly Action<string> _log;
     private readonly List<(PumpStream Stream, PumpSample Sample)> _held = [];
     private readonly Dictionary<int, (TimeSpan Timestamp, int Size)> _lastHanded = [];
@@ -45,6 +45,19 @@ internal sealed class SeekGate
 
     /// <summary>The target of the latest seek (zero before any).</summary>
     public TimeSpan Target => _target;
+
+    /// <summary>
+    /// An audio-lane swap (see <see cref="PacketPump.ReplaceAudioLaneOnNextSeek"/>): <paramref name="replacement"/> takes
+    /// <paramref name="old"/>'s place, also as the anchor of a file without video, and nothing of the old stream is held
+    /// or remembered any more. The seek the swap is bound to then calls <see cref="Begin"/>.
+    /// </summary>
+    public void Replace(PumpStream old, PumpStream replacement)
+    {
+        if (_anchor == old) _anchor = replacement;
+        _held.RemoveAll(h => h.Stream == old);
+        _lastHanded.Remove(old.Index);
+        _skipThrough.Remove(old.Index);
+    }
 
     /// <summary>A demuxer seek to <paramref name="target"/> succeeded: a new generation starts.</summary>
     public void Begin(TimeSpan target)

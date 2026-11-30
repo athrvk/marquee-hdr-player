@@ -20,11 +20,12 @@ public class MarqueeSourceTests
         bool Opened, bool Ended, string? Failure, TimeSpan EndPosition, TimeSpan Elapsed,
         int VideoSamples, int AudioSamples, int VideoFrames, IReadOnlyList<string> Logs,
         TimeSpan? PausedPosition = null, TimeSpan? PausedServedEnd = null, TimeSpan? ResumedPosition = null,
-        TimeSpan? AudioServedEnd = null, int? FramesAtLastVideoServed = null, int? FramesAtEnd = null)
+        TimeSpan? AudioServedEnd = null, int? FramesAtLastVideoServed = null, int? FramesAtEnd = null,
+        TimeSpan ServedEnd = default)
     {
         // Elapsed is diagnostics only: real-time pacing is an owner acceptance check, never asserted here.
         public override string ToString() =>
-            $"opened={Opened} ended={Ended} failure={Failure ?? "none"} position={EndPosition} elapsed={Elapsed} " +
+            $"opened={Opened} ended={Ended} failure={Failure ?? "none"} position={EndPosition} served to={ServedEnd} elapsed={Elapsed} " +
             $"video samples={VideoSamples} audio samples={AudioSamples} frames presented={VideoFrames} " +
             $"paused at={PausedPosition} (served to {PausedServedEnd}) resumed at={ResumedPosition} audio served to={AudioServedEnd} " +
             $"frames at the last video sample served={FramesAtLastVideoServed} at the end={FramesAtEnd} " +
@@ -125,7 +126,8 @@ public class MarqueeSourceTests
                 resumedAt,
                 Interlocked.Read(ref audioEndTicks) is var a and >= 0 ? TimeSpan.FromTicks(a) : null,
                 Volatile.Read(ref framesAtLastVideo) is var l and >= 0 ? l : null,
-                Volatile.Read(ref framesAtEnd) is var e and >= 0 ? e : null);
+                Volatile.Read(ref framesAtEnd) is var e and >= 0 ? e : null,
+                TimeSpan.FromTicks(Interlocked.Read(ref servedEndTicks)));
         }
         finally
         {
@@ -157,9 +159,12 @@ public class MarqueeSourceTests
         Assert.True(result.Failure is null, $"MediaFailed: {result}");
         Assert.True(result.Opened, $"MediaOpened never fired: {result}");
         Assert.True(result.Ended, $"MediaEnded did not fire: {result}");
-        // Both ways: a timeline that is not 0-based (the streams' raw timestamps) would end late.
+        // Both ways. A late end: a timeline that is not 0-based (the streams' raw timestamps) would serve samples past
+        // the clip's length, so that is bounded on the served samples (content), not on the player's clock, which at
+        // MediaEnded is wall-clock dependent. An early end: the position can only be larger when read late, so the lower
+        // bound on the position cannot fail because the machine is slow.
         Assert.True(result.EndPosition >= clip - TimeSpan.FromSeconds(0.5), $"ended early: {result}");
-        Assert.True(result.EndPosition <= clip + TimeSpan.FromSeconds(0.5), $"ended past the clip's length: {result}");
+        Assert.True(result.ServedEnd <= clip + TimeSpan.FromSeconds(0.5), $"samples served past the clip's length: {result}");
         if (source.Video is not null)
         {
             Assert.True(result.VideoSamples >= frames - 12, $"video was not consumed ({frames} frames): {result}");

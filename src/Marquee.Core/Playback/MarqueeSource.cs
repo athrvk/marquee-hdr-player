@@ -2,7 +2,10 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using Marquee.Core.Audio;
 using Marquee.Core.Demux;
 using Marquee.Core.IO;
+using Marquee.Core.Subtitles;
+using Marquee.Core.Tracks;
 using Marquee.Core.Video;
+using AudioTrack = Marquee.Core.Tracks.AudioTrack;
 using Windows.Media.Core;
 using Windows.Media.MediaProperties;
 
@@ -14,9 +17,21 @@ namespace Marquee.Core.Playback;
 /// compressed (with Dolby Vision tags when available); audio goes compressed or is decoded to PCM by FFmpeg,
 /// per <see cref="AudioRouter"/>.
 /// <para>
-/// M1 plays the first video stream and the default audio stream (else the first); every other stream is turned
-/// off in the demuxer. A source failure is logged and ends every stream, so playback ends (null samples) rather than
-/// hanging. A bad packet is logged and skipped.
+/// It plays the first video stream and one audio track: at open the best by <see cref="TrackRanking.RankAudio"/> among
+/// the playable ones (M3). Every playable audio track has its own descriptor (the one selected at open first), but the
+/// pump has one audio lane, the selected track's. Every text subtitle track is read too, through a pump sink lane (no queue,
+/// no back-pressure), and comes out as <see cref="SubtitleCueReady"/>; every other stream is turned off in the demuxer. A
+/// source failure is logged and ends every stream, so playback ends (null samples) rather than hanging. A bad packet is
+/// logged and skipped.
+/// </para>
+/// <para>
+/// Switching audio (M3 recipe (b), docs/superpowers/m3-spike.md): the app sets <c>AudioTracks.SelectedIndex</c> and Media
+/// Foundation drives the rest. Starting #1 is an ordinary seek on the current lane; SwitchStreamsRequested records the new
+/// track for the next seek (<see cref="SelectAudioForNextSeek"/>); Starting #2 is the seek that swaps the lane: the
+/// selection changes under <c>_serveGate</c> with that seek's generation bump, and the pump applies the swap on its thread
+/// inside the seek (<see cref="PacketPump.ReplaceAudioLaneOnNextSeek"/>). Both are ordinary seeks in every other way.
+/// <see cref="AudioSwitched"/> follows once the swapping seek has landed. A request on an audio descriptor that isn't the
+/// selected track's is answered with no sample (safe for a deselected descriptor, per the spike).
 /// </para>
 /// <para>
 /// Seeking (<c>Mss.CanSeek</c> when the byte source can seek and the duration is known): a Starting request with a
@@ -69,12 +84,69 @@ public sealed class MarqueeSource : IDisposable
     private readonly object _logGate = new();
     private Action<string>? _log;
 
+    /// <summary>
+    /// A playable audio track as <see cref="Open"/> prepared it: how it is routed and, for PCM, its decoder (created at
+    /// Open, then used and freed by the pump thread only).
+    /// </summary>
+    private sealed record AudioOption(
+        AudioTrack Track, StreamInfo Stream, AudioRoute Route, AudioEncodingProperties Properties, PcmDecoder? Pcm);
+
+    /// <summary>
+    /// A playable audio track with its descriptor and the pump stream it plays as when selected (its conversion, trim and
+    /// decode-time policy; the pump plays one at a time in its single audio lane).
+    /// </summary>
+    private sealed record AudioEntry(AudioOption Option, AudioStreamDescriptor Descriptor, PumpStream Lane, DtsPolicy Dts);
+
+    /// <summary>The selected audio track and its stream, swapped as one reference so the pair is never mixed.</summary>
+    private sealed record AudioSelection(AudioTrack Track, StreamInfo Stream);
+
+    /// <summary>What a descriptor stands for: the video stream, or an audio track (by stream index).</summary>
+    private readonly record struct DescribedStream(bool IsVideo, int StreamIndex);
+
+    // The live audio lane's track: written under _serveGate together with the generation bump of the seek that swaps it.
+    private AudioSelection? _selection;
+
+    // Every playable audio track, in descriptor order (ranked, the one selected at open first). Read-only after construction.
+    private readonly IReadOnlyList<AudioEntry> _audioEntries;
+    private readonly Dictionary<int, int> _audioDescriptorIndex = [];
+    private readonly Dictionary<int, AudioEntry> _audioByStream = [];
+
+    // The pump's audio lane is keyed by the stream it was created with, whatever it plays after a switch.
+    private readonly int _audioLaneKey = -1;
+
+    // Guarded by _serveGate: the track SwitchStreamsRequested recorded, for the next seek (Starting #2) to swap in.
+    private AudioEntry? _pendingSwitch;
+
+    // Pump thread only: the track the audio lane plays, whose decoder a seek flushes.
+    private AudioEntry? _pumpAudio;
+
+    private Action<AudioTrack>? _audioSwitched;
+    private Action<ReportedStart>? _seekReported;
+
+    // Text subtitles (M3): one decoder per text track, created at Open, then used (and freed) by the pump thread only.
+    private readonly IReadOnlyList<SubtitleDecoder> _subtitleDecoders;
+
+    // Serialises raising, replaying and subscribing to SubtitleCueReady; guards the two below and the handler.
+    private readonly object _cueGate = new();
+    private readonly HashSet<(int Stream, TimeSpan Start, string Text)> _cueKeys = [];
+    private readonly List<SubtitleCue> _cueHistory = [];
+    private Action<SubtitleCue>? _subtitleCueReady;
+    private Action<DecodedCue>? _subtitleCueDecoded;
+
+    // Keyed by the descriptor's Name, set uniquely at construction: a request's StreamDescriptor comes back through the
+    // WinRT projection and need not be the object that was added (the M3 spike matched descriptors by name too).
+    private readonly Dictionary<string, DescribedStream> _describedStreams = new(StringComparer.Ordinal);
+    private const string VideoDescriptorName = "video";
+
+    private static string AudioDescriptorName(int streamIndex) => $"audio {streamIndex}";
+
     private MarqueeSource(
-        IByteSource source, MediaDemuxer demuxer, StreamInfo? video, VideoPlan? plan,
-        StreamInfo? audio, AudioEncodingProperties? audioProperties, PcmDecoder? pcm, IReadOnlyList<string> openNotes,
+        IByteSource source, MediaDemuxer demuxer, StreamInfo? video, VideoPlan? plan, TrackCatalog tracks,
+        IReadOnlyList<AudioOption> audio, IReadOnlyList<SubtitleDecoder> subtitles, IReadOnlyList<string> openNotes,
         long overflowLimitBytes, long overflowCeilingBytes)
     {
         _source = source;
+        _subtitleDecoders = subtitles;
         if (source is ISourceHealth health)
         {
             _health = health;
@@ -82,12 +154,14 @@ public sealed class MarqueeSource : IDisposable
         }
         _openNotes = openNotes;
         Video = video;
-        Audio = audio;
-        StartPosition = FirstTimestamp(demuxer, video, audio);
+        Tracks = tracks;
+        var selected = audio.Count > 0 ? audio[0] : null;
+        _selection = selected is null ? null : new AudioSelection(selected.Track, selected.Stream);
+        StartPosition = FirstTimestamp(demuxer, video, selected?.Stream);
 
         var lanes = new List<PumpStream>();
         var descriptors = new List<IMediaStreamDescriptor>();
-        DtsPolicy? videoDts = null, audioDts = null;
+        DtsPolicy? videoDts = null;
         if (video is not null && plan is not null)
         {
             var dts = videoDts = new DtsPolicy(RaiseLog);
@@ -95,30 +169,45 @@ public sealed class MarqueeSource : IDisposable
             {
                 IsVideo = true,
             });
-            descriptors.Add(new VideoStreamDescriptor(plan.Properties));
+            descriptors.Add(new VideoStreamDescriptor(plan.Properties) { Name = VideoDescriptorName });
+            _describedStreams[VideoDescriptorName] = new DescribedStream(true, video.Index);
             var rate = plan.Properties.FrameRate;
             _frameDuration = rate.Numerator > 0 && rate.Denominator > 0
                 ? TimeSpan.FromTicks(TimeSpan.TicksPerSecond * rate.Denominator / rate.Numerator)
                 : TimeSpan.Zero;
         }
-        if (audio is not null && audioProperties is not null)
+        // One descriptor per playable track, in ranked order: Media Foundation selects the first-added audio descriptor
+        // at open (the M3 spike), and AudioTracks lists them in this order. Each track's pump stream is built now; the
+        // pump's one audio lane starts with the selected track's (a switch swaps it), so the seek gate, lane ending,
+        // overflow, EOF parking, idleness and starvation never see an idle lane.
+        var entries = new List<AudioEntry>();
+        foreach (var option in audio)
         {
-            var dts = audioDts = new DtsPolicy(RaiseLog);
-            Func<DemuxPacket, IEnumerable<PumpSample>> convert = pcm is null
-                ? p => [Compressed(p, p.Data, isKeyframe: true, dts)]
-                : p => pcm.Decode(p).Select(f => new PumpSample(f.Samples, f.Timestamp, null, f.Duration, true));
-            int channels = (int)audioProperties.ChannelCount, rate = (int)audioProperties.SampleRate;
-            lanes.Add(new PumpStream(audio.Index, AudioQueueCapacity, convert)
-            {
-                TrimStart = pcm is null ? null : (s, start) => TrimPcm(s, start, channels, rate),
-            });
-            descriptors.Add(new AudioStreamDescriptor(audioProperties));
+            var name = AudioDescriptorName(option.Stream.Index);
+            var descriptor = new AudioStreamDescriptor(option.Properties) { Name = name };
+            _audioDescriptorIndex[option.Stream.Index] = entries.Count;
+            _describedStreams[name] = new DescribedStream(false, option.Stream.Index);
+            var entry = new AudioEntry(option, descriptor, AudioLane(option, out var dts), dts);
+            _audioByStream[option.Stream.Index] = entry;
+            entries.Add(entry);
+            descriptors.Add(descriptor);
         }
+        _audioEntries = entries;
+        if (entries.Count > 0)
+        {
+            _pumpAudio = entries[0];
+            _audioLaneKey = entries[0].Lane.Index;
+            lanes.Add(entries[0].Lane);
+        }
+        // Every text subtitle track is read, whichever one is shown: each is a sink lane (no queue, no back-pressure, never
+        // starving), its packets decoded on the pump thread into cues.
+        foreach (var decoder in subtitles)
+            lanes.Add(new PumpStream(decoder.StreamIndex, 0, _ => []) { Sink = p => OnSubtitlePacket(decoder, p) });
 
         demuxer.SetActiveStreams(lanes.Select(l => l.Index).ToHashSet());
 
         _duration = demuxer.Duration;
-        _canSeek = source.CanSeek && _duration > TimeSpan.Zero;
+        _canSeek = CanSeekWith(source, demuxer);
         Mss = new MediaStreamSource(descriptors[0])
         {
             CanSeek = _canSeek,
@@ -128,15 +217,18 @@ public sealed class MarqueeSource : IDisposable
         for (int i = 1; i < descriptors.Count; i++) Mss.AddStreamDescriptor(descriptors[i]);
         Mss.Starting += OnStarting;
         Mss.SampleRequested += OnSampleRequested;
+        Mss.SwitchStreamsRequested += OnSwitchStreamsRequested;
         Mss.Closed += OnClosed;
 
-        // The pump thread is the demuxer's (and decoder's) only user from here on, so it frees them when it stops, and it
-        // runs the seek callback. A source that can't seek is never interrupted (it could never seek back after one).
+        // The pump thread is the demuxer's (and decoders') only user from here on, so it frees them when it stops, and it
+        // runs the seek callback and the lane swap. A source that can't seek is never interrupted (it could never seek back
+        // after one), and never switches.
         _pump = new PacketPump(
             demuxer.TryReadPacket, lanes, overflowLimitBytes, overflowCeilingBytes, log: RaiseLog,
             onExit: () =>
             {
-                pcm?.Dispose();
+                foreach (var entry in _audioEntries) entry.Option.Pcm?.Dispose();
+                foreach (var decoder in _subtitleDecoders) decoder.Dispose();
                 demuxer.Dispose();
             },
             onEnded: RaiseEnded,
@@ -144,13 +236,24 @@ public sealed class MarqueeSource : IDisposable
                 ? target =>
                 {
                     demuxer.Seek(target);
-                    pcm?.Flush();
+                    _pumpAudio?.Option.Pcm?.Flush(); // the track the lane plays now (after a swap, the new one)
+                    foreach (var decoder in _subtitleDecoders) decoder.Flush();
                     videoDts?.Reset();
-                    audioDts?.Reset();
+                    _pumpAudio?.Dts.Reset();
                 }
                 : null,
             interrupt: _canSeek ? source.InterruptRead : null,
-            clearInterrupt: _canSeek ? source.ClearInterrupt : null);
+            clearInterrupt: _canSeek ? source.ClearInterrupt : null,
+            laneReplaced: lane =>
+            {
+                // Inside the swapping seek, before its demuxer seek and decoder flush (PacketPump's class notes).
+                var entry = _audioByStream[lane.Index];
+                _pumpAudio = entry;
+                var active = new HashSet<int> { lane.Index };
+                if (video is not null) active.Add(video.Index);
+                foreach (var decoder in _subtitleDecoders) active.Add(decoder.StreamIndex); // the text subtitles stay on
+                demuxer.SetActiveStreams(active);
+            });
         _pump.Start();
     }
 
@@ -159,8 +262,32 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>The video stream being played, or null for an audio-only file.</summary>
     public StreamInfo? Video { get; }
 
-    /// <summary>The audio stream being played, or null for a video-only file.</summary>
-    public StreamInfo? Audio { get; }
+    /// <summary>
+    /// The audio stream being played (the selected track's), or null when no audio plays. A switch changes it at the seek
+    /// that swaps the lane (Starting #2), not when the selection is made.
+    /// </summary>
+    public StreamInfo? Audio => Volatile.Read(ref _selection)?.Stream;
+
+    /// <summary>The selected audio track (as <see cref="Audio"/>), or null when no audio plays. Safe to read from any thread.</summary>
+    public AudioTrack? SelectedAudio => Volatile.Read(ref _selection)?.Track;
+
+    /// <summary>
+    /// The file's tracks, with only the playable audio: tracks Windows takes compressed, or whose PCM decoder opened at
+    /// <see cref="Open"/>. A source that can't seek lists only the selected track (switching needs a seek). In stream
+    /// order. The text subtitle tracks are the catalog's whose decoder opened (all of them, normally); image tracks are only
+    /// counted.
+    /// </summary>
+    public TrackCatalog Tracks { get; }
+
+    /// <summary>
+    /// The audio track's position among the audio descriptors, which is its index in <c>MediaPlaybackItem.AudioTracks</c>
+    /// (they come in the order the descriptors were added; the track selected at open is 0). Throws <see cref="ArgumentException"/>
+    /// for a stream that has no audio descriptor (not audio, not playable, or not exposed).
+    /// </summary>
+    public int AudioDescriptorIndex(int streamIndex) =>
+        _audioDescriptorIndex.TryGetValue(streamIndex, out int i)
+            ? i
+            : throw new ArgumentException($"stream {streamIndex} is not a playable audio track of this source", nameof(streamIndex));
 
     /// <summary>
     /// Diagnostics: skipped packets, source failures, stalls, end of stream. Raised on the pump or a Media Foundation
@@ -250,6 +377,62 @@ public sealed class MarqueeSource : IDisposable
         remove { lock (_logGate) _starvationChanged -= value; }
     }
 
+    /// <summary>
+    /// Raised with the new track once an audio switch is in effect: after the seek that swapped the lane (Media
+    /// Foundation's Starting #2, see the class notes) reported its start and raised <see cref="SeekLanded"/>; if that
+    /// seek failed (<see cref="SeekFailed"/>), after that, since the lane was swapped all the same. Raised on a background
+    /// thread; handlers must be quick, and exceptions they throw are swallowed. While paused, Media Foundation holds the
+    /// switch until playback resumes, so this comes after <c>Play</c>.
+    /// </summary>
+    public event Action<AudioTrack>? AudioSwitched
+    {
+        add { lock (_logGate) _audioSwitched += value; }
+        remove { lock (_logGate) _audioSwitched -= value; }
+    }
+
+    /// <summary>
+    /// A text subtitle cue (M3), from any text subtitle track of <see cref="Tracks"/> (all of them are read, whichever one the
+    /// app shows): plain text, its start on Media Foundation's 0-based timeline, and its duration (one that came without a
+    /// duration gets <see cref="SubtitleCue.MaxOpenDuration"/>; the next cue on its track replaces it on screen). Each
+    /// (track, start, text) is raised once per playback: the cues read again after a seek back are dropped.
+    /// <para>
+    /// Raised on the pump thread as the demuxer reads ahead, so cues arrive before they are due. The pump starts reading at
+    /// <see cref="Open"/>, before anyone can subscribe, so the cues raised so far are replayed, in order, to each new subscriber
+    /// when it subscribes, on the subscribing thread. Delivery and replay are serialised: each handler gets each cue exactly
+    /// once and in order. Handlers must be quick and must not wait on another thread that may be subscribing (hand the cue to
+    /// the UI thread without waiting for it); an exception from a handler is logged and swallowed.
+    /// </para>
+    /// </summary>
+    public event Action<SubtitleCue>? SubtitleCueReady
+    {
+        add
+        {
+            if (value is null) return;
+            lock (_cueGate)
+            {
+                _subtitleCueReady += value;
+                foreach (var cue in _cueHistory) InvokeCue(value, cue);
+            }
+        }
+        remove
+        {
+            lock (_cueGate) _subtitleCueReady -= value;
+        }
+    }
+
+    /// <summary>
+    /// A cue as decoded (for the test seam), before de-duplication: the pump generation it was read in and whether it was
+    /// dropped as already raised.
+    /// </summary>
+    internal readonly record struct DecodedCue(SubtitleCue Cue, int Generation, bool Duplicate);
+
+    /// <summary>Test seam: called on the pump thread for each cue decoded, right after it was raised (or dropped as a duplicate).</summary>
+    internal Action<DecodedCue>? SubtitleCueDecoded
+    {
+        get => Volatile.Read(ref _subtitleCueDecoded);
+        set => Volatile.Write(ref _subtitleCueDecoded, value);
+    }
+
     /// <summary>True while at least one sample request is waiting on the pump.</summary>
     public bool IsStarved { get { lock (_starveGate) return _waiting > 0; } }
 
@@ -276,8 +459,9 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>Test hook: see <see cref="PacketPump.IsIdle"/>.</summary>
     internal bool IsPumpIdle => _pump.IsIdle;
 
-    /// <summary>Test hook: the samples the pump has queued for a played stream and not yet handed out.</summary>
-    internal int QueuedSamples(int streamIndex) => _pump.QueuedCount(streamIndex);
+    /// <summary>Test hook: the samples the pump has queued for a played stream (video, or the live audio track) and not yet handed out.</summary>
+    internal int QueuedSamples(int streamIndex) =>
+        _pump.QueuedCount(streamIndex != Video?.Index && streamIndex == Audio?.Index ? _audioLaneKey : streamIndex);
 
     /// <summary>Samples handed to Media Foundation so far (diagnostics and tests).</summary>
     internal int VideoSamplesServed => Volatile.Read(ref _videoSamplesServed);
@@ -291,9 +475,25 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>
     /// A sample as handed to Media Foundation (for the test seam): the streams' timestamps, and
     /// <paramref name="MediaTimestamp"/>, the time the Media Foundation sample itself carries (its 0-based timeline).
+    /// <paramref name="Stream"/> is the stream the sample was queued for, and <paramref name="Generation"/> the pump
+    /// generation it was queued in: tests tell samples before and after a seek apart by it, never by when the seam ran.
     /// </summary>
     internal readonly record struct ServedSample(
-        int Stream, TimeSpan Timestamp, TimeSpan? DecodeTimestamp, TimeSpan Duration, bool IsKeyframe, TimeSpan MediaTimestamp = default);
+        int Stream, TimeSpan Timestamp, TimeSpan? DecodeTimestamp, TimeSpan Duration, bool IsKeyframe, TimeSpan MediaTimestamp = default,
+        int Generation = 0);
+
+    /// <summary>
+    /// A seek's reported start (for the test seam): the actual start (in the streams' timestamps), the pump generation the
+    /// seek started, and the track it switched the audio lane to, or null for a seek without a switch.
+    /// </summary>
+    internal readonly record struct ReportedStart(TimeSpan Start, int Generation, AudioTrack? SwitchedTo);
+
+    /// <summary>Test seam: called with each seek's reported start, right after <see cref="StartReported"/>.</summary>
+    internal Action<ReportedStart>? SeekReported
+    {
+        get => Volatile.Read(ref _seekReported);
+        set => Volatile.Write(ref _seekReported, value);
+    }
 
     /// <summary>Test seam: called for each sample handed to Media Foundation (with the streams' timestamps), right after it is handed over.</summary>
     internal Action<ServedSample>? SampleServed
@@ -336,60 +536,99 @@ public sealed class MarqueeSource : IDisposable
         ArgumentNullException.ThrowIfNull(createPcmDecoder);
 
         MediaDemuxer? demuxer = null;
-        PcmDecoder? pcm = null;
+        var decoders = new List<PcmDecoder>();
+        var subtitleDecoders = new List<SubtitleDecoder>();
         try
         {
             demuxer = MediaDemuxer.Open(source);
             var streams = demuxer.Streams;
             var video = streams.FirstOrDefault(s => s.Kind == StreamKind.Video && !s.IsAttachedPicture);
-            var audio = streams.FirstOrDefault(s => s.Kind == StreamKind.Audio && s.IsDefault)
-                ?? streams.FirstOrDefault(s => s.Kind == StreamKind.Audio);
-            if (video is null && audio is null)
+            var catalog = TrackCatalog.From(streams, env.DolbyDecoderPresent);
+            if (video is null && catalog.Audio.Count == 0)
                 throw new UnsupportedMediaException("The file has no video or audio stream.");
 
             var plan = video is null ? null : VideoFormatBuilder.Build(video, env.DolbyVisionInstalled);
 
+            // Best first. Each PCM-routed track gets its decoder now (this thread, as before; the pump thread owns them
+            // from then on), and a track whose decoder can't open is left out. A source that can't seek can never switch,
+            // so it takes only the first playable track.
+            bool canSeek = CanSeekWith(source, demuxer);
             var notes = new List<string>();
-            AudioEncodingProperties? audioProperties = null;
-            if (audio is not null)
+            var playable = new List<AudioOption>();
+            (StreamInfo Stream, Exception Error)? topFailure = null;
+            foreach (var track in TrackRanking.RankAudio(catalog.Audio, env.PreferredLanguage))
             {
-                switch (AudioRouter.Decide(audio, env.DolbyDecoderPresent))
+                if (!canSeek && playable.Count > 0) break;
+                var stream = streams.First(s => s.Index == track.StreamIndex);
+                var route = AudioRouter.Decide(stream, env.DolbyDecoderPresent);
+                if (route is AudioRoute.Compressed compressed)
                 {
-                    case AudioRoute.Compressed compressed:
-                        audioProperties = compressed.Properties;
-                        break;
-                    default:
-                        try
-                        {
-                            pcm = createPcmDecoder(audio);
-                            audioProperties = pcm.OutputProperties;
-                        }
-                        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
-                        {
-                            if (video is null)
-                                throw new UnsupportedMediaException(
-                                    $"Audio codec '{audio.CodecName}' can't be decoded and there is no video: {ex.Message}");
-                            notes.Add($"audio stream {audio.Index} ({audio.CodecName}) can't be decoded, playing video only: {ex.Message}");
-                            audio = null; // not a lane, so SetActiveStreams discards it
-                        }
-                        break;
+                    playable.Add(new AudioOption(track, stream, route, compressed.Properties, null));
+                    continue;
+                }
+                try
+                {
+                    var pcm = createPcmDecoder(stream);
+                    decoders.Add(pcm);
+                    playable.Add(new AudioOption(track, stream, route, pcm.OutputProperties, pcm));
+                }
+                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+                {
+                    topFailure ??= (stream, ex);
+                    notes.Add($"audio stream {stream.Index} ({stream.CodecName}) can't be decoded, leaving it out: {ex.Message}");
                 }
             }
 
-            return new MarqueeSource(source, demuxer, video, plan, audio, audioProperties, pcm, notes, overflowLimitBytes, overflowCeilingBytes);
+            if (playable.Count == 0 && topFailure is { } failure)
+            {
+                if (video is null)
+                    throw new UnsupportedMediaException(
+                        $"Audio codec '{failure.Stream.CodecName}' can't be decoded and there is no video: {failure.Error.Message}");
+                notes.Add("no audio stream can be decoded, playing video only");
+            }
+
+            // Every text subtitle track gets its decoder now (this thread; the pump thread owns them from then on). A track
+            // whose decoder can't open is left out.
+            foreach (var track in catalog.Subtitles)
+            {
+                var stream = streams.First(s => s.Index == track.StreamIndex);
+                try
+                {
+                    subtitleDecoders.Add(new SubtitleDecoder(stream));
+                }
+                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+                {
+                    notes.Add($"subtitle stream {stream.Index} ({stream.CodecName}) can't be decoded, leaving it out: {ex.Message}");
+                }
+            }
+
+            var playableIndices = playable.Select(o => o.Stream.Index).ToHashSet();
+            var decodableSubtitles = subtitleDecoders.Select(d => d.StreamIndex).ToHashSet();
+            var tracks = catalog with
+            {
+                Audio = catalog.Audio.Where(a => playableIndices.Contains(a.StreamIndex)).ToList(),
+                Subtitles = catalog.Subtitles.Where(s => decodableSubtitles.Contains(s.StreamIndex)).ToList(),
+            };
+            return new MarqueeSource(
+                source, demuxer, video, plan, tracks, playable, subtitleDecoders, notes, overflowLimitBytes, overflowCeilingBytes);
         }
         catch
         {
-            pcm?.Dispose();
+            foreach (var pcm in decoders) pcm.Dispose();
+            foreach (var subtitle in subtitleDecoders) subtitle.Dispose();
             demuxer?.Dispose();
             source.Dispose();
             throw;
         }
     }
 
+    /// <summary>Seeking needs a source that can seek and a known duration (<c>Mss.CanSeek</c>); so does switching audio.</summary>
+    private static bool CanSeekWith(IByteSource source, MediaDemuxer demuxer) =>
+        source.CanSeek && demuxer.Duration > TimeSpan.Zero;
+
     /// <summary>
     /// Stops the pump, ends any pending sample request with a null sample, and disposes the source (which aborts a
-    /// blocked read). The pump thread then frees the demuxer and decoder; this waits briefly for it.
+    /// blocked read). The pump thread then frees the demuxer and decoders; this waits briefly for it.
     /// </summary>
     public void Dispose()
     {
@@ -445,6 +684,18 @@ public sealed class MarqueeSource : IDisposable
         }
     }
 
+    private void RaiseAudioSwitched(AudioTrack track)
+    {
+        Action<AudioTrack>? handlers;
+        lock (_logGate) handlers = _audioSwitched;
+        if (handlers is null) return;
+        foreach (Action<AudioTrack> handler in handlers.GetInvocationList())
+        {
+            try { handler(track); }
+            catch { /* a subscriber must not break the seek */ }
+        }
+    }
+
     private void AdjustWaiting(int delta)
     {
         lock (_starveGate)
@@ -475,6 +726,65 @@ public sealed class MarqueeSource : IDisposable
             try { handler(reason, detail); }
             catch { /* a subscriber must not break the pump thread */ }
         }
+    }
+
+    /// <summary>
+    /// A text subtitle track's sink (on the pump thread): decodes the packet and raises its cues, on the 0-based timeline (the
+    /// shift samples get). A cue without a duration gets <see cref="SubtitleCue.MaxOpenDuration"/> and is raised at once: held
+    /// for the next cue, it could be raised after its start. An exception from the decoder skips the packet (the pump logs it).
+    /// </summary>
+    private void OnSubtitlePacket(SubtitleDecoder decoder, DemuxPacket packet)
+    {
+        int generation = _pump.Generation; // the pump hands on only packets read in the current generation
+        foreach (var (start, duration, text) in decoder.Decode(packet))
+        {
+            RaiseCue(SubtitleCue.FromDecoded(decoder.StreamIndex, start - StartPosition, duration, text), generation);
+        }
+    }
+
+    /// <summary>Raises a cue once per (track, start, text), under the cue gate (see <see cref="SubtitleCueReady"/>).</summary>
+    private void RaiseCue(SubtitleCue cue, int generation)
+    {
+        bool duplicate;
+        lock (_cueGate)
+        {
+            duplicate = !_cueKeys.Add((cue.StreamIndex, cue.Start, cue.Text));
+            if (!duplicate)
+            {
+                _cueHistory.Add(cue);
+                if (_subtitleCueReady is { } handlers && Volatile.Read(ref _disposed) == 0)
+                    foreach (Action<SubtitleCue> handler in handlers.GetInvocationList()) InvokeCue(handler, cue);
+            }
+        }
+        Volatile.Read(ref _subtitleCueDecoded)?.Invoke(new DecodedCue(cue, generation, duplicate));
+    }
+
+    /// <summary>Calls one handler; its exception is logged and swallowed (it must not break the pump thread).</summary>
+    private void InvokeCue(Action<SubtitleCue> handler, SubtitleCue cue)
+    {
+        try
+        {
+            handler(cue);
+        }
+        catch (Exception ex)
+        {
+            RaiseLog($"a subtitle cue handler failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>A track's pump stream: compressed packets as they are, or PCM frames from its decoder (trimmed at a seek's start).</summary>
+    private PumpStream AudioLane(AudioOption option, out DtsPolicy dts)
+    {
+        var policy = dts = new DtsPolicy(RaiseLog); // per track: whether a stream has decode times is decided on its first packet
+        var pcm = option.Pcm;
+        Func<DemuxPacket, IEnumerable<PumpSample>> convert = pcm is null
+            ? p => [Compressed(p, p.Data, isKeyframe: true, policy)]
+            : p => pcm.Decode(p).Select(f => new PumpSample(f.Samples, f.Timestamp, null, f.Duration, true));
+        int channels = (int)option.Properties.ChannelCount, rate = (int)option.Properties.SampleRate;
+        return new PumpStream(option.Stream.Index, AudioQueueCapacity, convert)
+        {
+            TrimStart = pcm is null ? null : (s, start) => TrimPcm(s, start, channels, rate),
+        };
     }
 
     private static PumpSample Compressed(DemuxPacket p, byte[] data, bool isKeyframe, DtsPolicy dts) =>
@@ -573,6 +883,8 @@ public sealed class MarqueeSource : IDisposable
     /// seek to or past the end still shows something), seeks through the pump, reports the actual start and completes
     /// the deferral.</item>
     /// </list>
+    /// A seek after SwitchStreamsRequested (Starting #2 of a switch) also swaps the audio lane: the selection changes in the
+    /// same <c>_serveGate</c> section as the pump's generation bump, and the pump applies the swap inside the seek.
     /// </summary>
     private void OnStarting(MediaStreamSource sender, MediaStreamSourceStartingEventArgs args)
     {
@@ -588,9 +900,14 @@ public sealed class MarqueeSource : IDisposable
             if (first && (requested is null || requested.Value <= TimeSpan.Zero || !_canSeek))
             {
                 request.SetActualStartPosition(TimeSpan.Zero); // StartPosition, on Media Foundation's timeline
+                LogSwitchWaiting();
                 return;
             }
-            if (requested is not { } position) return; // a resume
+            if (requested is not { } position)
+            {
+                LogSwitchWaiting(); // a resume
+                return;
+            }
             if (!_canSeek) return;
 
             requestedSeek = position;
@@ -601,14 +918,24 @@ public sealed class MarqueeSource : IDisposable
             AdjustWaiting(+1);
             waiting = true;
             Task<TimeSpan> seek;
+            int generation;
+            AudioEntry? switching;
             lock (_serveGate)
             {
+                // A recorded switch is this seek's: the pump bound the staged lane to the generation SeekAsync starts, and the
+                // selection changes before that bump, so a request that sees the new generation sees the new track.
+                switching = _pendingSwitch;
+                _pendingSwitch = null;
+                if (switching is not null)
+                    Volatile.Write(ref _selection, new AudioSelection(switching.Option.Track, switching.Option.Stream));
                 // From the generation bump on nothing older is served, and the new generation waits for `reported`.
                 _startReportedTask = reported.Task;
                 seek = _pump.SeekAsync(target);
+                generation = _pump.Generation;
             }
             handedOff = true; // ReportStartAsync releases all three from here on
-            _ = ReportStartAsync(request, deferral, target, seek, reported);
+            CheckSelectedDescriptor(position, switching);
+            _ = ReportStartAsync(request, deferral, target, seek, reported, generation, switching?.Option.Track);
         }
         catch (Exception ex)
         {
@@ -635,7 +962,7 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>Waits for the pump's actual start and reports it; never throws (it runs unobserved).</summary>
     private async Task ReportStartAsync(
         MediaStreamSourceStartingRequest request, MediaStreamSourceStartingRequestDeferral deferral, TimeSpan target,
-        Task<TimeSpan> seek, TaskCompletionSource reported)
+        Task<TimeSpan> seek, TaskCompletionSource reported, int generation, AudioTrack? switchedTo)
     {
         bool landed = false;
         try
@@ -643,8 +970,11 @@ public sealed class MarqueeSource : IDisposable
             var actual = await seek.ConfigureAwait(false); // never faults (PacketPump.SeekAsync)
             var onTimeline = actual - StartPosition;
             request.SetActualStartPosition(onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
-            RaiseLog($"seek to {target}: starting at {actual}");
+            RaiseLog(switchedTo is null
+                ? $"seek to {target}: starting at {actual}"
+                : $"seek to {target}: starting at {actual}, switching audio to stream {switchedTo.StreamIndex}");
             Volatile.Read(ref _startReported)?.Invoke(actual);
+            Volatile.Read(ref _seekReported)?.Invoke(new ReportedStart(actual, generation, switchedTo));
             landed = true;
             RaiseSeekLanded(target - StartPosition, onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
         }
@@ -658,6 +988,92 @@ public sealed class MarqueeSource : IDisposable
             AdjustWaiting(-1);
             try { deferral.Complete(); } catch { /* the source was closed meanwhile */ }
             if (!landed) RaiseSeekFailed(target - StartPosition);
+            if (switchedTo is not null) RaiseAudioSwitched(switchedTo); // the lane was swapped either way
+        }
+    }
+
+    /// <summary>
+    /// Diagnostics: a start without a seek can't swap the lane, so a recorded switch waits for the next seek. Recipe (b)
+    /// never does this (Starting #2 carries a position), so a line here explains audio that didn't switch.
+    /// </summary>
+    private void LogSwitchWaiting()
+    {
+        if (Volatile.Read(ref _pendingSwitch) is { } pending)
+            RaiseLog($"a start without a seek: the switch to audio stream {pending.Option.Stream.Index} waits for the next seek");
+    }
+
+    /// <summary>
+    /// Diagnostics, the spike's second way to choose the lane: at a seek, the audio descriptor Media Foundation has selected
+    /// should be the track the lane plays from this seek on. A mismatch is logged and changes nothing (the recorded
+    /// switch is the one source of truth; see the class notes).
+    /// </summary>
+    private void CheckSelectedDescriptor(TimeSpan position, AudioEntry? switching)
+    {
+        try
+        {
+            var selected = _audioEntries.Where(e => e.Descriptor.IsSelected).ToList();
+            var plays = switching?.Option.Stream.Index ?? Audio?.Index;
+            if (selected.Count == 1 && selected[0].Option.Stream.Index == plays) return;
+            RaiseLog($"seek to {position}: Media Foundation has audio [{string.Join(", ", selected.Select(e => e.Descriptor.Name))}] " +
+                $"selected, the audio lane plays stream {plays}");
+        }
+        catch (Exception ex)
+        {
+            RaiseLog($"reading the selected audio descriptor failed: 0x{ex.HResult:X8} {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Records <paramref name="streamIndex"/>'s track as the audio lane's from the next seek on (the core of
+    /// SwitchStreamsRequested, recipe (b): Media Foundation's Starting #2 is that seek). A no-op for the track the next seek
+    /// will play anyway; selecting the live track again drops a switch not yet taken by a seek. Throws
+    /// <see cref="ArgumentException"/> for a stream that isn't a playable audio track of this source (unknown, not audio,
+    /// undecodable, or not exposed because the source can't seek).
+    /// </summary>
+    internal void SelectAudioForNextSeek(int streamIndex)
+    {
+        if (!_audioByStream.TryGetValue(streamIndex, out var entry))
+            throw new ArgumentException($"stream {streamIndex} is not a playable audio track of this source", nameof(streamIndex));
+        string? note = null;
+        lock (_serveGate)
+        {
+            var live = Volatile.Read(ref _selection) is { } s ? _audioByStream[s.Stream.Index] : null;
+            if (ReferenceEquals(_pendingSwitch ?? live, entry)) return;
+            if (ReferenceEquals(entry, live))
+            {
+                _pendingSwitch = null;
+                _pump.ReplaceAudioLaneOnNextSeek(null);
+                note = $"audio switch dropped: stream {streamIndex} plays already";
+            }
+            else
+            {
+                _pendingSwitch = entry;
+                _pump.ReplaceAudioLaneOnNextSeek(entry.Lane);
+                note = $"audio switch to stream {streamIndex} ({entry.Option.Stream.CodecName}, " +
+                    $"{(entry.Option.Pcm is null ? "compressed" : "PCM")}) recorded for the next seek";
+            }
+        }
+        RaiseLog(note);
+    }
+
+    /// <summary>
+    /// Media Foundation switches the selected audio descriptor (step 3 of recipe (b)): records the new track for the next
+    /// seek. Takes no deferral and never throws (an unexpected descriptor is logged).
+    /// </summary>
+    private void OnSwitchStreamsRequested(MediaStreamSource sender, MediaStreamSourceSwitchStreamsRequestedEventArgs args)
+    {
+        try
+        {
+            var request = args.Request;
+            var name = request.NewStreamDescriptor?.Name;
+            if (name is not null && _describedStreams.TryGetValue(name, out var described) && !described.IsVideo)
+                SelectAudioForNextSeek(described.StreamIndex);
+            else
+                RaiseLog($"a stream switch from '{request.OldStreamDescriptor?.Name}' to '{name}' was not an audio track of this source; ignored");
+        }
+        catch (Exception ex)
+        {
+            RaiseLog($"switching streams failed: {ex.GetType().Name} 0x{ex.HResult:X8} {ex.Message}");
         }
     }
 
@@ -677,7 +1093,14 @@ public sealed class MarqueeSource : IDisposable
     {
         MediaStreamSourceSampleRequest request;
         MediaStreamSourceSampleRequestDeferral deferral;
-        int generation = _pump.Generation; // the position this request is for: a seek moves the pump past it
+        int generation;
+        AudioSelection? live;
+        lock (_serveGate)
+        {
+            // The position this request is for (a seek moves the pump past it), and the track the audio lane plays in it.
+            generation = _pump.Generation;
+            live = _selection;
+        }
         try
         {
             request = args.Request;
@@ -688,7 +1111,7 @@ public sealed class MarqueeSource : IDisposable
             RaiseLog($"sample request failed: 0x{ex.HResult:X8} {ex.Message}");
             return;
         }
-        _ = ServeAsync(request, deferral, generation);
+        _ = ServeAsync(request, deferral, generation, live);
     }
 
     /// <summary>
@@ -696,18 +1119,20 @@ public sealed class MarqueeSource : IDisposable
     /// (<paramref name="generation"/> older than the pump's) is answered with no sample and takes none: Media Foundation
     /// has dropped it and asks again for the new position, and a sample handed to it (the keyframe the new position
     /// starts from) would be lost. A sample of a seek's generation waits until that seek's start has been reported.
+    /// Every audio descriptor reads the one audio lane, and only the descriptor of the track it plays in the request's
+    /// generation (<paramref name="live"/>) is served; a sample is served only to the stream it was queued for.
     /// </summary>
     private async Task ServeAsync(
-        MediaStreamSourceSampleRequest request, MediaStreamSourceSampleRequestDeferral deferral, int generation)
+        MediaStreamSourceSampleRequest request, MediaStreamSourceSampleRequestDeferral deferral, int generation, AudioSelection? live)
     {
         try
         {
-            bool isVideo = request.StreamDescriptor is VideoStreamDescriptor;
-            var stream = isVideo ? Video : Audio;
+            var stream = StreamFor(request.StreamDescriptor, live, out bool isVideo);
+            int lane = stream is null ? -1 : isVideo ? stream.Index : _audioLaneKey;
             bool answered = false, stale = false;
             while (stream is not null && !answered && !stale)
             {
-                var readTask = _pump.ReadAsync(stream.Index, generation);
+                var readTask = _pump.ReadAsync(lane, generation);
                 bool waiting = !readTask.IsCompleted; // a sample already queued is not starvation
                 if (waiting) AdjustWaiting(+1);
                 PumpRead read;
@@ -735,8 +1160,9 @@ public sealed class MarqueeSource : IDisposable
                     Task startReported;
                     lock (_serveGate)
                     {
-                        // The sample is of the request's generation; a seek since then makes both stale.
-                        if (sample.Generation != _pump.Generation)
+                        // The sample is of the request's generation; a seek since then makes both stale. (Of the request's
+                        // generation, the lane plays the request's stream, so the second check holds by construction.)
+                        if (sample.Generation != _pump.Generation || sample.StreamIndex != stream.Index)
                         {
                             stale = true;
                             break;
@@ -754,7 +1180,8 @@ public sealed class MarqueeSource : IDisposable
                 if (!answered) continue;
 
                 Volatile.Read(ref _sampleServed)?.Invoke(new ServedSample(
-                    stream.Index, sample.Timestamp, sample.DecodeTimestamp, sample.Duration, sample.IsKeyframe, mediaTime));
+                    sample.StreamIndex, sample.Timestamp, sample.DecodeTimestamp, sample.Duration, sample.IsKeyframe, mediaTime,
+                    sample.Generation));
                 if (isVideo) Interlocked.Increment(ref _videoSamplesServed);
                 else
                 {
@@ -774,6 +1201,33 @@ public sealed class MarqueeSource : IDisposable
         {
             try { deferral.Complete(); } catch { /* the source was closed meanwhile */ }
         }
+    }
+
+    /// <summary>
+    /// The stream a request's descriptor is served from, through the map built at construction: the video stream, or for
+    /// an audio descriptor its track while the one audio lane plays it (<paramref name="live"/>, the selection of the
+    /// request's generation). Null (the request is answered with no sample, which is safe for a deselected descriptor, per
+    /// the M3 spike) for a descriptor of another audio track (Media Foundation asks only the selected one, but an old
+    /// descriptor's request can come between the two Startings of a switch), or one this source never added; both are logged.
+    /// </summary>
+    private StreamInfo? StreamFor(IMediaStreamDescriptor descriptor, AudioSelection? live, out bool isVideo)
+    {
+        isVideo = false;
+        var name = descriptor.Name;
+        if (name is null || !_describedStreams.TryGetValue(name, out var described))
+        {
+            RaiseLog($"a sample request for an unknown stream descriptor '{name}' was answered with no sample");
+            return null;
+        }
+        if (described.IsVideo)
+        {
+            isVideo = true;
+            return Video;
+        }
+        if (live?.Stream.Index == described.StreamIndex) return live.Stream;
+        RaiseLog($"a sample request for audio stream {described.StreamIndex}, not the live audio lane (stream {live?.Stream.Index}), " +
+            "was answered with no sample");
+        return null;
     }
 
     /// <summary>A Media Foundation sample, on its timeline: the streams' timestamps minus <see cref="StartPosition"/>.</summary>
