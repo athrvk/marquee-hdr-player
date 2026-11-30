@@ -121,12 +121,26 @@ Written under `HKCU` only, by `Registration` (Core, behind an `IRegistryWriter` 
 | `Software\RegisteredApplications` | `Marquee` → `Software\Marquee\Capabilities` |
 | `Software\Microsoft\Windows\CurrentVersion\App Paths\Marquee.exe` | default = exe path, `Path` = exe folder (so other apps, such as a future Stremio integration, can find Marquee as they find VLC) |
 
-- **On every launch:** compare the stored exe path with the running one; write only when different or missing; after a write,
-  call `SHChangeNotify(SHCNE_ASSOCCHANGED)`. Never touches `.m3u`'s `UserChoice` or VLC's keys.
-- **`--register`:** the same, forced, then exits (no window). **`--unregister`:** first honours a pending HDR-restore record
-  (restores the display), then removes exactly the entries above, then exits.
+- **On every launch** (Release builds only, never in check modes or Debug builds): register only if Marquee's entries are
+  **missing or point to an exe that no longer exists**; never take over a valid registration from another copy *(my call;
+  builder check: a dev build or a second zip must not hijack Stremio's hand-off)*. After a write, call
+  `SHChangeNotify(SHCNE_ASSOCCHANGED)`. Never touches `.m3u`'s `UserChoice` or VLC's keys.
+- **`--register`:** takes over the entries for this exe whatever they point to, then exits (no window); the installer and a
+  user who moved their zip use it. **`--unregister`:** first honours a pending HDR-restore record (restores the display), then
+  removes the entries **only if they point to this exe**, then exits.
 - **Packaged builds (later):** `Registration` does nothing when the process has a package identity.
 - The list is data, so `.mkv` / `.mp4` later are one row each.
+
+### Launched with no source: the ready screen
+
+Today a launch without a source (the Start menu, right after install) shows the "No source given" error card. M5 replaces it
+with a **ready screen** *(my call; builder check)*: black, with "Marquee" and one line, "Play something in Stremio and it opens
+here", in the card's type at the top-left; the first-run card sits on top of it when setup isn't done. Done and Not now close
+the card and leave the ready screen; closing the window exits. The installer's last page offers "Launch Marquee" (unticked by
+default), which lands here.
+
+- A second launch **without** a source just brings the running Marquee to the front; it never replaces anything.
+- A ready (idle) Marquee that is handed a source takes the **first-open** path, auto-HDR preparation included, not the Retry path.
 
 ### First-run card
 
@@ -148,12 +162,17 @@ default** (read the `.m3u` `UserChoice` ProgId) and the owner hasn't dismissed i
 
 ### Single instance
 
-- A custom `Main` (`DISABLE_XAML_GENERATED_MAIN`) calls `AppInstance.FindOrRegisterForKey("Marquee")`. If another instance owns
+- A custom `Main` (`DISABLE_XAML_GENERATED_MAIN`) calls `AppInstance.FindOrRegisterForKey(key)`, where the key is "Marquee" for
+  Release builds and "Marquee-Dev" for Debug builds *(my call; builder check)*, so a dev build never swallows the installed
+  player's launches or the other way round. If another instance owns
   the key, it redirects its activation (`RedirectActivationToAsync`) and exits. Both `Launch` (command line) and `File`
   activations are handled, so a packaged build later needs no change.
-- The running instance receives the new source on the UI thread: it saves the resume point of the current item, then replaces
-  it through the M4 Retry path (new `MediaPipeline`, same player, same HDR session, re-evaluated if the new content's HDR-ness
-  differs). Check modes (`--overlay-check`, `--seek-test`, `--volume-check`) never redirect.
+- The running instance receives the new source on the UI thread. **Playing something:** it saves the resume point, then
+  replaces the item with a new `MediaPipeline` under the same player. **Idle (ready screen):** it takes the first-open path.
+- **HDR on replacement** *(my call; builder check)*: the new item gets the same rule as a fresh launch, so the display ends up
+  right for what is playing. HDR or DV content: switch HDR on if needed and wait for the display, as at launch (a brief black
+  between items is accepted). SDR content after an item this session switched HDR on for: restore the user's setting now (a new
+  `HdrSession` operation, crash-safe like the rest), not at close. Check modes (`--overlay-check`, `--seek-test`, `--volume-check`) never redirect.
 - `--register` / `--unregister` never redirect either; they run and exit.
 
 ### Knowing what's playing (title chain)
@@ -191,13 +210,19 @@ default** (read the `.m3u` `UserChoice` ProgId) and the owner hasn't dismissed i
 
 ### Resume
 
-- **Identity:** the file name from the title chain (or the URL when none) + the content length (byte source length).
+- **Identity:** file name + content length. The file name comes from the title chain's first two steps only, which are local and
+  fast: Stremio's `stats.json` (its own local server) or the URL's last segment. The `stats.json` request starts in parallel with
+  opening the container (which already reads over the network), so it adds no wait in practice *(my call; builder check)*.
+- **Applying it without a jump:** when the identity is known before the media opens, the item opens straight at the saved
+  point (the pending-start path Retry already uses), so there's no frame of 0:00. When `stats.json` is late (a stalled server),
+  playback starts at 0 and, if the identity arrives within the first 30 s, jumps once to the saved point with the notice line;
+  after that it doesn't. No URL-only fallback key, so the same file can't end up with two entries *(my call)*.
 - **Store:** `ResumeStore` (Core), a JSON file in `AppPaths`; entries carry the position, duration and last-played time; it keeps
   the 500 most recent *(my call)*.
 - **Saving:** on pause, on close, on replacement by a new launch, on reaching the end (clears the entry), and every 30 s while
   playing *(my call, so a crash loses at most 30 s)*; through `TimeProvider`.
-- **Resuming:** after MediaOpened, if saved position > 2 min and < 95 % of the duration → `SeekTo(saved)` through the coalescer,
-  and the notice line shows "Resumed from 0:42:10 · Home to start over" for 3 s.
+- **Rule:** resume only if the saved position is > 2 min and < 95 % of the duration; the notice line shows "Resumed from
+  0:42:10 · Home to start over" for 3 s.
 - **Home** jumps back to 0 (undo). It works until the first other seek or 60 s after the resume *(my call; the spec's 3 s line is
   too short to react to)*. **Open question 2.**
 
@@ -222,7 +247,11 @@ flowchart LR
 - Version from the tag (`v0.5.0` → assembly and file version `0.5.0.0`); the first M5 release is `v0.5.0` *(my call)*.
 - The zip holds the same publish folder; README's install section covers both, the SmartScreen warning ("More info → Run
   anyway") and Smart App Control.
-- The workflow runs the unit tests (needs the ffmpeg CLI on the runner) before packaging; a failing test fails the release.
+- **Tests in CI** *(my call; builder check)*: GitHub's hosted Windows runners have no HEVC/Dolby codec extensions and no audio
+  device, so the tests that play media through Media Foundation can't pass there. They get a `Category=Playback` trait; the
+  workflow runs every other test (with the ffmpeg CLI installed) and a failure stops the release. The full suite, playback tests
+  included, still runs locally with 0 skipped before every release tag (AGENTS.md unchanged; the release checklist says so). No
+  self-hosted runner on a public repo.
 
 ### Docs
 
