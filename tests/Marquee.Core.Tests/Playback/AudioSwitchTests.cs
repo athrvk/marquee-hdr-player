@@ -14,7 +14,7 @@ namespace Marquee.Core.Tests.Playback;
 
 /// <summary>
 /// Switching the audio track mid-film, end to end through <see cref="MarqueeSource"/> (M3 recipe (b),
-/// docs/superpowers/m3-spike.md): the test only sets <c>AudioTracks.SelectedIndex</c> on a real
+/// docs/design/m3-audio-switch-spike.md): the test only sets <c>AudioTracks.SelectedIndex</c> on a real
 /// <see cref="MediaPlaybackItem"/>; Media Foundation then sends Starting #1 (an ordinary seek on the old lane),
 /// SwitchStreamsRequested, and Starting #2 (the seek that swaps the single audio lane).
 /// <para>

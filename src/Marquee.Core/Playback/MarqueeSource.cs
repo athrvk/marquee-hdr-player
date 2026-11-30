@@ -25,7 +25,7 @@ namespace Marquee.Core.Playback;
 /// logged and skipped.
 /// </para>
 /// <para>
-/// Switching audio (M3 recipe (b), docs/superpowers/m3-spike.md): the app sets <c>AudioTracks.SelectedIndex</c> and Media
+/// Switching audio (M3 recipe (b), docs/design/m3-audio-switch-spike.md): the app sets <c>AudioTracks.SelectedIndex</c> and Media
 /// Foundation drives the rest. Starting #1 is an ordinary seek on the current lane; SwitchStreamsRequested records the new
 /// track for the next seek (<see cref="SelectAudioForNextSeek"/>); Starting #2 is the seek that swaps the lane: the
 /// selection changes under <c>_serveGate</c> with that seek's generation bump, and the pump applies the swap on its thread

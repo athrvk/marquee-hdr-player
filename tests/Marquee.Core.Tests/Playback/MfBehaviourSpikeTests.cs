@@ -14,7 +14,7 @@ using Xunit.Abstractions;
 namespace Marquee.Core.Tests.Playback;
 
 /// <summary>
-/// M3 spike (docs/superpowers/m3-spike.md): how Media Foundation switches audio tracks on a <see cref="MediaStreamSource"/>
+/// M3 spike (docs/design/m3-audio-switch-spike.md): how Media Foundation switches audio tracks on a <see cref="MediaStreamSource"/>
 /// with two audio descriptors, and how app-presented <see cref="TimedMetadataTrack"/> cues behave. A hand-built source
 /// serves preloaded packets of <see cref="SyntheticClips.ManyTracksMkv"/> (video + its two AAC tracks, which go to
 /// Windows compressed on every machine). Each test records a timeline (written to the test output) and asserts only
