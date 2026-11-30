@@ -18,7 +18,7 @@ monitor switches to Dolby Vision and Atmos keeps its objects. It never freezes w
 - **Picks tracks for you.** The audio in your Windows language, the best format (Atmos with objects first), and subtitles only when
   the audio isn't in your language. One key switches when it guesses wrong.
 - **Text subtitles:** SubRip, ASS/SSA (as plain text), WebVTT and MP4 timed text.
-- **A minimal screen.** Nothing but the picture while playing. Move the mouse for a thin bar. Pause for a small card. Finished and
+- **A minimal screen.** It opens full screen, with nothing but the picture while playing. Move the mouse for a thin bar. Pause for a small card. Finished and
   error cards have one clear way forward.
 
 ## Requirements
@@ -93,7 +93,6 @@ Milestones 1 to 4 are built: the engine, resilience and seeking, tracks and subt
 - Resume where you left off, with Home to undo it.
 - Registering as an `.m3u` app, and a first-run card that explains the two one-time steps.
 - Single instance: a new launch replaces what's playing.
-- Opening full screen (today the window opens at 1600×900; press F).
 - The one-time hint about Dolby's decoder when it's missing.
 
 ## Documentation
