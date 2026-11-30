@@ -1,0 +1,151 @@
+# Open items
+
+Known gaps and deferred work, collected from the milestone reviews (M1 to M4). None of them blocks normal playback. Each line is one
+item; the code names point into `src/` and `tests/`.
+
+## M5 scope (launch and identity)
+
+- Title, year, episode and synopsis on the cards, from the stream's file name and Cinemeta.
+- Resume where playback left off, with Home to undo the resume.
+- Register Marquee as an `.m3u` app, with a first-run card that explains the two one-time setup steps.
+- Single instance: a new launch replaces what's playing, and disposes the old `MediaSource` when it replaces the item.
+- A one-time hint when Dolby's "Dolby Digital Plus decoder for PC OEMs" package is missing.
+- Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
+
+## Engine
+
+### Seeking and the pump
+
+- `SeekGate`'s 10 s fallback can admit a non-keyframe first; add a per-generation "video keyframe seen" flag.
+- Starvation is counted on any lane: audio that ends early on a stream read at about 1x can show "Buffering…" over moving video for up to about 10 s.
+- A throw before the seek deferral raises neither `SeekLanded` nor `SeekFailed`, so the keys recover only through the 100 s timeout; the two raise sites also pass different positions.
+- If `_interrupt` throws in `PacketPump.SeekAsync` / `BeginSeek`, a start waiter is orphaned and `Wake`/`TakeWaiters` are skipped; wrap it in try/finally.
+- A failing resume or phantom seek ends the pump even when a newer user seek is already pending.
+- A failed seek during `Dispose` isn't logged.
+- The retarget refusal is logged on every refused call, which is noisy during a scrub storm.
+- If a Matroska file's first seek fails and no resume succeeds, retargets stay refused for the session (safe: the seeks queue).
+- Two clamp margins (0.5 s in the coalescer, 1 s in the source) mean the retarget's exact-match property holds only for `SeekTo` targets; `TryRetargetSeek(target, expectedGeneration)` is an option.
+- `OnRetargeted` after a later scrub is a no-op and leaves `InFlight` stale; the next scrub queues (safe).
+- Matroska files without Cues seek by FFmpeg's linear search, which is impractical over the network.
+- The read-ahead window is forward-only: every backward seek costs a reconnect and a re-download.
+- Pump queue caps count samples, not time: 400 TrueHD frames is only about 0.33 s.
+
+### Resilience
+
+- A short 206 with `bytes a-b/*` (unknown total length) is treated as end of file, which would end playback early on such a server.
+- A bogus forward demux timestamp can latch and end a lane under pressure; cap timestamp jumps.
+- The stall message says "8000 ms" when the give-up budget cut the stall short.
+- Every `HttpRequestException` is retried, DNS and TLS failures included.
+- A stall on a server that ignores Range requests is fatal; revisit.
+- The stall log repeats once per drained sample while a lane stays empty.
+
+### Containers, codecs and tracks
+
+- MPEG-TS: HEVC/H.264 with empty extradata fails at open; H.264 in TS has unit coverage only; the parameter-set prefix lands before the AUD.
+- The hvcC header is copied wholesale (SEI arrays included) as the keyframe prefix; filter it to VPS/SPS/PPS.
+- AV1 has no av1C sequence header handling and no fixture; unverified.
+- ADTS detection uses the "empty extradata" heuristic; sniff the 0xFFF sync word instead.
+- There is no PCM drain at end of stream, so decoder-delay codecs lose their last frame.
+- The format whitelist limits the containers Marquee opens; extend it deliberately.
+- TrueHD Atmos is detected only from the track title; consider "TrueHD and (profile 30 or title)" (unverified with FFmpeg 8).
+- Norwegian language codes don't match each other (`nb`, `no`, `nn`; `nob`, `nor`); add a macrolanguage alias table.
+- When only some tracks in a colliding group have titles, the whole group falls back to `#n` labels (undocumented and untested).
+
+### Subtitles
+
+- A forward seek into unread territory misses the cue that began before the landing keyframe (up to one line); a short subtitle-only read from before the keyframe would fix it.
+- Picture subtitles (PGS, VobSub) aren't supported yet; they are counted, not listed.
+- Styled ASS (positioning, signs, karaoke) is shown as plain text.
+- `DecodedCue.Generation` can be mislabelled because `OnSubtitlePacket` re-reads the pump generation; pass the generation `Feed` checked into the sink.
+- Cue replay holds the cue lock while it runs, `Dispose` waits for it, and it ignores `_disposed`.
+- After a seek, if Media Foundation re-enters cues out of order, a cue without a duration joins the next cue instead of being replaced (`CueRouter.Enter`).
+- A cue whose exit never arrives stays on screen until newer cues or a seek clear it (no path that loses an exit is known).
+- `--log` logs every cue on every track; log only the presented track.
+
+### Audio switching
+
+- A third Media Foundation Starting after `AudioSwitched` can be taken for a queued skip's landing, so two seeks can be in flight.
+- The in-flight landing timeout also ends a fresh switch hold (`SkipCoalescer.Clear` drops the switch).
+- `AudioSwitched` is raised even when the swap never ran (harmless: it ends the hold).
+- `PickAudio` is silent when `CanSwitchAudio` is false.
+
+### Tidy-ups
+
+- `MediaDemuxer.FormatName` and `LoadsIndexOnFirstSeek` could be internal; `AudioOption.Route` is never read.
+- Dead code: `AvioBridge.LastSeekError`, `AppLog.FilePath`, `LaunchArgs.Log`.
+- `VolumeCurve.Volume()` is unclamped (its callers clamp); `ScreenModel._userPaused` stays set until the next opening.
+- `AudioCycle` keeps an inert pending track on a one-track non-seekable source; `TrackCycle.NextSubtitle` has a nested ternary and `TrackCycle.cs` a redundant `using`.
+- `SkipCoalescer` has duplicated `Press` branches; `CueFeed` and the sink lane's dummy capacity want tidying.
+- `ClampToOrigin` belongs with the cue timing; `SubtitleOverlay.Show`'s doc says "any thread".
+
+## App
+
+- One subtitle-track failure (`new TimedMetadataTrack` or `ExternalTimedMetadataTracks.Add`) fails the whole playback; wrap each track in its own try/catch.
+- When a switch hold ends without the switch, the panel and the followed subtitle show the new audio track while the old one plays; on `AudioSwitchEnded`, reset to `SelectedAudio` and re-run the subtitle rule unless the pick is explicit.
+- Watch again can be swallowed while a skip is in flight or a paused audio switch is held at the end; release the coalescer on MediaEnded, or let Watch again cancel it.
+- `VolumeKeys` re-reads `MediaPlayer.Volume` each step, and 5 % cubed may read back as 0 and pin ↑; hold the shown percent instead.
+- The `A` notice shows before `PickAudio` and stays if the pick bails.
+- `SeekTo`'s catch-all release should wrap only the position set; its log misleads when the old seek lands between `Scrub` and `TryRetargetSeek`.
+- `PlayRetried` via `SeekTo` swallows a position-set exception, and `Play()` still runs.
+- Retry: `_seekTest` keeps the first pipeline's source; the old `MediaSource` is left for the GC instead of closed; a failed start seek never calls `StartLanded`; Space during a Retry's opening is overridden by `PlayRetried`.
+- The media source and playback item aren't disposed on close during open or at teardown, and the cue handlers are never detached (minor: the process exits).
+- A stale MediaFailed delivered after the new item's `_onPlayer` is set passes the gate (small window).
+- If a Retry's new media fails with the same line within one render, the window title and the log's `error card:` line aren't refreshed (cosmetic).
+- Bottom bar: a double-click on the line raises `ScrubCommit` twice (absorbed); `ResetLine` drops a drag without the cancel log; a hover highlight can stick when the bar fades under the pointer; the subtitle lift jumps while the bar fades.
+- Layout: the notice line sits at x 72 and the buffering line at x 48; in the overlay check the buffering line draws above the subtitle line.
+- Space before the player has a source (during the HDR wait) calls `Play()` on an empty player (harmless), and ignored presses log nothing.
+- Auto-HDR: the restore file's read-modify-write isn't locked across processes and its `.tmp` path is shared (single instance removes the race).
+- Auto-HDR: kept restore entries never expire, so a monitor that never returns is logged at every launch.
+- Auto-HDR: every window move queries the full display configuration (compare HMONITOR first and debounce), and the HDR switch runs on the UI thread (about a 1 s freeze).
+- Auto-HDR: the "set enabled" log doesn't confirm that the display mode actually became HDR.
+- Hardening: wrap `AppLog.Init` in a try; the `LaunchArgs` catch should also cover `UnauthorizedAccessException` and `NotSupportedException`; `AppLog.Write` should catch more than `IOException`.
+- Logs: starvation and buffering-line lines can come out in reverse order; "buffering line: hidden" is also logged on error; "queued" is logged for null skips.
+- "Playback failed" can flash before the clean source error.
+- `DispatcherQueue` use is inconsistent (the cached `_ui` versus the property).
+- Seek-test mode: buffering is true on every seek (low signal), one seek can count as both a pass and a stall, and `RaiseSeekLanded` has no disposed check.
+- Overlay-check mode: the timer starts before the first frame, and the overlays are hit-testable.
+- Tidy-ups: the panel (`PanelKey` re-renders, getter side effects, brushes, the glyph, the `MoveFocus` precondition); `CursorGrid` makes a cursor per show; `_tick.Start()` on every render; ruling numbers in comments; `StatusOverlay`'s name (it no longer draws).
+
+## Tests
+
+- `Decode_timestamps_are_monotonic_per_stream` failed once in a full run with no message captured; suspect the presented-frame count in `AssertPlayedToEnd`, capture the message if it recurs, and re-anchor that check in content.
+- One full run during a concurrent 4K Dolby Vision session had 5 real-pipeline playback tests trip their hang guard; re-run the suite during DV playback to confirm decoder contention.
+- `SeekTests` tags samples with an epoch counter; tag by `ServedSample.Generation` and the `SeekReported` generation instead.
+- The real-time MediaPlayer seek tests can race the clip end; use the end pin (`StallableSource.PinEnd` or `PinVideoAt`), before the last keyframe for Matroska.
+- Label tests (`PanelModelTests`, `TrackRankingTests`, `TrackSelectionTests`) assume an English UI culture without pinning `CurrentUICulture`.
+- Missing ranking tests: an untagged subtitle track, and a track that is both forced and default.
+- The selection-mismatch guard can pass vacuously; also assert that "reading the selected audio descriptor failed" is absent.
+- No pump test for a superseding seek or a phantom after an audio swap.
+- Idle decoder disposal is untested.
+- `Guard.ResultAsync` formats its message eagerly.
+- `QueuedSamples` after an audio switch reports the old lane.
+- The MF behaviour spike rig: `Rig.Dispose` swallows errors, its lambdas read `Position`, and it costs about a minute.
+- Subtitle fixtures: the default flags aren't asserted, and there are two ways to find the temp folder.
+- On machines without the Dolby decoder, the dual-environment tests never exercise the compressed audio route.
+- `CueRouterTests.An_exit_of_a_cue_that_is_not_current_leaves_the_text` has a name that predates the multi-cue router.
+- The throwing-handler subtitle test covers the replay path only.
+- The open-ended cue flag is tested at `SubtitleCue.FromDecoded` only, not the source's decode path or the app's `:open` id suffix.
+- The SwitchStreams deferral is documented as "taken or not", but "take none" is untested.
+- `ScreenModel`: `Changed` raised outside the lock isn't proven by a test; no tests for a second pending player error, or a source error replacing a shown player error.
+- `CardModel.Remaining`'s clamp is untested.
+- `Retry_start_captured_before_the_skips_release_is_the_seek_in_flight` has a misleading name.
+- The resume test throws `IOException("503")`, a read error that is sticky in production; its message should name the FFmpeg seek-failure case.
+- Retarget tests: a tautological `Assert.False(hold.Released)`, a weak starvation check, the end-to-end read-ahead precondition, and no source-level refusal test for an audio switch's seeks.
+- Coalescer gaps: `Scrub`'s expiry branch, `OnLanded` leaving a different queued target, and a vacuous red step for the unknown duration.
+- `StallableSource.Gate`'s wait has no hang guard (every test releases it), and its long doc line wants wrapping.
+- A seek during a stall while the source is already Retrying isn't covered (the existing test seeks while it is still Streaming).
+- Interrupting Matroska's first deferred Cues read may lose the index; it is contained by the retarget refusal, but the loss itself is untested.
+- No playback-level test of the soft overflow budget (unit tests only).
+- Coverage to add: `ReadAheadSource`'s stale-generation path and `Length = -1`; `ParseHvcC` / `ParseAvcC` on malformed input; a DV keyframe test (prefix plus RPU); the guarded stored-pair fallback in `HdrSession`.
+
+## Docs
+
+- Confirm that the Flaticon free licence's redistribution terms allow the app icon file in a public repository.
+- The M3 audio-switch spike notes overstate the evidence: "Both Startings carry the same P (asserted)" is really the same reported start, and likewise for the order of the two Startings.
+- Narrow the `SeekFailed` doc to match the throw-before-deferral case above.
+
+## Owner acceptance
+
+- The full-screen toggle hitch (under investigation).
+- A stall while paused, never run in M2 because there was no pause key yet.
+- Not yet run: a PGS-only file, a file with 20+ subtitle tracks, `--overlay-check` with the panel open, and a non-seekable source.
