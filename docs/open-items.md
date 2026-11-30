@@ -1,6 +1,6 @@
 # Open items
 
-Known gaps and deferred work, collected from the milestone reviews (M1 to M4). None of them blocks normal playback. Each line is one
+Known gaps and deferred work, collected from the milestone reviews (M1 to M4). None of them blocked a milestone. Each line is one
 item; the code names point into `src/` and `tests/`.
 
 ## M5 scope (launch and identity)
