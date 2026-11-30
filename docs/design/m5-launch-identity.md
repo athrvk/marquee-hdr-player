@@ -119,7 +119,8 @@ Written under `HKCU` only, by `Registration` (Core, behind an `IRegistryWriter` 
 | `Software\Classes\.m3u\OpenWithProgids`, `.m3u8\OpenWithProgids` | `Marquee.m3u` (empty value) |
 | `Software\Marquee\Capabilities` | `ApplicationName`, `ApplicationDescription` ("Dolby Vision, Atmos and HDR player"), `FileAssociations\.m3u`, `.m3u8` → `Marquee.m3u` |
 | `Software\RegisteredApplications` | `Marquee` → `Software\Marquee\Capabilities` |
-| `Software\Microsoft\Windows\CurrentVersion\App Paths\Marquee.exe` | default = exe path, `Path` = exe folder (so other apps, such as a future Stremio integration, can find Marquee as they find VLC) |
+| `Software\Microsoft\Windows\CurrentVersion\App Paths\Marquee.exe` | default = the full exe path as `REG_SZ` (no `%VAR%`), `Path` = exe folder (so other apps, such as a future Stremio integration, can find Marquee as they find VLC) |
+| `Software\Classes\Applications\Marquee.exe\shell\open\command` | `"<exe>" "%1"` (the second place Stremio's shell looks, and it helps "Open with") |
 
 - **On every launch** (Release builds only, never in check modes or Debug builds): register only if Marquee's entries are
   **missing or point to an exe that no longer exists**; never take over a valid registration from another copy *(my call;
@@ -130,6 +131,12 @@ Written under `HKCU` only, by `Registration` (Core, behind an `IRegistryWriter` 
   removes the entries **only if they point to this exe**, then exits.
 - **Packaged builds (later):** `Registration` does nothing when the process has a package identity.
 - The list is data, so `.mkv` / `.mp4` later are one row each.
+- **Public contract** *(from the Stremio integration draft, `.superpowers/stremio-integration/`)*: the exe name `Marquee.exe` and
+  the command line `Marquee.exe -- <http(s) url>` never change meaning. `LaunchArgs` treats everything after `--` as the source
+  (today `-- --log <url>` still turns logging on); unit tests cover it. A URL with `&`, `%` and a long query reaches the running
+  instance unchanged.
+- **Streams Marquee can't play** (HLS, DASH): the error card says "This stream type isn't supported yet" instead of a generic
+  failure, since a native Stremio option would send every stream to Marquee.
 
 ### Launched with no source: the ready screen
 
