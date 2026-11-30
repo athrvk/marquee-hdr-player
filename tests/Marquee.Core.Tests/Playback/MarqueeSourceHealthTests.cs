@@ -69,6 +69,8 @@ public class MarqueeSourceHealthTests
         var handler = new FakeHttpHandler(bytes) { PauseAt = bytes.Length / 10 };
         var rig = NetworkRig.Open(handler, await PlaybackEnvironment.DetectAsync());
         using var source = rig.Source;
+        // Before the player starts: from here, starvation can only come from the stall draining playback.
+        rig.WaitUntilDrainedToThePause();
         var states = new ConcurrentQueue<SourceState>();
         source.SourceStateChanged += states.Enqueue;
         bool starvedWhileRetrying = false;

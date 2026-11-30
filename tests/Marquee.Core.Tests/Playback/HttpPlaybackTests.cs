@@ -77,6 +77,8 @@ public class HttpPlaybackTests
         var handler = new FakeHttpHandler(bytes) { PauseAt = bytes.Length / 10 };
         var rig = NetworkRig.Open(handler, await PlaybackEnvironment.DetectAsync());
         using var source = rig.Source;
+        // Before the player starts: from here, starvation can only come from the stall draining playback.
+        rig.WaitUntilDrainedToThePause();
         var events = RecordStarvation(source, handler);
 
         var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: async _ =>

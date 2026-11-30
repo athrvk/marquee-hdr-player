@@ -469,6 +469,8 @@ public class SeekTests
         var rig = NetworkRig.Open(handler, await PlaybackEnvironment.DetectAsync());
         using var source = rig.Source;
         Assert.True(source.Mss.CanSeek);
+        // Before the player starts: from here, a waiting request can only be answered by the release or the seek.
+        rig.WaitUntilDrainedToThePause();
         var servedLog = new ConcurrentQueue<string>();
         source.SampleServed = s => servedLog.Enqueue($"{s.Stream}:{s.Timestamp.TotalSeconds:0.###}{(s.IsKeyframe ? "K" : "")}");
         // For each start report and landing: whether the server had been released by then.
