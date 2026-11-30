@@ -67,7 +67,7 @@ The rule of thumb: **every decision lives in Core and is unit-tested**; the app 
 | `src/Marquee.Core/Native` | `FFmpegRuntime`: loads the FFmpeg 8 DLLs and refuses a non-LGPL build |
 | `src/Marquee.App` | The window, the views, `MediaPipeline`, and the check modes (`OverlayCheck`, `SeekTest`, `VolumeCheck`) |
 | `tests/Marquee.Core.Tests` | xUnit tests; `Fixtures/SyntheticClips.cs` makes the test media with the ffmpeg CLI |
-| `dv-spike/` | The original proof of concept. [FINDINGS.md](../dv-spike/FINDINGS.md) is the normative DV and Atmos recipe |
+| `docs/` | This document, the [designs](design/), the normative [DV and Atmos recipe](dolby-vision-and-atmos.md), [research](research/), [acceptance results](acceptance/) and [open items](open-items.md) |
 
 ## 2. One sample's journey
 

@@ -24,7 +24,7 @@ The look follows Apple TV's player: nothing on screen but the picture until you 
 Marquee picks the audio track, subtitles, picture mode and output by itself. Settings may come later, and only where a convention
 proves wrong.
 
-`dv-spike/` proved the hard parts. [Dolby Vision and Atmos: findings](../dolby-vision-and-atmos.md) is the **normative recipe** for Dolby Vision
+The Dolby Vision spike proved the hard parts. [Dolby Vision and Atmos: findings](../dolby-vision-and-atmos.md) is the **normative recipe** for Dolby Vision
 and Atmos. Follow it exactly.
 
 ## Goals
@@ -316,7 +316,9 @@ facts are known. *(Builder-check answer.)*
 - **No personal info, local user paths, stream URLs, infohashes or real release names** in code, tests, docs or commit messages.
 - **No torrent search, download or source tooling.** From Stremio's local server, only `stats.json` `streamName` may be read.
 - **Ask before installing** SDKs, tools or Store apps on the owner's machine. NuGet package references in the project are fine.
-- `dv-spike/` is a reference, not a base. The player lives in its own project, and the spike stays as it is.
+- The Dolby Vision spike was a reference, not a base. The player lives in its own project. *Decision (2026-12-01, owner):* once
+  `Marquee.Core` had replaced it, the spike's code was removed from the tree; its findings live on in
+  [dolby-vision-and-atmos.md](../dolby-vision-and-atmos.md), and its last state is kept at the git tag `dv-spike-final`.
 
 ## Left to the builder
 
