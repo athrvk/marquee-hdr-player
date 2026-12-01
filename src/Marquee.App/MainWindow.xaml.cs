@@ -67,8 +67,15 @@ public sealed partial class MainWindow : Window
     readonly AudioCycle _audioCycle = new();
     readonly SkipCoalescer _skips = new(TimeProvider.System, msg => AppLog.Warn($"skip: {msg}"));
     readonly Microsoft.UI.Dispatching.DispatcherQueue _ui;
+    /// <summary>The display auto-HDR last prepared; read and written only by the HDR work (<see cref="OnHdrWorker"/>).</summary>
     DisplayTarget? _hdrTarget;
     bool? _contentIsHdr;
+    /// <summary>The window's monitor when auto-HDR last looked (UI thread): a move within it never queries the displays.</summary>
+    IntPtr _hdrMonitor;
+    /// <summary>The tail of the HDR work, in order on the thread pool (set on the UI thread only).</summary>
+    Task _hdrWork = Task.CompletedTask;
+    /// <summary>The one-time Dolby decoder hint was shown, or is known to be shown on this install (UI thread).</summary>
+    bool _dolbyHintDone;
     volatile bool _closed;
     // M5: the ready screen (made only for a launch without a source) and the first-run card over it or over playback;
     // whether Marquee was the .m3u default when last checked (the card's ✓ on step 2).
@@ -266,7 +273,12 @@ public sealed partial class MainWindow : Window
     internal void OnRedirected(LaunchArgs? args)
     {
         AppLog.Info($"activation: redirected (source given: {(args?.Source is null ? "no" : "yes")})");
-        if (_closed) return;
+        if (_closed)
+        {
+            // Posted just before the close began, run after its teardown: a new Marquee opens it (design M6 "Hardening").
+            SingleInstance.KeepWhileClosing(args);
+            return;
+        }
         // Win32, so a minimized window comes back whatever its presenter (it starts full screen).
         if (IsIconic(_hwnd)) ShowWindow(_hwnd, SW_RESTORE);
         Activate();
@@ -779,6 +791,11 @@ public sealed partial class MainWindow : Window
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
 
     /// <summary>The title bar and taskbar icon, from the copy next to the exe (the exe's own icon is set at build time).</summary>
     void SetWindowIcon()
@@ -2046,6 +2063,32 @@ public sealed partial class MainWindow : Window
         Resumed(start);
     }
 
+    /// <summary>
+    /// An item's playback started (UI thread): when its chosen audio is E-AC-3 Atmos playing as PCM (Dolby's decoder is
+    /// missing), the notice says how to get the objects, once per install (design M6 "Hardening"). Never in a check mode.
+    /// Another notice on screen (a resume's "Resumed from") wins: the hint waits for a later item rather than replace it or
+    /// be replaced unseen. The flag is saved once shown; this process never shows it twice, even if the save failed.
+    /// </summary>
+    void ShowDolbyHintOnce()
+    {
+        if (_closed || _dolbyHintDone || _launch is not { IsCheckMode: false } || _env is not { } env) return;
+        if (!Notices.ShowsDolbyDecoderHint(_pipeline?.Selection.Audio, env.DolbyDecoderPresent, alreadyShown: false)) return;
+        if (_services.FirstRun.Load().DolbyHintShown)
+        {
+            _dolbyHintDone = true;
+            return;
+        }
+        if (_screen.State.Notice is not null)
+        {
+            AppLog.Info("dolby hint: another notice is showing, left for a later item");
+            return;
+        }
+        _dolbyHintDone = true;
+        _screen.ShowNotice(Notices.DolbyDecoderHint);
+        AppLog.Info("dolby hint: E-AC-3 Atmos plays as PCM (no Dolby decoder), hint shown");
+        if (!_services.FirstRun.SetDolbyHintShown()) AppLog.Warn("dolby hint: the shown flag was not saved (it may show again next launch)");
+    }
+
     /// <summary>The resume seek is set (UI thread): the Home window starts, and the 3 s notice shows.</summary>
     void Resumed(TimeSpan start)
     {
@@ -2270,26 +2313,57 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// The launch's auto-HDR rule for an item (UI thread): <see cref="HdrSession.PrepareFor"/> before its item is set; when
     /// it switched HDR on, or HDR content finds HDR already on, wait for the display (<paramref name="ticket"/>: a newer
-    /// launch ends the wait).
+    /// launch ends the wait). The display configuration calls and the switch run off the UI thread (<see cref="OnHdrWorker"/>),
+    /// so the window never freezes while Windows changes mode; the wait for the display stays here.
     /// </summary>
     async Task PrepareDisplayAsync(bool contentIsHdr, int ticket)
     {
         _contentIsHdr = contentIsHdr;
-        if (_display.TargetForWindow(_hwnd) is not { } t)
+        _hdrMonitor = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONEAREST);
+        // DisplayInformation is the UI thread's: read before the work goes to the worker.
+        var displayKind = CurrentColorKind();
+        int uiThread = Environment.CurrentManagedThreadId;
+        var wait = await OnHdrWorker(() =>
         {
-            AppLog.Warn($"hdr: no display target for the window, setting left alone (contentIsHdr={contentIsHdr})");
-            return;
-        }
-        _hdrTarget = t;
-        AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={_display.IsHdrEnabled(t)} " +
-            $"contentIsHdr={contentIsHdr} displayKind={CurrentColorKind()}");
-        var stableId = _display.StableId(t);
-        AppLog.Info($"hdr: stableId={stableId ?? "none"} resolvesBack={(stableId is null ? "n/a" : (_display.Resolve(stableId) == t).ToString())}");
-        var switched = _hdr.PrepareFor(t, contentIsHdr);
-        // Also when HDR is already on: a newer launch may have ended the previous item's wait before the display reported
-        // HDR (the switch was that item's, so PrepareFor now finds HDR on and returns false). In the steady state the wait
-        // returns at once, since the window's display already reports HDR.
-        if (switched || (contentIsHdr && _display.IsHdrEnabled(t))) await WaitForHdrAsync(ticket);
+            if (_display.TargetForWindow(_hwnd) is not { } t)
+            {
+                AppLog.Warn($"hdr: no display target for the window, setting left alone (contentIsHdr={contentIsHdr})");
+                return false;
+            }
+            _hdrTarget = t;
+            AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={_display.IsHdrEnabled(t)} " +
+                $"contentIsHdr={contentIsHdr} displayKind={displayKind} " +
+                $"(worker thread {Environment.CurrentManagedThreadId}, UI thread {uiThread})");
+            var stableId = _display.StableId(t);
+            AppLog.Info($"hdr: stableId={stableId ?? "none"} resolvesBack={(stableId is null ? "n/a" : (_display.Resolve(stableId) == t).ToString())}");
+            var switched = _hdr.PrepareFor(t, contentIsHdr);
+            // Also when HDR is already on: a newer launch may have ended the previous item's wait before the display
+            // reported HDR (the switch was that item's, so PrepareFor now finds HDR on and returns false). In the steady
+            // state the wait returns at once, since the window's display already reports HDR.
+            return switched || (contentIsHdr && _display.IsHdrEnabled(t));
+        });
+        if (wait && !_closed) await WaitForHdrAsync(ticket);
+    }
+
+    /// <summary>
+    /// Runs auto-HDR work on the thread pool, after all the HDR work queued before it (UI thread only). One at a time and in
+    /// order, so a window move's <see cref="HdrSession.MoveTo"/> never overtakes an item's <see cref="HdrSession.PrepareFor"/>.
+    /// The teardown's <see cref="HdrSession.Dispose"/> is not queued here: the session's own lock makes it wait for a switch
+    /// in flight and restore it, and work queued after it finds the session disposed and does nothing. Never throws.
+    /// </summary>
+    Task<bool> OnHdrWorker(Func<bool> work)
+    {
+        var next = _hdrWork.ContinueWith(_ =>
+        {
+            try { return work(); }
+            catch (Exception ex)
+            {
+                AppLog.Error($"hdr: display work failed: {ex}");
+                return false;
+            }
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        _hdrWork = next;
+        return next;
     }
 
     /// <summary>
@@ -2337,9 +2411,17 @@ public sealed partial class MainWindow : Window
         // Another monitor (resolution or scale): the one case where the video surface is resized. A no-op on the same one.
         if (!_closed && (e.DidPositionChange || e.DidSizeChange)) SizeVideoToMonitor();
         if (_closed || !(e.DidPositionChange || e.DidSizeChange) || _contentIsHdr is not { } contentIsHdr) return;
-        if (_display.TargetForWindow(_hwnd) is not { } t || t == _hdrTarget) return;
-        _hdrTarget = t;
-        _hdr.MoveTo(t, contentIsHdr);
+        // Every move and resize lands here: the display configuration is queried only when the monitor changed.
+        var monitor = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONEAREST);
+        if (monitor == _hdrMonitor) return;
+        _hdrMonitor = monitor;
+        _ = OnHdrWorker(() =>
+        {
+            if (_display.TargetForWindow(_hwnd) is not { } t || t == _hdrTarget) return false;
+            _hdrTarget = t;
+            _hdr.MoveTo(t, contentIsHdr);
+            return true;
+        });
     }
 
     static string Describe(StreamInfo? s) => s is null ? "none" : s.CodecName;
@@ -2460,6 +2542,7 @@ public sealed partial class MainWindow : Window
                     AppLog.Info("panel: playback has started, audio picks are taken from now on");
                     ApplyPendingAudio();
                     RefreshPanel();
+                    ShowDolbyHintOnce();
                 });
             }
         };
@@ -2483,6 +2566,8 @@ public sealed partial class MainWindow : Window
         // Where playback is, read while the window still answers (the close save below runs once it no longer does).
         if (_resume is not null && ShownTimes() is { } times) _closeTimes = Tuple.Create(times.Position, times.Duration);
         _closed = true;
+        // From here a redirected launch is kept for a new Marquee, never posted to this closing window.
+        SingleInstance.BeginClosing();
         AppLog.Info("window closed");
         // Restore first, so a teardown that hangs or throws can't leave HDR on. Runs even when playback never started;
         // Dispose also blocks any later switch. Each step is guarded so one failure can't skip the rest.
@@ -2533,6 +2618,8 @@ public sealed partial class MainWindow : Window
         Teardown("player unbind", () => Player.SetMediaPlayer(null));
         Teardown("player dispose", _player.Dispose);
         Teardown("source dispose", () => _pipeline?.Dispose());
+        // Last: the instance key goes, then a launch that arrived while closing opens in a new Marquee.
+        Teardown("single instance release", SingleInstance.FinishClosing);
     }
 
     static void Teardown(string what, Action step)

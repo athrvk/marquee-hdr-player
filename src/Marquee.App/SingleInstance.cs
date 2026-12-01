@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Marquee.Core;
 using Marquee.Core.Launch;
 using Microsoft.UI.Dispatching;
@@ -13,6 +14,13 @@ namespace Marquee.App;
 /// Every hand-over is queued to the UI thread under <c>Gate</c> (queueing never blocks), so sources reach the window in the
 /// order they were taken here: a kept one can never arrive after a newer one. Nothing here may throw: an exception on the
 /// activation thread would take the running player down.
+/// <para>
+/// Closing (design M6 "Hardening"): from <see cref="BeginClosing"/> on, a redirected source is not posted to the window (its
+/// teardown runs on the UI thread, so a post would only land after it) but kept here, the newest winning.
+/// <see cref="FinishClosing"/>, once the teardown is done, releases the instance key and starts a new Marquee with the kept
+/// source. A source that still arrives after that (a launch that found this process just before the key went) starts one at
+/// once. Never in a check mode: such a process never listens.
+/// </para>
 /// </summary>
 static class SingleInstance
 {
@@ -22,11 +30,119 @@ static class SingleInstance
     static bool _hasPending;
     static LaunchArgs? _pending;
     static int _formatLogged;
+    static bool _listening, _closing, _closingDone, _keyReleased, _activatedWhileClosing;
+    static string? _closingSource;
     // Unpackaged (no package identity): a redirected Launch activation's arguments are the whole command line, exe first.
     static readonly bool Unpackaged = !PackageIdentity.HasIdentity();
 
     /// <summary>From Main, once this process owns the instance key.</summary>
-    public static void Listen(AppInstance current) => current.Activated += OnActivated;
+    public static void Listen(AppInstance current)
+    {
+        lock (Gate) _listening = true;
+        current.Activated += OnActivated;
+    }
+
+    /// <summary>The window is closing (UI thread, first thing in its teardown): later sources are kept for a relaunch.</summary>
+    public static void BeginClosing()
+    {
+        lock (Gate) _closing = true;
+    }
+
+    /// <summary>
+    /// A source that reached the window after it closed (UI thread): one posted just before <see cref="BeginClosing"/>, run
+    /// once the teardown had finished. Kept, or started at once when the key is already released.
+    /// </summary>
+    public static void KeepWhileClosing(LaunchArgs? args)
+    {
+        string? relaunch;
+        lock (Gate)
+        {
+            if (_activatedWhileClosing && args?.Source is not null)
+            {
+                // Every source taken while closing is newer than one posted before it.
+                AppLog.Info("activation: an older redirect reached the closed window, dropped (a newer one is kept)");
+                return;
+            }
+            relaunch = KeepLocked(args);
+        }
+        if (relaunch is not null) Relaunch(relaunch);
+    }
+
+    /// <summary>
+    /// The window's teardown is done (UI thread, last thing): the instance key is released, so a new launch owns it rather
+    /// than redirecting here; then a kept source is started in a new Marquee. Only when this process owns the key.
+    /// </summary>
+    public static void FinishClosing()
+    {
+        string? relaunch;
+        lock (Gate)
+        {
+            if (!_listening || _closingDone) return;
+            _closing = true;
+            _closingDone = true;
+            try
+            {
+                AppInstance.GetCurrent().UnregisterKey();
+                _keyReleased = true;
+                AppLog.Info("single instance: the key is released");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error($"single instance: the key could not be released: {ex.GetType().Name}: {ex.Message}");
+            }
+            relaunch = _closingSource;
+            _closingSource = null;
+            if (relaunch is not null && !_keyReleased)
+            {
+                // A new Marquee would only redirect back to this one, which is exiting.
+                AppLog.Warn("activation: a launch that arrived while closing is dropped (the key is still held)");
+                relaunch = null;
+            }
+        }
+        if (relaunch is not null) Relaunch(relaunch);
+    }
+
+    /// <summary>Under <c>Gate</c>, while closing: keeps the newest source; returns it when it is to be started now.</summary>
+    static string? KeepLocked(LaunchArgs? args)
+    {
+        if (args?.Source is not { } source)
+        {
+            AppLog.Info("activation: redirected while closing, no source");
+            return null;
+        }
+        if (_closingDone)
+        {
+            if (_keyReleased) return source;
+            AppLog.Warn("activation: a launch that arrived while closing is dropped (the key is still held)");
+            return null;
+        }
+        _closingSource = source;
+        AppLog.Info("activation: redirected while closing, kept for a relaunch");
+        return null;
+    }
+
+    /// <summary>Starts a new Marquee on <paramref name="source"/> (after <c>--</c>, so it is never read as a flag).</summary>
+    static void Relaunch(string source)
+    {
+        try
+        {
+            if (Environment.ProcessPath is not { Length: > 0 } exe)
+            {
+                AppLog.Warn("activation: the exe path is unknown, a launch that arrived while closing is dropped");
+                return;
+            }
+            // ArgumentList quotes each argument for the new process's argv (quotes and trailing backslashes included).
+            var start = new ProcessStartInfo(exe) { UseShellExecute = false };
+            start.ArgumentList.Add("--");
+            start.ArgumentList.Add(source);
+            using var process = Process.Start(start);
+            AppLog.Info("activation: relaunched for a launch that arrived while closing");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"activation: the relaunch failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
 
     /// <summary>
     /// From the UI thread once the window exists: later activations go to <paramref name="receiver"/> (on the UI thread,
@@ -61,19 +177,28 @@ static class SingleInstance
                 AppLog.Error($"activation: the redirected arguments could not be read: {ex.GetType().Name}: {ex.Message}");
             }
 
+            string? relaunch = null;
             lock (Gate)
             {
-                if (_ui is null || _receiver is null)
+                if (_closing)
+                {
+                    if (args?.Source is not null) _activatedWhileClosing = true;
+                    relaunch = KeepLocked(args);
+                }
+                else if (_ui is null || _receiver is null)
                 {
                     // Before the window: keep the newest, but never let a launch without a source drop one with a source.
                     if (!_hasPending || args is not null) _pending = args;
                     _hasPending = true;
                     AppLog.Info("activation: redirected before the window exists, kept");
-                    return;
                 }
-                // Under the lock, so the UI thread receives sources in the order they were taken here.
-                Post(_ui, _receiver, args);
+                else
+                {
+                    // Under the lock, so the UI thread receives sources in the order they were taken here.
+                    Post(_ui, _receiver, args);
+                }
             }
+            if (relaunch is not null) Relaunch(relaunch);
         }
         catch (Exception ex)
         {
