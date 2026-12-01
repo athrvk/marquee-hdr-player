@@ -4,6 +4,7 @@ using Marquee.Core.AppData;
 using Marquee.Core.Display;
 using Marquee.Core.Identity;
 using Marquee.Core.Launch;
+using Marquee.Core.Resume;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
@@ -67,7 +68,9 @@ static class Program
             // One of each per process: each owns an HttpClient. Their log lines come from worker threads (AppLog is locked).
             new TitleChain(TimeProvider.System, log: AppLog.Info),
             new CinemetaClient(new CinemetaCache(paths.CinemetaCache, TimeProvider.System, AppLog.Info), TimeProvider.System,
-                log: AppLog.Info));
+                log: AppLog.Info),
+            // Read on first use (on a worker, when an item opens), never at startup.
+            new ResumeStore(paths.ResumeStore, TimeProvider.System, AppLog.Info));
 
         // Run and exit: no XAML, no window, never redirected.
         if (flags.Register || flags.Unregister) return RunRegistrationMode(flags, services, exePath);

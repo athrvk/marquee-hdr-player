@@ -6,6 +6,7 @@ using Marquee.Core.Demux;
 using Marquee.Core.Display;
 using Marquee.Core.Identity;
 using Marquee.Core.Playback;
+using Marquee.Core.Resume;
 using Marquee.Core.Screen;
 using Marquee.Core.Tracks;
 using Microsoft.Graphics.Display;
@@ -56,7 +57,7 @@ public sealed partial class MainWindow : Window
     readonly Microsoft.UI.Dispatching.DispatcherQueue _ui;
     DisplayTarget? _hdrTarget;
     bool? _contentIsHdr;
-    bool _closed;
+    volatile bool _closed;
     // M5: the ready screen (made only for a launch without a source) and the first-run card over it or over playback;
     // whether Marquee was the .m3u default when last checked (the card's ✓ on step 2).
     ReadyScreen? _ready;
@@ -65,10 +66,26 @@ public sealed partial class MainWindow : Window
     bool _firstRunOpen;
     bool _isM3uDefault;
     // M5, what's playing (design "Knowing what's playing"): the card's title once identified (UI thread; kept across a Retry,
-    // the same media). Each open starts the title chain's local steps (its `localName` task, never awaited by playback).
+    // the same media). The first open starts the title chain's local steps (_localName, never awaited by playback).
     // Closing cancels a lookup still running.
     TitleInfo? _title;
     readonly CancellationTokenSource _titleLookup = new();
+    // The local-name task (the title chain's steps 1-2), started once, at the first open of the item (a Retry reuses it);
+    // a completed null in the check modes, which never ask for it. Both the resume key and the title come from it.
+    Task<string?>? _localName;
+    // M5, resume (design "Resume"): one tracker per launched item, none in the check modes (which never resume or save).
+    // Its playback reads ShownTimes (from the timer thread too); after close, the times read just before it.
+    readonly ResumeTracker? _resume;
+    volatile Tuple<TimeSpan, TimeSpan>? _closeTimes;
+    // A resumed open's start seek has not landed yet: the tracker is told Playing only once it has (a pause or a close
+    // before then must not save ~0:00 over the stored point). Guarded by _resumeGate with the player's Playing state.
+    readonly object _resumeGate = new();
+    bool _resumeLandPending, _isPlaying;
+    // Completed at the item's first MediaOpened: the late identity's 30 s count from it (ResumeTracker.OnOpened).
+    readonly TaskCompletionSource _firstOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // Counts the user's seeks (UI thread; read by the late-identity worker): one between the tracker's late answer and the
+    // jump on the UI thread drops the jump.
+    int _userSeeks;
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
     {
@@ -76,6 +93,8 @@ public sealed partial class MainWindow : Window
         _ui = DispatcherQueue;
         _services = services;
         _launch = launch;
+        if (launch is { IsCheckMode: false, Source: not null })
+            _resume = new ResumeTracker(services.Resume, TimeProvider.System, ResumeTimes, AppLog.Info);
         _display = display;
         _hdr = hdr;
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -105,7 +124,9 @@ public sealed partial class MainWindow : Window
         _view.RetryClicked += () => Retry("the card's button");
         _view.ScrubCommitted += target =>
         {
-            if (PlaybackReady) SeekTo(target, "scrub");
+            if (!PlaybackReady) return;
+            UserSeek(); // ends the Home window and any late jump
+            SeekTo(target, "scrub");
         };
         _view.CloseClicked += () =>
         {
@@ -166,6 +187,14 @@ public sealed partial class MainWindow : Window
             return null;
         }
     }
+
+    /// <summary>
+    /// The resume tracker's playback (any thread: its saves run on the timer thread): the bar's times, which read only the
+    /// skip coalescer (locked), the pending start (volatile) and the agile playback session. Once the window has closed, the
+    /// times read just before it did (the close save runs after <c>_closed</c> is set).
+    /// </summary>
+    (TimeSpan Position, TimeSpan Duration)? ResumeTimes() =>
+        _closed ? _closeTimes is { } t ? (t.Item1, t.Item2) : null : ShownTimes();
 
     /// <summary>The paused card's chips for the current selection.</summary>
     IReadOnlyList<Chip> PausedChips() =>
@@ -497,9 +526,26 @@ public sealed partial class MainWindow : Window
     {
         if (!PlaybackReady) return;
         AppLog.Info($"watch again ({why})");
+        UserSeek();
         SeekTo(TimeSpan.Zero, "watch again");
         try { _player.Play(); }
         catch (Exception ex) { AppLog.Warn($"watch again: play failed: {ex.Message}"); }
+    }
+
+    /// <summary>
+    /// Home: undoes a resume (back to 0) until the first other seek or 60 s after the resume, whichever comes first (owner
+    /// ruling 6; the tracker keeps the window on its clock). Otherwise nothing.
+    /// </summary>
+    void OnHomeKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        e.Handled = true;
+        if (!PlaybackReady || _resume is null) return;
+        if (_resume.TryUndo())
+        {
+            AppLog.Info("key: home -> start over (the resume is undone)");
+            SeekTo(TimeSpan.Zero, "home: start over");
+        }
+        else AppLog.Info("key: home -> nothing (no resume to undo)");
     }
 
     /// <summary>
@@ -586,6 +632,7 @@ public sealed partial class MainWindow : Window
         e.Handled = true;
         if (_panel.IsOpen) return; // the panel swallows ← / →
         if (_closed || _pipeline is not { Source.Mss.CanSeek: true }) return;
+        UserSeek(); // ends the Home window and any late jump
         try
         {
             var session = _player.PlaybackSession;
@@ -623,6 +670,7 @@ public sealed partial class MainWindow : Window
     void OnSeekLanded(MediaPipeline pipeline, TimeSpan target, TimeSpan actual)
     {
         _retryPoint.StartLanded(); // the player's position shows where playback is again (a Retry's start seek, say)
+        ResumeLanded(); // a resumed open's start (or the scrub that moved it) is where playback is: saves may begin
         _ui.TryEnqueue(() =>
         {
             if (!IsCurrent(pipeline)) return;
@@ -908,6 +956,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnSeekFailed(TimeSpan requested)
     {
+        ResumeLanded(); // no landing will come: the tracker would otherwise never hear of Playing
         _skips.Release($"the start request for {Fmt(requested)} failed");
         _ui.TryEnqueue(AfterSeekIdle);
     }
@@ -1029,12 +1078,21 @@ public sealed partial class MainWindow : Window
                 _env = env;
             }
 
-            // The title chain's local steps run alongside the open, on their own worker; playback never waits for them.
-            var localName = StartLocalName(launch.Source!);
+            // The title chain's local steps run alongside the first open, on their own worker; playback never waits for them.
+            // Started once per item (a Retry reuses the task), never in a check mode.
+            var localName = _localName ??= launch.IsCheckMode ? Task.FromResult<string?>(null) : StartLocalName(launch.Source!);
+            bool firstOpen = !_playerHooked; // also a Retry after a failed first open: nothing has played yet
 
             // Opening reads the container synchronously (a network source can block for a long time): keep it off the UI thread.
-            // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see MediaPipeline.Open).
-            var pipeline = await Task.Run(() => MediaPipeline.Open(launch.Source!, env, carry, _ui, IsCurrent));
+            // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see MediaPipeline.Open). There too,
+            // on the first open, the resume store is read when the item's identity is already known.
+            ResumeDecision resume = default;
+            var pipeline = await Task.Run(() =>
+            {
+                var opened = MediaPipeline.Open(launch.Source!, env, carry, _ui, IsCurrent);
+                if (firstOpen) resume = DecideResume(opened, localName);
+                return opened;
+            });
             if (_closed)
             {
                 pipeline.Dispose();
@@ -1046,8 +1104,8 @@ public sealed partial class MainWindow : Window
 
             if (_playerHooked)
             {
-                // Retry: the item opens paused; PlayRetried sets the start and plays once it has opened.
-                _pendingStart = new PendingStart(pipeline, start);
+                // Retry: the item opens paused; PlayPending sets the start and plays once it has opened.
+                _pendingStart = new PendingStart(pipeline, start, Resume: false);
                 _player.AutoPlay = false;
                 _onPlayer = pipeline;
                 _player.Source = pipeline.Item;
@@ -1063,6 +1121,20 @@ public sealed partial class MainWindow : Window
             _playerHooked = true;
             _player.AudioCategory = MediaPlayerAudioCategory.Movie;
             // No audio track is selected here: the ranked track is the first descriptor, so it plays without a switch.
+            if (resume.Start is { } resumeAt)
+            {
+                // Resume: straight at the saved point, through the pending-start path a Retry uses (the item opens paused;
+                // PlayPending seeks and plays at MediaOpened), so no 0:00 frame is played. The tracker hears of Playing only
+                // once that seek has landed.
+                lock (_resumeGate) _resumeLandPending = true;
+                _pendingStart = new PendingStart(pipeline, resumeAt, Resume: true);
+                _player.AutoPlay = false;
+                _onPlayer = pipeline;
+                _player.Source = pipeline.Item;
+                return;
+            }
+            // The identity wasn't known yet: from 0, and the late identity may still jump once (within 30 s of opening).
+            if (_resume is not null && !resume.Decided) WatchLateIdentity(pipeline, localName);
             _onPlayer = pipeline;
             _player.Source = pipeline.Item;
             // From 0, with no start seek: nothing to wait for. (A Retry after a failed first open is this open; its start must
@@ -1161,38 +1233,194 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// A Retry's new item has opened (queued from MediaOpened): the position is set to the start, then Play. Not
-    /// <c>new MediaPlaybackItem(media, start)</c>: that trims the item, so the player's positions (the bar, the skips, seeking
-    /// back before the start) would count from the start. Media Foundation may already have prerolled the frame at 0.
+    /// A pending start's item has opened (queued from MediaOpened): a Retry's, or a resumed first open's. The position is set
+    /// to the start, then Play. Not <c>new MediaPlaybackItem(media, start)</c>: that trims the item, so the player's positions
+    /// (the bar, the skips, seeking back before the start) would count from the start. Media Foundation may already have
+    /// prerolled the frame at 0. A resume also starts the Home window and shows the notice; a Retry's start is neither a
+    /// resume nor a user seek.
     /// </summary>
-    void PlayRetried(PendingStart pending)
+    void PlayPending(PendingStart pending)
     {
         if (!ReferenceEquals(_pendingStart, pending) || !IsCurrent(pending.Pipeline)) return;
         _pendingStart = null;
+        var what = pending.Resume ? "resume" : "retry";
         try
         {
             if (pending.Start > TimeSpan.Zero && pending.Pipeline.Source.Mss.CanSeek)
             {
-                AppLog.Info($"retry: opened, starting at {Fmt(pending.Start)}");
+                AppLog.Info($"{what}: opened, starting at {Fmt(pending.Start)}");
                 // Through the coalescer, so the start seek is the one in flight: a scrub while it stalls retargets it (the
                 // source moves only the seek the coalescer expects) instead of queueing a second seek behind it.
-                SeekTo(pending.Start, "retry");
+                SeekTo(pending.Start, what);
+                if (pending.Resume) Resumed(pending.Start);
             }
             else
             {
                 _retryPoint.StartLanded(); // no seek to wait for
-                AppLog.Info($"retry: opened, starting from the beginning{(pending.Start > TimeSpan.Zero ? " (the source can't seek)" : "")}");
+                ResumeLanded(); // nor for the tracker: playback is where it says
+                AppLog.Info($"{what}: opened, starting from the beginning{(pending.Start > TimeSpan.Zero ? " (the source can't seek)" : "")}");
             }
             _player.Play();
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"retry: starting playback failed: {ex.Message}");
+            AppLog.Warn($"{what}: starting playback failed: {ex.Message}");
         }
     }
 
-    /// <summary>A Retry's new pipeline and where it starts, until its item has opened.</summary>
-    sealed record PendingStart(MediaPipeline Pipeline, TimeSpan Start);
+    /// <summary>A Retry's (or a resumed first open's) pipeline and where it starts, until its item has opened.</summary>
+    sealed record PendingStart(MediaPipeline Pipeline, TimeSpan Start, bool Resume);
+
+    // ---- Resume (design M5 "Resume") ----
+
+    /// <summary>On the first open: whether the identity was known in time (<see cref="Decided"/>) and where to start.</summary>
+    readonly record struct ResumeDecision(bool Decided, TimeSpan? Start);
+
+    /// <summary>
+    /// On the worker that opened the first pipeline: if the local name has already arrived, the key (that name and the
+    /// media's length) is given to the tracker and the store says where to start. Never throws.
+    /// </summary>
+    ResumeDecision DecideResume(MediaPipeline pipeline, Task<string?> localName)
+    {
+        if (_resume is null || !localName.IsCompleted) return new(false, null);
+        try
+        {
+            var key = ResumeKey.TryCreate(localName.IsCompletedSuccessfully ? localName.Result : null, pipeline.ContentLength);
+            if (key is null)
+            {
+                AppLog.Info($"resume: no identity (file name {(localName.IsCompletedSuccessfully && localName.Result is not null ? "known" : "unknown")}, " +
+                    $"length {(pipeline.ContentLength is null ? "unknown" : "known")}); nothing is resumed or saved");
+                return new(true, null);
+            }
+            var start = _resume.StartFor(key);
+            AppLog.Info(start is { } s ? $"resume: opening at {Clock(s)}" : "resume: identity known, no saved point to resume");
+            return new(true, start);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"resume: not decided: {ex.GetType().Name}: {ex.Message}");
+            return new(true, null);
+        }
+    }
+
+    /// <summary>
+    /// The first open played from 0 because the local name was still on its way (a slow or stalled Stremio server): once
+    /// it arrives and the item has opened, on a worker, the tracker is given the key; if that is within 30 s of the opening
+    /// and no user seek came first, it jumps once to the saved point (on the UI thread). Never throws.
+    /// </summary>
+    void WatchLateIdentity(MediaPipeline pipeline, Task<string?> localName)
+    {
+        var tracker = _resume!;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var name = await localName.ConfigureAwait(false);
+                await _firstOpened.Task.ConfigureAwait(false);
+                if (_closed) return;
+                var key = ResumeKey.TryCreate(name, pipeline.ContentLength);
+                if (key is null)
+                {
+                    AppLog.Info("resume: no identity arrived (file name or length unknown); nothing is resumed or saved");
+                    return;
+                }
+                if (!IsCurrent(pipeline))
+                {
+                    tracker.StartFor(key); // a Retry replaced the item: the same media, so its saves use this key; no jump
+                    AppLog.Info("resume: identity arrived after a Retry; saves use it, no jump");
+                    return;
+                }
+                // Read first: a user seek between the tracker's answer and the jump on the UI thread still wins.
+                int userSeeks = Volatile.Read(ref _userSeeks);
+                if (tracker.OnLateIdentity(key) is not { } start)
+                {
+                    AppLog.Info("resume: identity arrived late; no jump (no saved point, past 30 s, or a seek came first)");
+                    return;
+                }
+                AppLog.Info($"resume: identity arrived late, jumping to {Clock(start)}");
+                _ui.TryEnqueue(() => ApplyLateResume(pipeline, start, userSeeks));
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"resume: late identity failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        });
+    }
+
+    /// <summary>
+    /// A skip, a scrub or Watch again (UI thread): it ends the Home window and any late jump. Not the resume seek, Home's,
+    /// or a Retry's start.
+    /// </summary>
+    void UserSeek()
+    {
+        Interlocked.Increment(ref _userSeeks);
+        _resume?.OnUserSeek();
+    }
+
+    /// <summary>The late identity's jump (UI thread): only if the item is still the window's and nothing else started.</summary>
+    void ApplyLateResume(MediaPipeline pipeline, TimeSpan start, int userSeeks)
+    {
+        if (Volatile.Read(ref _userSeeks) != userSeeks)
+        {
+            AppLog.Info("resume: the late jump is dropped (a seek came first)");
+            return;
+        }
+        if (!IsCurrent(pipeline) || _pendingStart is not null || !pipeline.Source.Mss.CanSeek)
+        {
+            AppLog.Info("resume: the late jump is dropped (the item changed or can't seek)");
+            return;
+        }
+        if (_skips.InFlight is not null || _skips.Queued is not null)
+        {
+            AppLog.Info("resume: the late jump is dropped (a seek is in flight)");
+            return;
+        }
+        SeekTo(start, "resume");
+        Resumed(start);
+    }
+
+    /// <summary>The resume seek is set (UI thread): the Home window starts, and the 3 s notice shows.</summary>
+    void Resumed(TimeSpan start)
+    {
+        _resume?.OnResumed();
+        TimeSpan duration = TimeSpan.Zero;
+        try { duration = _player.PlaybackSession.NaturalDuration; }
+        catch (Exception ex) { AppLog.Warn($"resume: reading the duration failed: {ex.Message}"); }
+        var notice = Notices.Resumed(start, duration);
+        _screen.ShowNotice(notice, Notices.ResumedLife);
+        AppLog.Info($"resume: notice \"{notice}\" for {Notices.ResumedLife.TotalSeconds:0} s");
+    }
+
+    /// <summary>
+    /// A resumed open's start seek landed (or no landing will come): from now on Playing reaches the tracker, and if
+    /// playback is already Playing it is told now. Any thread.
+    /// </summary>
+    void ResumeLanded()
+    {
+        bool playing;
+        lock (_resumeGate)
+        {
+            if (!_resumeLandPending) return;
+            _resumeLandPending = false;
+            playing = _isPlaying;
+        }
+        if (playing) _resume?.OnPlaying();
+    }
+
+    /// <summary>The player's Playing state, for the tracker (any thread): held back while a resume seek is still landing.</summary>
+    void ResumePlayingChanged(bool playing)
+    {
+        bool tell;
+        lock (_resumeGate)
+        {
+            _isPlaying = playing;
+            tell = playing && !_resumeLandPending;
+        }
+        if (tell) _resume?.OnPlaying();
+    }
+
+    /// <summary>h:mm:ss, as the log quotes a resume point.</summary>
+    static string Clock(TimeSpan t) => t.ToString(@"h\:mm\:ss");
 
     /// <summary>
     /// The first error of a failure (the source's, Media Foundation's, on any thread): records where a Retry starts, before
@@ -1204,7 +1432,8 @@ public sealed partial class MainWindow : Window
         try { position = _player.PlaybackSession.Position; }
         catch (Exception ex) { LogLater($"retry: reading the position failed ({why}): {ex.Message}"); }
         var queued = _skips.Queued;
-        var inFlight = _skips.InFlight;
+        // A resumed open that fails before its start seek is set retries from the resume point, not from 0.
+        var inFlight = _skips.InFlight ?? _pendingStart?.Start;
         if (_retryPoint.Capture(epoch, queued, inFlight, position))
             LogLater($"retry: start recorded ({why}): queued skip {(queued is { } q ? Fmt(q) : "none")}, seek in flight " +
                 $"{(inFlight is { } f ? Fmt(f) : "none")}, position {Fmt(position)}");
@@ -1422,9 +1651,11 @@ public sealed partial class MainWindow : Window
             AppLog.Info($"MediaOpened natural={ps.NaturalVideoWidth}x{ps.NaturalVideoHeight} duration={ps.NaturalDuration} canSeek={ps.CanSeek}");
             var pipeline = _pipeline;
             pipeline?.PresentSubtitleTracks();
-            // A Retry's item: its start and Play, on the UI thread (it opened paused).
+            // The item's first opening: a late identity's 30 s count from here.
+            if (_firstOpened.TrySetResult()) _resume?.OnOpened();
+            // A Retry's or a resumed open's item: its start and Play, on the UI thread (it opened paused).
             if (_pendingStart is { } pending && ReferenceEquals(pending.Pipeline, pipeline))
-                DispatcherQueue.TryEnqueue(() => PlayRetried(pending));
+                DispatcherQueue.TryEnqueue(() => PlayPending(pending));
             if (_launch is { SeekTest: true } && ps.CanSeek && ps.NaturalDuration > SeekTest.MinDuration)
             {
                 var duration = ps.NaturalDuration;
@@ -1469,6 +1700,8 @@ public sealed partial class MainWindow : Window
             AppLog.Info("MediaEnded");
             _seekTest?.Abort("MediaEnded");
             _screen.OnEnded();
+            // The end clears the item's resume entry (a file write: on a worker).
+            if (_resume is { } tracker) _ = Task.Run(tracker.OnEnded);
         };
         var session = _player.PlaybackSession;
         session.PlaybackStateChanged += (s, _) =>
@@ -1477,6 +1710,10 @@ public sealed partial class MainWindow : Window
             _status.OnPaused(s.PlaybackState == MediaPlaybackState.Paused);
             // The model tells the opening's own Paused (before the first Playing) from the user's pause (UserPaused).
             _screen.SetPaused(s.PlaybackState == MediaPlaybackState.Paused);
+            // Resume (on this Media Foundation thread, never the UI's): Playing starts the 30 s saves, once a resume seek has
+            // landed; a pause saves now (nothing before playback has started: the tracker ignores it).
+            ResumePlayingChanged(s.PlaybackState == MediaPlaybackState.Playing);
+            if (s.PlaybackState == MediaPlaybackState.Paused) _resume?.OnPaused();
             if (s.PlaybackState == MediaPlaybackState.Playing)
             {
                 _screen.OnPlaying(); // Watch again: the Finished card stays until now
@@ -1508,11 +1745,21 @@ public sealed partial class MainWindow : Window
 
     void OnClosed(object sender, WindowEventArgs args)
     {
+        // Where playback is, read while the window still answers (the close save below runs once it no longer does).
+        if (_resume is not null && ShownTimes() is { } times) _closeTimes = Tuple.Create(times.Position, times.Duration);
         _closed = true;
         AppLog.Info("window closed");
         // Restore first, so a teardown that hangs or throws can't leave HDR on. Runs even when playback never started;
         // Dispose also blocks any later switch. Each step is guarded so one failure can't skip the rest.
         Teardown("hdr session dispose", _hdr.Dispose);
+        // The final resume save (on the UI thread, the one store write that is), then no more timer saves; before the player
+        // goes. Nothing is saved if playback never started, or while a resumed open's start seek hadn't landed.
+        Teardown("resume save", () =>
+        {
+            if (_resume is null) return;
+            _resume.SaveNow();
+            _resume.Dispose();
+        });
         Teardown("title lookup cancel", _titleLookup.Cancel);
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
         Teardown("seek test stop", () => _seekTest?.Stop());
