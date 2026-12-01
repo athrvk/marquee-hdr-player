@@ -443,7 +443,7 @@ stateDiagram-v2
 
 | Key | Action |
 |---|---|
-| Space, or a click on the picture | Pause / play. On the error card: Retry. On the finished card: Watch again |
+| Space, or a click on the picture | Pause / play. Space only, on the cards: Retry on the error card; on the Finished card, its primary (Play next when offered, else Watch again) |
 | ← / → | Back 5 s / forward 10 s |
 | F, or double-click | Full screen on / off |
 | Esc | Closes the panel, else leaves full screen |

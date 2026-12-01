@@ -34,8 +34,9 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 
 ### Engine
 
-- HDR10 static metadata carried only in the hvcC SEI is no longer delivered in-band (the keyframe prefix keeps VPS/SPS/PPS only). Follow-up:
-  set Media Foundation's mastering-display and content-light-level attributes from FFmpeg's side data.
+- HDR10 static metadata reaches Media Foundation only in-band: the keyframe prefix keeps a prefix SEI from hvcC when it holds only
+  mastering-display (137) and content-light-level (144) messages. Follow-up: also set Media Foundation's mastering-display and
+  content-light-level attributes from FFmpeg's side data.
 - A real forward timestamp discontinuity of more than 10 minutes that persists (a concatenated or broadcast `.ts`) freezes the pump's
   positions until a seek, and track ends then fall to the 256 MiB ceiling path. Fix later with a pump-wide baseline shift.
 - Jumped packets still reach `SeekGate` (which can fix a start without a keyframe), and `Served` follows a bogus sample, so a later failed
@@ -95,7 +96,7 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 - The stall message says "8000 ms" when the give-up budget cut the stall short.
 - Every `HttpRequestException` is retried, DNS and TLS failures included.
 - A stall on a server that ignores Range requests is fatal; revisit.
-- The stall log repeats once per drained sample while a lane stays empty.
+- With `--log`, the stall line repeats once per drained sample while a lane stays empty (without it, only the first is written).
 
 ### Containers, codecs and tracks
 

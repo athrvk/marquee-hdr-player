@@ -494,6 +494,7 @@ public class MarqueeSourceTests
         Assert.True(result.ResumedPosition > result.PausedPosition, $"resume did not carry on from the pause: {result}");
         Assert.Equal(0, Volatile.Read(ref starts));
     }
+
     [FfmpegFact]
     public async Task The_end_of_a_pcm_lane_carries_the_drained_audio()
     {

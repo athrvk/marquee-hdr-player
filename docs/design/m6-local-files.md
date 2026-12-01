@@ -327,9 +327,18 @@ Where the code differs from the text above, or the text was silent, this is what
 - **The relaunch after a close uses `ArgumentList`.** A launch that arrives while Marquee is closing is kept, and the closing
   instance starts a new Marquee with that source once it has released the instance key. The source goes in the process's
   `ArgumentList`, so no source is skipped and none is re-quoted.
-
 - **Window moves and the HDR switch.** The auto-HDR switch runs off the UI thread, and a window move compares the monitor before it
   queries the display configuration. There is no debounce: the display calls are serialized, so a burst of moves cannot overlap.
+- **HDR10 static metadata stays in the hvcC prefix.** The design's fix keeps only VPS/SPS/PPS from `hvcC`. The build also keeps a
+  prefix SEI (NAL 39) whose every message is mastering display colour volume (137) or content light level (144): an HDR10 file
+  that carries its static metadata only in `hvcC` would otherwise lose it, since Media Foundation gets no other copy yet. Suffix
+  SEI, a prefix SEI with any other message, and a malformed one are still dropped; the messages are parsed on the RBSP, and the
+  original bytes are kept. (`HevcBitstream.ParseHvcC`.)
+- **Language-like tags on subtitle files.** A tag with a region or script (`pt-BR`, `zh-Hans`, `es-419`) names its language, as
+  do OpenSubtitles' `pob`, `chs` and `cht`. A tag that looks like a language but isn't recognised (2 or 3 letters, or those
+  shapes) makes the file tagged in an unknown language, not untagged, so ruling 4's untagged rule doesn't turn it on.
+- **A local file FFmpeg can't open** (not media, or corrupt) shows "Marquee can't open this file" with no Retry, like a missing
+  one. A stream's open failure keeps its own line.
 
 ## Open questions for the owner
 

@@ -60,7 +60,7 @@ What to look for in the log:
 
 | Input | What it does |
 |---|---|
-| Space, or a click on the picture | Pause / play. On the error card, Retry; on the Finished card, Watch again |
+| Space, or a click on the picture | Pause / play. Space only, on the cards: Retry on the error card; on the Finished card, its primary (Play next when offered, else Watch again) |
 | ← / → | Back 5 s / forward 10 s (queued while a seek is in flight) |
 | `A` | Next audio track (wraps); queued while an audio switch or a skip is in flight |
 | `S` | Next subtitle track, then Off, then wraps |
