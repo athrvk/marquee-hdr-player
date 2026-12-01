@@ -566,17 +566,18 @@ public sealed partial class MainWindow : Window
             var state = _player.PlaybackSession.PlaybackState;
             bool running = state is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening;
             // First: a pause during the opening shows the paused card too, and a Play counts before the player reports it.
-            if (_screen.TogglePlay(running) == PlayToggle.Pause)
+            switch (_screen.TogglePlay(running))
             {
-                _status.OnPauseRequested();
-                AppLog.Info($"{why} -> pause{(running ? "" : $" (the player reports {state}: its start had not landed, the play was held)")}");
-                _player.Pause();
-            }
-            else
-            {
-                _status.OnPlayRequested();
-                AppLog.Info($"{why} -> play");
-                _player.Play();
+                case PlayToggle.Pause:
+                    _status.OnPauseRequested();
+                    AppLog.Info($"{why} -> pause{(running ? "" : $" (the player reports {state}: its start had not landed, the play was held)")}");
+                    _player.Pause();
+                    break;
+                case PlayToggle.Play:
+                    _status.OnPlayRequested();
+                    AppLog.Info($"{why} -> play");
+                    _player.Play();
+                    break;
             }
         }
         catch (Exception ex)
@@ -595,6 +596,47 @@ public sealed partial class MainWindow : Window
         _screen.PlayRequested();
         _status.OnPlayRequested();
         _player.Play();
+    }
+
+    /// <summary>A pause asked for outside the toggle (Windows' media keys): recorded first, as the toggle's Pause is.</summary>
+    void RequestPause()
+    {
+        _screen.UserPaused();
+        _status.OnPauseRequested();
+        _player.Pause();
+    }
+
+    /// <summary>
+    /// Windows' media keys and media overlay (UI thread; the player's own action is suppressed). Nothing on the error card
+    /// (its Retry is a button) or before the media has opened.
+    /// <list type="bullet">
+    /// <item>Pause: <see cref="RequestPause"/>.</item>
+    /// <item>Play on the Finished card: Watch again. Play while the player runs: nothing (it plays already).</item>
+    /// <item>Play otherwise: the toggle (<see cref="TogglePlay"/>). Windows sends Play for the play/pause key whenever the
+    /// player reports Paused, also while it holds a Play, so there the key pauses, as Space does.</item>
+    /// </list>
+    /// </summary>
+    void OnMediaKey(bool play)
+    {
+        if (_closed || !PlaybackReady) return;
+        var card = _screen.State.Card;
+        if (card == Card.Error) return;
+        try
+        {
+            if (!play)
+            {
+                AppLog.Info("media key -> pause");
+                RequestPause();
+            }
+            else if (card == Card.Finished) WatchAgain("media key");
+            else if (_player.PlaybackSession.PlaybackState is not
+                     (MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening))
+                TogglePlay("media key play");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"media key: pause/play failed: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -1866,6 +1908,19 @@ public sealed partial class MainWindow : Window
 
     void HookPlayer()
     {
+        // Windows' media keys and media overlay: handled here (the player takes no action of its own), through the same
+        // intent paths as Space and a click, so a held Play or a pause is never missed by the screen.
+        var commands = _player.CommandManager;
+        commands.PlayReceived += (_, e) =>
+        {
+            e.Handled = true;
+            _ui.TryEnqueue(() => OnMediaKey(play: true));
+        };
+        commands.PauseReceived += (_, e) =>
+        {
+            e.Handled = true;
+            _ui.TryEnqueue(() => OnMediaKey(play: false));
+        };
         // Don't read BufferingProgress/DownloadProgress: they can throw E_NOINTERFACE.
         _player.MediaOpened += (s, _) =>
         {
@@ -1935,6 +1990,7 @@ public sealed partial class MainWindow : Window
             AppLog.Info("MediaEnded");
             _seekTest?.Abort("MediaEnded");
             _screen.OnEnded();
+            _status.OnMediaEnded(); // both drop a held Play with the item
             // The end clears the item's resume entry (a file write: on a worker).
             if (_resume is { } tracker) _ = Task.Run(tracker.OnEnded);
         };

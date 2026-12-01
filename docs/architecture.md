@@ -262,8 +262,9 @@ read-ahead keeps the picture going through an outage. A failed source ends starv
 **A held Play is not a pause** (`PlayIntent`, kept by both `PlaybackStatus` and `ScreenModel`). Media Foundation holds a Play while
 a start is open (a seek's Starting deferral waiting on the network; Media Foundation re-seeks on its own, too) and keeps reporting
 Paused. It applies the last Play or Pause once the start lands (Buffering, Paused, then Playing). So a Play asked for, by the
-user's toggle or the app's own start (first open, Retry, resume, Watch again), counts as playing until the player reports Playing:
-no paused card, the 1 s rule counts, and the next toggle pauses. The app never re-issues Play.
+user's toggle, Windows' media keys (`CommandManager`, handled by the app) or the app's own start (first open, Retry, resume, Watch
+again), counts as playing until the player reports Playing: no paused card, the 1 s rule counts, and the next toggle pauses. The
+app never re-issues Play.
 
 ```mermaid
 sequenceDiagram

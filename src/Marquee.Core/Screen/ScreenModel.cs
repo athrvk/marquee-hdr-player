@@ -80,37 +80,42 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     });
 
     /// <summary>
-    /// The user asked for a pause (Space or a click). Before the first Playing it makes the Paused state count, so a pause
-    /// during a slow opening shows the paused card instead of a screen that looks frozen. A pending Play is dropped. Call
-    /// it before pausing the player.
+    /// The user asked for a pause (the toggle's Pause, or Windows' media keys). Before the first Playing it makes the
+    /// Paused state count, so a pause during a slow opening shows the paused card instead of a screen that looks frozen. A
+    /// pending Play is dropped. Call it before pausing the player.
     /// </summary>
-    public void UserPaused() => Update(() =>
-    {
-        _userPaused = true;
-        _intent.PauseRequested();
-    });
+    public void UserPaused() => Update(ApplyUserPause);
 
     /// <summary>
-    /// The app asked the player to play on its own (the first open, a Retry's or a resumed open's start, Watch again).
-    /// Until the player reports Playing, its Paused is no pause: Media Foundation holds the Play while the start waits on
-    /// the network, and the screen shows the wait (the buffering line), not a paused card. Call it before playing.
+    /// Play was asked of the player: the app's own start (the first open, a Retry's or a resumed open's start, Watch
+    /// again), Windows' media keys, or the toggle's Play. Until the player reports Playing, its Paused is no pause: Media
+    /// Foundation holds the Play while a start waits on the network, and the screen shows the wait (the buffering line),
+    /// not a paused card. Call it before playing.
     /// </summary>
     public void PlayRequested() => Update(() => _intent.PlayRequested());
 
     /// <summary>
     /// Space or a click: Pause when the player runs (<paramref name="playerRunning"/>: Playing, Buffering or Opening) or a
     /// Play is pending, so a second press while the player still holds the first Play pauses again; else Play. The choice
-    /// is recorded (<see cref="UserPaused"/> or <see cref="PlayRequested"/>); the caller then pauses or plays the player.
+    /// is recorded as <see cref="UserPaused"/> or <see cref="PlayRequested"/> record it, in the same step; the caller then
+    /// pauses or plays the player. <see cref="PlayToggle.None"/> once disposed.
     /// </summary>
     public PlayToggle TogglePlay(bool playerRunning)
     {
-        PlayToggle toggle = default;
+        var toggle = PlayToggle.None;
         Update(() =>
         {
-            toggle = _intent.Toggle(playerRunning);
-            if (toggle == PlayToggle.Pause) _userPaused = true;
+            toggle = _intent.Next(playerRunning);
+            if (toggle == PlayToggle.Pause) ApplyUserPause();
+            else _intent.PlayRequested();
         });
         return toggle;
+    }
+
+    private void ApplyUserPause()
+    {
+        _userPaused = true;
+        _intent.PauseRequested();
     }
 
     /// <summary>

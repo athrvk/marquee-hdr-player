@@ -1,7 +1,7 @@
 namespace Marquee.Core.Playback;
 
-/// <summary>What a pause/play toggle does: pause the player, or play it.</summary>
-public enum PlayToggle { Pause, Play }
+/// <summary>What a pause/play toggle does: nothing (the model is disposed), pause the player, or play it.</summary>
+public enum PlayToggle { None, Pause, Play }
 
 /// <summary>
 /// Whether playback counts as paused, from what the player reports and the Play last asked of it. One rule, kept by
@@ -44,17 +44,9 @@ public struct PlayIntent
     public void Clear() => _playPending = false;
 
     /// <summary>
-    /// The toggle (Space or a click): Pause when the player runs (Playing, Buffering, Opening) or a Play is pending,
-    /// else Play. The choice is recorded as asked for.
+    /// What the toggle (Space or a click) does: Pause when the player runs (Playing, Buffering, Opening) or a Play is
+    /// pending, else Play. Nothing is recorded: the caller records the choice through its own pause or play path.
     /// </summary>
-    public PlayToggle Toggle(bool playerRunning)
-    {
-        if (playerRunning || _playPending)
-        {
-            PauseRequested();
-            return PlayToggle.Pause;
-        }
-        PlayRequested();
-        return PlayToggle.Play;
-    }
+    public readonly PlayToggle Next(bool playerRunning) =>
+        playerRunning || _playPending ? PlayToggle.Pause : PlayToggle.Play;
 }

@@ -132,6 +132,18 @@ public class PlaybackStatusTests
     }
 
     [Fact]
+    public void The_media_ending_drops_a_held_play()
+    {
+        var (status, clock, _) = Create();
+        status.OnPaused(true);
+        status.OnPlayRequested();
+        status.OnMediaEnded(); // as the screen model's OnEnded: the item's held Play goes with it
+        status.OnStarvation(true);
+        clock.Advance(Second * 10);
+        Assert.False(status.ShowBuffering);
+    }
+
+    [Fact]
     public void Reset_drops_a_held_play()
     {
         var (status, clock, _) = Create();

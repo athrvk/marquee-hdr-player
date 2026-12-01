@@ -200,6 +200,8 @@ a click outside it, as in M3.
   - While the new pipeline opens (it can retry the network for up to 90 s), the error card stays up and reads "Reconnecting…", with
     Retry disabled and Close live. It is never the "Buffering…" line, which AGENTS.md keeps for real starvation. *(Final review:
     a blank screen here would break G2.)*
+  - Once the new pipeline attaches, a start seek that stalls shows the "Buffering…" line after 1 s, not a blank screen: Retry's
+    Play counts as a held Play (M5 acceptance fix, 2026-12-01).
   - Retry can fail again: then the error card comes back with Retry and Close. There's no cap; the owner decides when to stop. A
     Stremio URL whose stream the server has dropped fails again quickly, which is the honest answer.
   - With nothing to reopen (a bad launch argument), the error card has Close only.

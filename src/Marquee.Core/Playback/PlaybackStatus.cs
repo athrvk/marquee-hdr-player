@@ -71,6 +71,9 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
     /// <summary>Pause was asked of the player: a pending Play is dropped.</summary>
     public void OnPauseRequested() => Update(() => _intent.PauseRequested());
 
+    /// <summary>The player reports the media ended (MediaEnded): a pending Play goes with the item, as on the screen.</summary>
+    public void OnMediaEnded() => Update(() => _intent.Clear());
+
     public void OnEnded(EndReason reason, string? detail)
     {
         if (reason != EndReason.SourceFailed) return; // the demuxer finishing is not an error, nor "finished"

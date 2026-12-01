@@ -17,12 +17,12 @@ release pipeline. Left over:
 - winget, once the first release is published (`wingetcreate new`, by the owner); the Microsoft Store and auto-update are later.
 - Local-file associations (`.mkv`, `.mp4`): one row each in `RegistrationEntries`.
 - TMDB is the fallback title source if Cinemeta (Stremio's undocumented metadata add-on, with no stated terms or rate limits) ever changes or throttles. TMDB is a documented API, but it needs an API key (one shipped in an open-source binary, or per-user keys) and an attribution line. Owner decision 2026-12-01: keep Cinemeta for M5.
-- A held Play (`PlayIntent`): Windows' media keys and the media overlay (`MediaPlayer.CommandManager`, on by default) play and
-  pause the player without going through the toggle, so the intent doesn't see them. A media-key Pause while a Play is held leaves
-  the screen showing the wait instead of the paused card until the next toggle or Playing. Route the command manager's Play and
-  Pause through the toggle, or turn it off.
 - Owner check for the held Play: on a cold stream that stalls, pause, then Play: the paused card goes and "Buffering…" shows after
-  1 s; a second press pauses; playback starts by itself when data arrives; at the 90 s give-up the error card shows.
+  1 s; a second press pauses; playback starts by itself when data arrives; at the 90 s give-up the error card shows. Repeat with
+  the keyboard's media play/pause key.
+- At the 90 s give-up Media Foundation can raise `MediaEnded` (the position jumps to the duration), and its handler clears the
+  item's resume entry (`ResumeTracker.OnEnded`): a mid-film give-up can lose the saved point. Ignore `MediaEnded` after a
+  `SourceFailed` end.
 - Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
 
 ## Engine

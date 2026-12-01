@@ -352,14 +352,21 @@ public class SeekTests
         }
     }
 
-    [FfmpegFact]
-    public async Task A_play_held_behind_a_stalled_start_is_applied_when_the_start_lands()
+    /// <param name="pauseAgain">
+    /// False: Pause, then Play while the start is held; it must play once the start lands, with no second Play. True:
+    /// Pause, Play, Pause; it must stay paused. Together they show Media Foundation keeps the commands and applies the
+    /// last one: neither "it drops the held Play" (false would never play) nor "it ignores the commands and carries on
+    /// playing" (true would play) fits both.
+    /// </param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Commands_held_behind_a_stalled_start_apply_the_last_one_when_it_lands(bool pauseAgain)
     {
         // The M5 acceptance stall: a start (Media Foundation's own re-seek) sat behind a stalled stream, the user paused,
-        // then pressed Play, and the player kept reporting Paused. The Play is held, not dropped: once the start lands,
-        // playback runs with no second Play. So the app re-issues nothing (a re-issue would also override a pause pressed
-        // meanwhile); the screen follows the user's Play while the player holds it (PlayIntent). Causal: the stall holds
-        // until the test releases it, and Play is called exactly once after the pause.
+        // then pressed Play, and the player kept reporting Paused. So the app re-issues nothing (a re-issue would override a
+        // pause pressed meanwhile); the screen follows the user's intent while the player holds it (PlayIntent). Causal:
+        // the commands are issued while the stall holds the start, and only the test's release lets it land.
         foreach (var env in new[] { await PlaybackEnvironment.DetectAsync(), new PlaybackEnvironment(false, false) })
         {
             var file = new StallableSource(SyntheticClips.HevcEac3LongMkv());
@@ -368,23 +375,54 @@ public class SeekTests
             await session.PlayAsync();
             await session.PlayingOnAsync($"playback under way ({env})");
 
+            // From here: the source's landings, Media Foundation's Starting and Paused requests, and the player's states.
+            var events = new ConcurrentQueue<string>();
+            source.SeekLanded += (_, _) => events.Enqueue("landed");
+            source.Mss.Starting += (_, e) => events.Enqueue(e.Request.StartPosition is null ? "resume" : "start");
+            source.Mss.Paused += (_, _) => events.Enqueue("source paused");
+            session.PlaybackSession.PlaybackStateChanged += (s, _) => events.Enqueue($"state {s.PlaybackState}");
+            string Trace() => $"events=[{string.Join(", ", events)}] {session}";
+            string[] AfterLanding() => events.SkipWhile(e => e != "landed").ToArray();
+
             file.Stall();
             int interrupts = file.Interrupts;
             session.PlaybackSession.Position = TimeSpan.FromSeconds(20);
             await session.UntilAsync(() => file.HoldsTheSeek(interrupts), $"the start held at the stalled source ({env})");
             await session.PauseAsync();
-            int landings = session.Landings.Count;
-            session.Play(); // held: its start can't land while the stall holds
-            Assert.Equal(landings, session.Landings.Count);
+            session.Play();
+            if (pauseAgain) session.Pause();
+            // Issued while the start was still open: nothing has released the stall, so the seek's read still waits.
+            Assert.True(file.HoldsTheSeek(interrupts), $"({env}) {Trace()}");
+            Assert.DoesNotContain("landed", events);
 
             file.Release();
-            await session.UntilAsync(() => session.Landings.Count > landings, $"the held start landing ({env})");
-            int frames = session.Frames;
-            await session.UntilAsync(
-                () => session.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && session.Frames >= frames + 10,
-                $"playback running after the landing, with no second Play ({env})");
-            Assert.True(session.Position >= TimeSpan.FromSeconds(20) - Gop, $"({env}) {session}");
-            Assert.True(session.Failure is null, $"({env}) {session}");
+            await session.UntilAsync(() => events.Contains("landed"), $"the held start landing ({env})");
+            if (!pauseAgain)
+            {
+                int frames = session.Frames;
+                await session.UntilAsync(
+                    () => session.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && session.Frames >= frames + 10,
+                    $"playback running after the landing, with no second Play ({env})");
+                Assert.True(session.Position >= TimeSpan.FromSeconds(20) - Gop, $"({env}) {Trace()}");
+            }
+            else
+            {
+                // The held Play is applied (a resume Starting), then the later Pause (the source paused after it): the
+                // last command wins, and no Playing is reported after the landing.
+                await session.UntilAsync(
+                    () => AfterLanding() is var after && Array.IndexOf(after, "resume") is var r and >= 0 &&
+                          Array.IndexOf(after, "source paused", r) >= 0 &&
+                          session.PlaybackSession.PlaybackState == MediaPlaybackState.Paused,
+                    $"the held Play, then the Pause, applied after the landing ({env}): {Trace()}");
+                Assert.DoesNotContain("state Playing", AfterLanding());
+                // Still a working player that was paused: one Play now runs it.
+                int frames = session.Frames;
+                session.Play();
+                await session.UntilAsync(
+                    () => session.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && session.Frames >= frames + 10,
+                    $"playback running after a Play once paused ({env})");
+            }
+            Assert.True(session.Failure is null, $"({env}) {Trace()}");
         }
     }
 

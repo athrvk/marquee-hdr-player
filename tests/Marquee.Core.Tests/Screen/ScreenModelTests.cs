@@ -352,6 +352,28 @@ public class ScreenModelTests
     }
 
     [Fact]
+    public void A_media_key_pause_while_a_play_is_held_shows_the_paused_card()
+    {
+        // Windows' media keys go through the same paths: Pause is UserPaused, Play is PlayRequested.
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        m.PlayRequested(); // media-key Play while the player holds it
+        Assert.Equal(Card.None, m.State.Card);
+        m.UserPaused(); // media-key Pause
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false));
+    }
+
+    [Fact]
+    public void The_toggle_does_nothing_once_disposed()
+    {
+        var (m, _, _) = Create();
+        m.Dispose();
+        Assert.Equal(PlayToggle.None, m.TogglePlay(playerRunning: true));
+        Assert.Equal(PlayToggle.None, m.TogglePlay(playerRunning: false));
+    }
+
+    [Fact]
     public void The_error_card_wins_over_a_held_play()
     {
         var (m, _, _) = Create();
