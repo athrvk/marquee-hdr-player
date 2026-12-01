@@ -865,7 +865,7 @@ public sealed partial class MainWindow : Window
 
             // Opening reads the container synchronously (a network source can block for a long time): keep it off the UI thread.
             // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see MediaPipeline.Open).
-            var pipeline = await Task.Run(() => MediaPipeline.Open(launch.Source, env, carry, _ui, IsCurrent));
+            var pipeline = await Task.Run(() => MediaPipeline.Open(launch.Source!, env, carry, _ui, IsCurrent));
             if (_closed)
             {
                 pipeline.Dispose();

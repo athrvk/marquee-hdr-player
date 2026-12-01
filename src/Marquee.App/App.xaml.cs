@@ -43,7 +43,17 @@ public partial class App : Application
 
         LaunchArgs? launch = null;
         string? error = null;
-        try { launch = LaunchArgs.Parse(raw); }
+        try
+        {
+            launch = LaunchArgs.Parse(raw);
+            // The ready screen replaces this card later; until then a launch without a source is the old error.
+            if (launch.Source is null)
+            {
+                launch = null;
+                error = "No source given. Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check] [--seek-test] [--volume-check]";
+                AppLog.Error($"launch args: {error}");
+            }
+        }
         catch (Exception ex) when (ex is ArgumentException or InvalidDataException or IOException)
         {
             error = ex.Message;
