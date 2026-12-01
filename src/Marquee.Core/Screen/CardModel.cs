@@ -1,5 +1,6 @@
 using System.Globalization;
 using Marquee.Core.Demux;
+using Marquee.Core.Identity;
 using Marquee.Core.Tracks;
 using Marquee.Core.Video;
 
@@ -73,6 +74,31 @@ public static class CardModel
             1 or 2 => "STEREO", // 0 is an unknown layout: no chip rather than a guess
             _ => null,
         };
+    }
+
+    /// <summary>The card's episode line: "S1 · E3 "The Pass"", "S2 · E5–6", or null for a movie.</summary>
+    public static string? EpisodeLine(TitleInfo t)
+    {
+        if (t.Season is null) return null;
+        var inv = CultureInfo.InvariantCulture;
+        var line = string.Create(inv, $"S{t.Season} · E");
+        line += t.Episodes.Count switch
+        {
+            0 => "?",
+            1 => t.Episodes[0].ToString(inv),
+            _ => t.Episodes[0].ToString(inv) + "–" + t.Episodes[^1].ToString(inv),
+        };
+        return string.IsNullOrEmpty(t.EpisodeTitle) ? line : line + " \"" + t.EpisodeTitle + "\"";
+    }
+
+    /// <summary>The line on the finished card: "Finished", "Finished · Title", or "Finished · Title · S1 E3" for an episode.</summary>
+    public static string FinishedLine(TitleInfo? t)
+    {
+        if (t is null) return "Finished";
+        var line = "Finished · " + t.Title;
+        if (t.Season is not null && t.Episodes.Count > 0)
+            line += string.Create(CultureInfo.InvariantCulture, $" · S{t.Season} E{t.Episodes[0]}");
+        return line;
     }
 
     /// <summary>Elapsed time. The format follows the total; with an unknown total it follows the position.</summary>
