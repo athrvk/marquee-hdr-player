@@ -63,9 +63,6 @@ public sealed partial class CinemetaClient(
         return NonAlphanumeric().Replace(sb.ToString(), " ").Trim();
     }
 
-    [GeneratedRegex(@"[A-Za-z]")]
-    private static partial Regex LatinLetter();
-
     private static bool YearMismatch(int? wanted, int? candidate) =>
         wanted is int w && candidate is int c && Math.Abs(w - c) > 1;
 
@@ -88,7 +85,7 @@ public sealed partial class CinemetaClient(
         var wanted = Normalize(release.Title);
         // A non-Latin title (a localized release name) can't equal Cinemeta's English name; Cinemeta's search does
         // understand it, so a lone, year-consistent result is trusted (acceptance finding, 2026-12-01).
-        var nonLatin = !LatinLetter().IsMatch(release.Title);
+        var nonLatin = wanted.Any(char.IsLetter) && !wanted.Any(c => c is >= 'a' and <= 'z');
         var candidates = new List<(string Id, int? Year)>();
         string? id = null;
         foreach (var m in metas.EnumerateArray())

@@ -207,9 +207,11 @@ owner hasn't dismissed it for this version:
 - `https://v3-cinemeta.strem.io/catalog/{movie|series}/top/search={query}.json`, then `meta/{type}/{id}.json` for the episode
   title and synopsis;
 - accept a match only if the normalized title is equal, and the year is within ±1 when present (the normalization keeps
-  letters and digits of any script);
+  letters and digits of any script; Latin letters that do not decompose, such as ø, ß, æ or ł, are now kept rather than
+  turned into spaces, so those titles' cache keys changed once);
 - **acceptance finding (2026-12-01):** a non-Latin title (no `A-Za-z` letter at all, e.g. a localized release name) can never
-  equal Cinemeta's English name, but Cinemeta's search understands it. When the rule above finds nothing, accept the first
+  equal Cinemeta's English name (the test is on the normalized title: at least one letter and no `a-z`, so digit-only titles
+  such as "1917" do not qualify), but Cinemeta's search understands it. When the rule above finds nothing, accept the first
   candidate only if the search returned exactly one candidate and its year is within ±1 when the release has a year; otherwise
   no match. The card then shows Cinemeta's name. A title with no letters or digits at all is still never looked up;
 - cache answers (by normalized query) in `AppPaths.CinemetaCache` for 30 days *(my call)*; a failure is cached for 1 hour
