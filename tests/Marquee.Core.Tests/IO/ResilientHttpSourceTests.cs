@@ -548,4 +548,79 @@ public class ResilientHttpSourceTests
         Assert.Equal(data, received.ToArray());
         Assert.Empty(probe.States);
     }
+
+    [Fact]
+    public void First_response_info_carries_length_file_name_and_media_type()
+    {
+        var handler = new FakeHttpHandler(RandomBytes(64 * 1024))
+        {
+            ContentDisposition = "attachment; filename=\"Northbound.S01E03.mkv\"",
+            MediaType = "video/x-matroska",
+        };
+        using var rig = Create(handler);
+
+        Assert.Null(rig.Source.FirstResponse);
+        Bounded(() => rig.Source.Read(new byte[1024]));
+
+        Assert.Equal(new HttpResponseInfo(65536, "Northbound.S01E03.mkv", "video/x-matroska"), rig.Source.FirstResponse);
+    }
+
+    [Fact]
+    public void Filename_star_wins_over_filename()
+    {
+        var handler = new FakeHttpHandler(RandomBytes(4096))
+        {
+            ContentDisposition = "attachment; filename=\"x.mkv\"; filename*=UTF-8''Northbound%20S01E03.mkv",
+        };
+        using var rig = Create(handler);
+
+        Bounded(() => rig.Source.Read(new byte[16]));
+
+        Assert.Equal("Northbound S01E03.mkv", rig.Source.FirstResponse?.FileName);
+    }
+
+    [Fact]
+    public void First_response_info_is_kept_after_a_seek()
+    {
+        var handler = new FakeHttpHandler(RandomBytes(64 * 1024))
+        {
+            ContentDisposition = "attachment; filename=\"Northbound.S01E03.mkv\"",
+        };
+        using var rig = Create(handler);
+        Bounded(() => rig.Source.Read(new byte[16]));
+        var before = rig.Source.FirstResponse;
+
+        Bounded(() => rig.Source.Seek(4096));
+        Bounded(() => rig.Source.Read(new byte[16]));
+
+        Assert.NotNull(before);
+        Assert.Same(before, rig.Source.FirstResponse);
+        Assert.Equal(2, handler.RequestCount);
+    }
+
+    [Fact]
+    public void No_content_disposition_gives_no_file_name()
+    {
+        using var rig = Create(new FakeHttpHandler(RandomBytes(4096)));
+
+        Bounded(() => rig.Source.Read(new byte[16]));
+
+        Assert.NotNull(rig.Source.FirstResponse);
+        Assert.Null(rig.Source.FirstResponse!.FileName);
+        Assert.Null(rig.Source.FirstResponse.MediaType);
+    }
+
+    [Fact]
+    public void Folder_parts_are_stripped_from_the_file_name()
+    {
+        var handler = new FakeHttpHandler(RandomBytes(4096))
+        {
+            ContentDisposition = "attachment; filename=\"some/dir\\Northbound.S01E03.mkv\"",
+        };
+        using var rig = Create(handler);
+
+        Bounded(() => rig.Source.Read(new byte[16]));
+
+        Assert.Equal("Northbound.S01E03.mkv", rig.Source.FirstResponse?.FileName);
+    }
 }

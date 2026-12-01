@@ -228,6 +228,7 @@ public sealed class MarqueeSource : IDisposable
 
         demuxer.SetActiveStreams(lanes.Select(l => l.Index).ToHashSet());
 
+        ContainerTitle = demuxer.Title;
         _duration = demuxer.Duration;
         _canSeek = CanSeekWith(source, demuxer);
         _indexReady = !demuxer.LoadsIndexOnFirstSeek;
@@ -302,6 +303,9 @@ public sealed class MarqueeSource : IDisposable
     /// counted.
     /// </summary>
     public TrackCatalog Tracks { get; }
+
+    /// <summary>The container's own title tag, trimmed; null when absent or blank. Set at <see cref="Open(IByteSource, PlaybackEnvironment)"/>, never changes.</summary>
+    public string? ContainerTitle { get; }
 
     /// <summary>
     /// The audio track's position among the audio descriptors, which is its index in <c>MediaPlaybackItem.AudioTracks</c>

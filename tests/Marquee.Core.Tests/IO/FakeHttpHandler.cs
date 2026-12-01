@@ -64,6 +64,12 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
     /// <summary>When a body reaches this offset the server dies: that connection is reset, every later request refused.</summary>
     public long? DieAt { get; init; }
 
+    /// <summary>Content-Disposition header sent on every 200/206 response (null: none).</summary>
+    public string? ContentDisposition { get; init; }
+
+    /// <summary>Content-Type sent on every 200/206 response (null: none).</summary>
+    public string? MediaType { get; init; }
+
     /// <summary>Start offset of the Range header of each request, in order.</summary>
     public IReadOnlyList<long> RangeStarts
     {
@@ -152,6 +158,16 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
         if (!step.OmitLength)
         {
             content.Headers.ContentLength = remaining;
+        }
+
+        if (MediaType is { } mediaType)
+        {
+            content.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+        }
+
+        if (ContentDisposition is { } disposition)
+        {
+            content.Headers.TryAddWithoutValidation("Content-Disposition", disposition);
         }
 
         var response = new HttpResponseMessage(partial ? HttpStatusCode.PartialContent : HttpStatusCode.OK) { Content = content };
