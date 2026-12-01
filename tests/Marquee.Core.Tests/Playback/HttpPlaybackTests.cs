@@ -12,6 +12,7 @@ namespace Marquee.Core.Tests.Playback;
 /// pauses hold until the test releases them, and the HTTP source's clock moves only when the test fires a stall
 /// (<see cref="NetworkRig"/>): every outcome follows from the order of events, never from how fast the machine is.
 /// </summary>
+[Trait("Category", "Playback")]
 public class HttpPlaybackTests
 {
     [FfmpegFact]

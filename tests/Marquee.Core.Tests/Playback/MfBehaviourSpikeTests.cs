@@ -32,6 +32,7 @@ namespace Marquee.Core.Tests.Playback;
 /// <see cref="MarqueeSource"/> in <see cref="AudioSwitchTests"/>, so the rig's versions of those were removed.
 /// </para>
 /// </summary>
+[Trait("Category", "Playback")]
 public class MfBehaviourSpikeTests(ITestOutputHelper output)
 {
     /// <summary>

@@ -14,6 +14,7 @@ namespace Marquee.Core.Tests.Playback;
 /// Every wait is a condition under the hang guard, and every "promptly" or "only after" is shown causally: a stalled
 /// source or a paused server holds until the test releases it.
 /// </summary>
+[Trait("Category", "Playback")]
 public class SeekTests
 {
     private static readonly TimeSpan Gop = TimeSpan.FromSeconds(2);
