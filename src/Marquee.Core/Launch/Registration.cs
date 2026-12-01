@@ -106,9 +106,10 @@ public sealed class Registration(
         restorePendingHdr();
         if (packaged) return;
 
-        if (Check() == RegistrationState.OtherValid)
+        var state = Check();
+        if (state != RegistrationState.Ours)
         {
-            log?.Invoke("registration: another copy owns it, left alone");
+            log?.Invoke($"registration: {state}, not ours, left alone");
             return;
         }
         foreach (var tree in OwnedTrees) registry.DeleteTree(tree);

@@ -159,6 +159,30 @@ public class RegistrationTests
     }
 
     [Fact]
+    public void Unregister_with_a_dead_owner_removes_nothing()
+    {
+        var rig = new Rig();
+        rig.Reg.SeedAll(OtherExe); // OtherExe does not exist
+        rig.Make().Unregister(() => rig.Reg.Log.Add("hdr"));
+        Assert.Equal(["hdr"], rig.Reg.Log);
+        AssertAllRows(rig.Reg, OtherExe);
+        Assert.Equal(0, rig.Notified);
+    }
+
+    [Fact]
+    public void Unregister_with_nothing_registered_removes_nothing()
+    {
+        var rig = new Rig();
+        rig.Reg.Seed(@"Software\Classes\.m3u\OpenWithProgids", "VLC.m3u", "");
+        rig.Reg.Seed(@"Software\RegisteredApplications", "VLC", @"Software\VLC\Capabilities");
+        rig.Make().Unregister(() => rig.Reg.Log.Add("hdr"));
+        Assert.Equal(["hdr"], rig.Reg.Log);
+        Assert.Equal("", rig.Reg.GetString(@"Software\Classes\.m3u\OpenWithProgids", "VLC.m3u"));
+        Assert.Equal(@"Software\VLC\Capabilities", rig.Reg.GetString(@"Software\RegisteredApplications", "VLC"));
+        Assert.Equal(0, rig.Notified);
+    }
+
+    [Fact]
     public void Nothing_ever_touches_UserChoice()
     {
         var rig = new Rig();
