@@ -16,7 +16,7 @@ static class AppLog
         {
             Directory.CreateDirectory(folder);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception)
         {
             return; // logging must never take the player down
         }
@@ -37,6 +37,6 @@ static class AppLog
         {
             lock (Gate) File.AppendAllText(_filePath, line + Environment.NewLine);
         }
-        catch (IOException) { /* logging must never take the player down */ }
+        catch (Exception) { /* logging must never take the player down */ }
     }
 }

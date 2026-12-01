@@ -296,6 +296,9 @@ public sealed partial class MainWindow : Window
             _title = null;
             _localName = null;
             _itemStarted = false;
+            // The old item's HDR kind is no longer known: a window move before the new item's PrepareDisplayAsync leaves
+            // the display alone. (_hdrTarget stays: PrepareDisplayAsync sets both again.)
+            _contentIsHdr = null;
             lock (_resumeGate)
             {
                 _resumeLandPending = false;
@@ -329,6 +332,7 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             AppLog.Error($"replace failed: {ex}");
+            if (_tickets.IsLatest(ticket)) _opening = false; // or Retry stays blocked for good
             if (!_closed && _tickets.IsLatest(ticket)) ShowError(ErrorMessages.Unexpected);
         }
     }
@@ -463,7 +467,7 @@ public sealed partial class MainWindow : Window
         AppLog.Info($"first-run card: default={(isDefault ? "yes" : "no")} (re-checked on activation)");
     }
 
-    /// <summary>Reads the .m3u UserChoice (read only); a failure reads as "not the default", never a crash.</summary>
+    /// <summary>Reads the .m3u UserChoiceLatest, then UserChoice (read only); a failure reads as "not the default", never a crash.</summary>
     bool IsM3uDefault()
     {
         try
@@ -1767,7 +1771,8 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// The launch's auto-HDR rule for an item (UI thread): <see cref="HdrSession.PrepareFor"/> before its item is set; when
-    /// it switched HDR on, wait for the display (<paramref name="ticket"/>: a newer launch ends the wait).
+    /// it switched HDR on, or HDR content finds HDR already on, wait for the display (<paramref name="ticket"/>: a newer
+    /// launch ends the wait).
     /// </summary>
     async Task PrepareDisplayAsync(bool contentIsHdr, int ticket)
     {
@@ -1782,10 +1787,17 @@ public sealed partial class MainWindow : Window
             $"contentIsHdr={contentIsHdr} displayKind={CurrentColorKind()}");
         var stableId = _display.StableId(t);
         AppLog.Info($"hdr: stableId={stableId ?? "none"} resolvesBack={(stableId is null ? "n/a" : (_display.Resolve(stableId) == t).ToString())}");
-        if (_hdr.PrepareFor(t, contentIsHdr)) await WaitForHdrAsync(ticket);
+        var switched = _hdr.PrepareFor(t, contentIsHdr);
+        // Also when HDR is already on: a newer launch may have ended the previous item's wait before the display reported
+        // HDR (the switch was that item's, so PrepareFor now finds HDR on and returns false). In the steady state the wait
+        // returns at once, since the window's display already reports HDR.
+        if (switched || (contentIsHdr && _display.IsHdrEnabled(t))) await WaitForHdrAsync(ticket);
     }
 
-    /// <summary>After a switch, give Windows up to 3 s to report the window's display as HDR (less once a newer open took over).</summary>
+    /// <summary>
+    /// Give Windows up to 3 s to report the window's display as HDR (less once a newer open took over); at once when it
+    /// already does.
+    /// </summary>
     async Task WaitForHdrAsync(int ticket)
     {
         try
@@ -1895,6 +1907,13 @@ public sealed partial class MainWindow : Window
         };
         _player.MediaEnded += (_, _) =>
         {
+            // Only for the current pipeline's item, as MediaFailed: a replaced item's end must not show the end card or
+            // clear the new item's resume entry.
+            if (_onPlayer is not { } onPlayer || !IsCurrent(onPlayer))
+            {
+                AppLog.Warn("MediaEnded for a replaced item, ignored");
+                return;
+            }
             AppLog.Info("MediaEnded");
             _seekTest?.Abort("MediaEnded");
             _screen.OnEnded();
