@@ -35,6 +35,17 @@ the details.
 - **Display safety:** never toggle Windows HDR from automated tests, and use SDR clips for unattended app launches.
 - Marquee leaves choosing streams to Stremio: no torrent search, download or source tooling.
 
+## Releasing
+
+Releases are cut from a tag. The `Release` workflow builds the zip, the per-user installer and `SHA256SUMS` into a **draft** GitHub Release.
+
+1. Run the full local suite, `Playback` tests included: `dotnet test tests/Marquee.Core.Tests -c Release`. It must show 0 failed and 0 skipped.
+2. Owner acceptance is done (see `docs/acceptance/`).
+3. Tag the commit `vX.Y.Z` (`v0.5.0` is the first) and push the tag.
+4. When the workflow finishes, open the draft release and check its assets (`Marquee-X.Y.Z-win-x64.zip`, `Marquee-X.Y.Z-setup.exe`) and `SHA256SUMS`.
+5. Publish the draft.
+6. After the first release, submit to winget with `wingetcreate new` (owner).
+
 ## Where the docs live
 
 | Path | What |

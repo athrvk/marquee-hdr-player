@@ -1,3 +1,4 @@
+using Marquee.Core.Playback;
 using Marquee.Core.Screen;
 using Microsoft.Extensions.Time.Testing;
 
@@ -27,6 +28,100 @@ public class ScreenModelTests
     {
         var (m, _, _) = Create();
         Assert.Equal(new ScreenState(Card.None, false, false, false, false, null, null, Retrying: false), m.State);
+    }
+
+    // ---- the ready screen and the first-run card (M5) ----
+
+    [Fact]
+    public void The_ready_screen_never_shows_the_bar_and_keeps_the_cursor()
+    {
+        var (m, clock, _) = Create(started: false);
+        m.SetReady(true);
+        Assert.True(m.State.CursorVisible);
+        m.PointerMoved();
+        Assert.False(m.State.BarVisible);
+        clock.Advance(ScreenModel.IdleHide * 2);
+        Assert.True(m.State.CursorVisible); // nothing plays: the cursor never hides
+        Assert.Equal(Card.None, m.State.Card);
+        m.SetReady(false); // a source opens from the ready screen
+        m.PointerMoved();
+        Assert.True(m.State.BarVisible);
+    }
+
+    [Fact]
+    public void The_first_run_card_keeps_the_cursor_and_leaves_the_playback_card_as_it_is()
+    {
+        var (m, clock, seen) = Create();
+        m.SetPaused(true);
+        m.SetSetupCardOpen(true);
+        Assert.True(m.State.SetupCard);
+        Assert.Equal(Card.Paused, m.State.Card); // the keys still act on the paused card under it
+        Assert.True(m.State.CursorVisible);
+        m.SetPaused(false);
+        m.PointerMoved();
+        clock.Advance(ScreenModel.IdleHide * 2);
+        Assert.True(m.State.CursorVisible); // the card's buttons stay reachable
+        m.SetSetupCardOpen(false);
+        Assert.False(m.State.SetupCard);
+        Assert.False(m.State.CursorVisible);
+        Assert.Contains(seen, s => s.SetupCard);
+    }
+
+    [Fact]
+    public void Error_outranks_the_setup_card()
+    {
+        var (m, _, _) = Create();
+        m.SetSetupCardOpen(true);
+        m.OnSourceError("The stream stopped");
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.False(m.State.SetupCard); // one card: the error card, with its own dim only
+        Assert.True(m.State.CursorVisible);
+        m.Retrying(true); // reconnecting is the error card too
+        Assert.False(m.State.SetupCard);
+        m.Retrying(false); // the new media attached: the first-run card comes back
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.True(m.State.SetupCard);
+        m.OnSourceError("The stream stopped");
+        m.ClearError();
+        Assert.True(m.State.SetupCard);
+    }
+
+    [Fact]
+    public void The_setup_card_outranks_the_finished_and_paused_cards_without_changing_them()
+    {
+        var (m, _, _) = Create();
+        m.SetSetupCardOpen(true);
+        m.SetPaused(true);
+        Assert.True(m.State.SetupCard);
+        Assert.Equal(Card.Paused, m.State.Card); // Space still plays, Enter still acts on it
+        m.OnEnded();
+        Assert.True(m.State.SetupCard);
+        Assert.Equal(Card.Finished, m.State.Card);
+    }
+
+    [Fact]
+    public void The_buffering_line_still_shows_with_the_setup_card()
+    {
+        var (m, _, _) = Create();
+        m.SetSetupCardOpen(true);
+        m.SetBufferingLine(true);
+        Assert.True(m.State.SetupCard);
+        Assert.True(m.State.BufferingLine); // the view places it below the first-run card
+    }
+
+    [Fact]
+    public void The_notice_still_shows_with_the_setup_card()
+    {
+        var (m, clock, _) = Create();
+        m.SetSetupCardOpen(true);
+        m.ShowNotice(Notices.Resumed(new TimeSpan(0, 42, 10), new TimeSpan(1, 50, 41)), Notices.ResumedLife);
+        Assert.True(m.State.SetupCard);
+        Assert.Equal("Resumed from 0:42:10 · Home to start over", m.State.Notice); // the view places it below the card
+        Assert.Equal(NoticeSpot.BelowSetupCard, NoticePlacement.For(m.State));
+        clock.Advance(Notices.ResumedLife - TimeSpan.FromTicks(1));
+        Assert.NotNull(m.State.Notice);
+        clock.Advance(TimeSpan.FromTicks(1));
+        Assert.Null(m.State.Notice);
     }
 
     [Fact]
@@ -162,6 +257,131 @@ public class ScreenModelTests
         Assert.False(m.State.BufferingLine);
         m.ClearError();
         m.SetBufferingLine(false);
+        Assert.False(m.State.BufferingLine);
+    }
+
+    // ---- a play the player holds (its start is waiting on the network) ----
+
+    [Fact]
+    public void The_toggle_pauses_a_running_player_and_plays_a_paused_one()
+    {
+        var (m, _, _) = Create();
+        Assert.Equal(PlayToggle.Pause, m.TogglePlay(playerRunning: true));
+        m.SetPaused(true);
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false));
+    }
+
+    [Fact]
+    public void A_play_the_player_holds_drops_the_paused_card_and_lets_the_buffering_line_show()
+    {
+        // The owner's stall: Media Foundation keeps reporting Paused after Play while a start of its own waits on the
+        // stalled network. The screen follows the user's Play: no paused card, no dim, and the buffering line may show.
+        var (m, _, _) = Create();
+        m.TogglePlay(playerRunning: true);
+        m.SetPaused(true);
+        m.SetBufferingLine(true); // starved, but paused: PlaybackStatus keeps it off; here the model's own rule is tested
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.False(m.State.BufferingLine);
+
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false));
+        Assert.Equal(Card.None, m.State.Card); // the player still reports Paused
+        Assert.False(m.State.Dim);
+        Assert.True(m.State.BufferingLine);
+    }
+
+    [Fact]
+    public void A_second_toggle_while_the_play_is_held_pauses_again()
+    {
+        var (m, _, _) = Create();
+        m.TogglePlay(playerRunning: true);
+        m.SetPaused(true);
+        m.TogglePlay(playerRunning: false); // held: the player still reports Paused
+        Assert.Equal(PlayToggle.Pause, m.TogglePlay(playerRunning: false));
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false));
+        Assert.Equal(Card.None, m.State.Card);
+    }
+
+    [Fact]
+    public void A_held_play_shows_no_card_through_the_landing_and_ends_at_playing()
+    {
+        // When the start lands, Media Foundation reports Buffering, Paused, then Playing: the passing Paused is no pause.
+        var (m, _, seen) = Create();
+        m.TogglePlay(playerRunning: true);
+        m.SetPaused(true);
+        m.TogglePlay(playerRunning: false);
+        seen.Clear();
+        m.SetPaused(false);
+        m.SetPaused(true);
+        m.SetPaused(false);
+        m.OnPlaying();
+        Assert.DoesNotContain(seen, s => s.Card != Card.None || s.Dim);
+        m.SetPaused(true); // a later Paused (Windows' media keys, say) is a pause again
+        Assert.Equal(Card.Paused, m.State.Card);
+    }
+
+    [Fact]
+    public void A_play_the_app_asks_for_counts_like_the_users()
+    {
+        // A Retry's or a resumed open's start: the app's own Play after a seek, held while the seek waits on the network.
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        Assert.Equal(Card.Paused, m.State.Card);
+        m.PlayRequested();
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.Equal(PlayToggle.Pause, m.TogglePlay(playerRunning: false));
+    }
+
+    [Fact]
+    public void Reopening_and_the_end_drop_a_held_play()
+    {
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        m.PlayRequested();
+        m.OnEnded();
+        Assert.Equal(Card.Finished, m.State.Card);
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false)); // the held play went with the end
+        m.Reopening();
+        m.OnPlaying();
+        m.SetPaused(true);
+        Assert.Equal(Card.Paused, m.State.Card);
+        m.PlayRequested();
+        m.Reopening(); // a Retry: the new item's opening rule, with no held play from the old one
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false));
+    }
+
+    [Fact]
+    public void A_media_key_pause_while_a_play_is_held_shows_the_paused_card()
+    {
+        // Windows' media keys go through the same paths: Pause is UserPaused, Play is PlayRequested.
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        m.PlayRequested(); // media-key Play while the player holds it
+        Assert.Equal(Card.None, m.State.Card);
+        m.UserPaused(); // media-key Pause
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false));
+    }
+
+    [Fact]
+    public void The_toggle_does_nothing_once_disposed()
+    {
+        var (m, _, _) = Create();
+        m.Dispose();
+        Assert.Equal(PlayToggle.None, m.TogglePlay(playerRunning: true));
+        Assert.Equal(PlayToggle.None, m.TogglePlay(playerRunning: false));
+    }
+
+    [Fact]
+    public void The_error_card_wins_over_a_held_play()
+    {
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        m.TogglePlay(playerRunning: false);
+        m.SetBufferingLine(true);
+        m.OnSourceError("Stream stopped responding");
+        Assert.Equal(Card.Error, m.State.Card);
         Assert.False(m.State.BufferingLine);
     }
 
@@ -327,6 +547,17 @@ public class ScreenModelTests
         m.ShowNotice("Volume 70%");
         c.Advance(S(1.4));
         Assert.Equal("Volume 70%", m.State.Notice);
+        c.Advance(S(0.1));
+        Assert.Null(m.State.Notice);
+    }
+
+    [Fact]
+    public void A_notice_with_its_own_life_stays_exactly_that_long()
+    {
+        var (m, c, _) = Create();
+        m.ShowNotice("Resumed", S(3));
+        c.Advance(S(2.9));
+        Assert.Equal("Resumed", m.State.Notice);
         c.Advance(S(0.1));
         Assert.Null(m.State.Notice);
     }

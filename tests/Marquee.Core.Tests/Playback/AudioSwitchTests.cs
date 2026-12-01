@@ -92,6 +92,7 @@ public class AudioSwitchTests(ITestOutputHelper output)
         }
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Switching_while_playing_swaps_the_lane_in_the_second_seek_and_back_and_plays_to_the_end()
     {
@@ -154,6 +155,7 @@ public class AudioSwitchTests(ITestOutputHelper output)
         }
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Switching_while_paused_waits_for_play()
     {
@@ -188,6 +190,7 @@ public class AudioSwitchTests(ITestOutputHelper output)
         Assert.True(session.Failure is null, session.ToString());
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Switching_during_a_stall_lands_once_the_source_is_back()
     {
@@ -220,6 +223,7 @@ public class AudioSwitchTests(ITestOutputHelper output)
         }
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Subtitle_tracks_stay_active_across_a_switch()
     {
@@ -267,6 +271,7 @@ public class AudioSwitchTests(ITestOutputHelper output)
         Assert.Equal(EngSurround, source.SelectedAudio?.StreamIndex);
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task The_ranked_pick_is_selected_without_a_switch()
     {

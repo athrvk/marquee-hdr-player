@@ -1,3 +1,5 @@
+using Marquee.Core.Playback;
+
 namespace Marquee.Core.Screen;
 
 public enum Card { None, Paused, Finished, Error }
@@ -6,9 +8,15 @@ public enum Card { None, Paused, Finished, Error }
 /// A Retry is reopening the media: the error card stays with <see cref="ScreenModel.ReconnectingLine"/> as its line and its
 /// Retry disabled (Close stays live), until the new media attaches or fails.
 /// </param>
+/// <param name="SetupCard">
+/// The first-run card shows (M5). Precedence: Error &gt; the first-run card &gt; Finished and Paused. It is open and no error
+/// card shows: the error card hides it (and its dim) until the error clears. While it shows, the view draws it instead of
+/// the Finished or Paused card and the notice; the buffering line still shows, placed below it. <see cref="Card"/> is
+/// unchanged by it: the keys still act on the card under it.
+/// </param>
 public sealed record ScreenState(
     Card Card, bool Dim, bool BarVisible, bool CursorVisible, bool BufferingLine, string? Notice, string? ErrorMessage,
-    bool Retrying = false);
+    bool Retrying = false, bool SetupCard = false);
 
 public enum TapResult { None, TogglePlay, ClosePanel }
 
@@ -33,8 +41,9 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     public const string ReconnectingLine = "Reconnecting…";
 
     private readonly object _gate = new();
-    private bool _paused, _started, _userPaused, _buffering, _ended;
-    private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying;
+    private bool _started, _userPaused, _buffering, _ended;
+    private PlayIntent _intent; // paused: the player reports Paused and no Play is pending
+    private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying, _ready, _setupCard;
     private string? _notice, _error, _pendingPlayerError;
     private ITimer? _idleTimer, _noticeTimer, _errorTimer;
     private int _idleEpoch, _noticeEpoch, _errorEpoch;
@@ -45,26 +54,69 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     /// <summary>
     /// The player reports Paused (true) or any other state (false). Opening passes through Paused before the first Playing:
-    /// until <see cref="OnPlaying"/> or <see cref="UserPaused"/>, that is not shown as a pause.
+    /// until <see cref="OnPlaying"/> or <see cref="UserPaused"/>, that is not shown as a pause. Nor is it while a Play is
+    /// pending (<see cref="PlayIntent"/>): the player holds a Play behind a start waiting on the network.
     /// </summary>
-    public void SetPaused(bool paused) => Update(() => _paused = paused);
+    public void SetPaused(bool paused) => Update(() => _intent.OnPlayerPaused(paused));
 
     public void SetBufferingLine(bool show) => Update(() => _buffering = show);
 
-    public void OnEnded() => Update(() => _ended = true);
+    /// <summary>The media ended: the Finished card, and a pending Play goes with the item.</summary>
+    public void OnEnded() => Update(() =>
+    {
+        _ended = true;
+        _intent.Clear();
+    });
 
-    /// <summary>Playback is Playing: the opening is over (a Paused from now on is a pause), and Watch again's card clears.</summary>
+    /// <summary>
+    /// Playback is Playing: the opening is over (a Paused from now on is a pause), Watch again's card clears, and a pending
+    /// Play is done.
+    /// </summary>
     public void OnPlaying() => Update(() =>
     {
         _ended = false;
         _started = true;
+        _intent.OnPlaying();
     });
 
     /// <summary>
-    /// The user asked for a pause (Space or a click). Before the first Playing it makes the Paused state count, so a pause
-    /// during a slow opening shows the paused card instead of a screen that looks frozen. Call it before pausing the player.
+    /// The user asked for a pause (the toggle's Pause, or Windows' media keys). Before the first Playing it makes the
+    /// Paused state count, so a pause during a slow opening shows the paused card instead of a screen that looks frozen. A
+    /// pending Play is dropped. Call it before pausing the player.
     /// </summary>
-    public void UserPaused() => Update(() => _userPaused = true);
+    public void UserPaused() => Update(ApplyUserPause);
+
+    /// <summary>
+    /// Play was asked of the player: the app's own start (the first open, a Retry's or a resumed open's start, Watch
+    /// again), Windows' media keys, or the toggle's Play. Until the player reports Playing, its Paused is no pause: Media
+    /// Foundation holds the Play while a start waits on the network, and the screen shows the wait (the buffering line),
+    /// not a paused card. Call it before playing.
+    /// </summary>
+    public void PlayRequested() => Update(() => _intent.PlayRequested());
+
+    /// <summary>
+    /// Space or a click: Pause when the player runs (<paramref name="playerRunning"/>: Playing, Buffering or Opening) or a
+    /// Play is pending, so a second press while the player still holds the first Play pauses again; else Play. The choice
+    /// is recorded as <see cref="UserPaused"/> or <see cref="PlayRequested"/> record it, in the same step; the caller then
+    /// pauses or plays the player. <see cref="PlayToggle.None"/> once disposed.
+    /// </summary>
+    public PlayToggle TogglePlay(bool playerRunning)
+    {
+        var toggle = PlayToggle.None;
+        Update(() =>
+        {
+            toggle = _intent.Next(playerRunning);
+            if (toggle == PlayToggle.Pause) ApplyUserPause();
+            else _intent.PlayRequested();
+        });
+        return toggle;
+    }
+
+    private void ApplyUserPause()
+    {
+        _userPaused = true;
+        _intent.PauseRequested();
+    }
 
     /// <summary>
     /// The source failed for good: shown at once, and replaces a pending player error. It also ends a Retry's reconnecting
@@ -114,13 +166,15 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     /// <summary>
     /// A new item is opening on the player (Retry): its opening passes through Paused before the first Playing again, which
-    /// is no pause, so the opening rule starts afresh (as for the first item). The Finished state goes too.
+    /// is no pause, so the opening rule starts afresh (as for the first item). The Finished state and a pending Play (the
+    /// old item's) go too.
     /// </summary>
     public void Reopening() => Update(() =>
     {
         _started = false;
         _userPaused = false;
         _ended = false;
+        _intent.Clear();
     });
 
     public void PointerMoved() => Update(() =>
@@ -133,10 +187,24 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     public void SetPanelOpen(bool open) => Update(() => _panelOpen = open);
 
-    public void ShowNotice(string text) => Update(() =>
+    /// <summary>
+    /// The ready screen (launched with no source, M5): nothing plays, so the bar never shows and the cursor never hides.
+    /// False once a source opens.
+    /// </summary>
+    public void SetReady(bool ready) => Update(() => _ready = ready);
+
+    /// <summary>
+    /// The first-run card is open (true) or closed: it shows unless the error card does (<see cref="ScreenState.SetupCard"/>),
+    /// and the cursor stays while it is open, for its buttons.
+    /// </summary>
+    public void SetSetupCardOpen(bool open) => Update(() => _setupCard = open);
+
+    public void ShowNotice(string text) => ShowNotice(text, NoticeLife);
+
+    public void ShowNotice(string text, TimeSpan life) => Update(() =>
     {
         _notice = text;
-        Restart(ref _noticeTimer, ref _noticeEpoch, NoticeLife, OnNoticeElapsed);
+        Restart(ref _noticeTimer, ref _noticeEpoch, life, OnNoticeElapsed);
     });
 
     /// <summary>A single click. A double-click may still undo a toggle (see <see cref="DoubleTap"/>).</summary>
@@ -183,17 +251,19 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     private ScreenState Compute()
     {
-        // Opening passes through Paused before the first Playing: that is a pause only when the user asked for one.
-        bool paused = _paused && (_started || _userPaused);
+        // Opening passes through Paused before the first Playing: that is a pause only when the user asked for one. A
+        // Paused while a Play is pending is the player holding that Play (PlayIntent), no pause either.
+        bool paused = _intent.Paused && (_started || _userPaused);
         Card card = _error is not null || _retrying ? Card.Error
             : _ended ? Card.Finished
             : paused ? Card.Paused
             : Card.None;
-        bool bar = (_pointerActive || paused || _overBar || _panelOpen) && card is not (Card.Finished or Card.Error);
-        // The cursor shows wherever there is something to click: the cards' buttons, the open panel, the bar under the pointer.
-        bool cursor = _pointerActive || card != Card.None || _panelOpen || _overBar;
+        bool bar = !_ready && (_pointerActive || paused || _overBar || _panelOpen) && card is not (Card.Finished or Card.Error);
+        // The cursor shows wherever there is something to click: the cards' buttons, the open panel, the bar under the pointer,
+        // the ready screen and the first-run card.
+        bool cursor = _pointerActive || card != Card.None || _panelOpen || _overBar || _ready || _setupCard;
         return new ScreenState(card, card != Card.None, bar, cursor, _buffering && card == Card.None, _notice,
-            _retrying ? ReconnectingLine : _error, _retrying);
+            _retrying ? ReconnectingLine : _error, _retrying, SetupCard: _setupCard && card != Card.Error);
     }
 
     private void Update(Action apply)

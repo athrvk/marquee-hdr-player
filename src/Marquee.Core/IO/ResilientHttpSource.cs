@@ -32,6 +32,7 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
     private bool _canSeek = true;
     private bool _probed;
     private bool _eof;
+    private HttpResponseInfo? _firstResponse; // set once by the consuming thread; read from any thread via Volatile
     private bool _disposed;
     private SourceState _state = new SourceState.Streaming();
     private SourceFailedException? _failure;
@@ -64,6 +65,13 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
             return _length;
         }
     }
+
+    /// <summary>
+    /// What the first successful response said (total length, Content-Disposition file name, media type): null until
+    /// there is one, then set once and never changed (a later reconnect or seek does not replace it). Unlike the rest of
+    /// the source, safe to read from any thread.
+    /// </summary>
+    public HttpResponseInfo? FirstResponse => Volatile.Read(ref _firstResponse);
 
     public bool CanSeek => _canSeek;
 
@@ -272,12 +280,40 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
             _body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
             _response = response;
             _probed = true;
+            if (Volatile.Read(ref _firstResponse) is null)
+            {
+                Volatile.Write(ref _firstResponse, DescribeResponse(response, _length));
+            }
         }
         catch
         {
             response.Dispose();
             throw;
         }
+    }
+
+    private static HttpResponseInfo DescribeResponse(HttpResponseMessage response, long length)
+    {
+        string? fileName = null;
+        try
+        {
+            var disposition = response.Content.Headers.ContentDisposition;
+            string? raw = disposition?.FileNameStar ?? disposition?.FileName;
+            if (raw is not null)
+            {
+                raw = raw.Trim().Trim('"');
+                int slash = raw.LastIndexOfAny(['/', '\\']);
+                if (slash >= 0) raw = raw[(slash + 1)..];
+                raw = raw.Trim();
+                fileName = raw.Length > 0 ? raw : null;
+            }
+        }
+        catch (FormatException)
+        {
+            // A malformed Content-Disposition is just no file name.
+        }
+
+        return new HttpResponseInfo(length, fileName, response.Content.Headers.ContentType?.MediaType);
     }
 
     /// <param name="token">Cancelled by Dispose, and for a Read also by <see cref="InterruptRead"/>.</param>

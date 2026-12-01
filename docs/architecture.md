@@ -38,6 +38,7 @@ flowchart TB
     TS["Tracks / Subtitles: TrackRanking, TrackSelection, CueRouter"]
     SC["Screen: ScreenModel, CardModel, PlaybackStatus"]
     DI["Display: HdrSession, WindowsHdrDisplay"]
+    ID["Identity, Resume, Launch, AppData: TitleChain, ResumeTracker, Registration, AppPaths"]
   end
   IO --> DX --> PB
   VA --> PB
@@ -47,6 +48,7 @@ flowchart TB
   MW --> SC
   SC --> V
   MW --> DI
+  MW --> ID
 ```
 
 The rule of thumb: **every decision lives in Core and is unit-tested**; the app only wires events and draws.
@@ -64,8 +66,13 @@ The rule of thumb: **every decision lives in Core and is unit-tested**; the app 
 | `src/Marquee.Core/Subtitles` | `SubtitleDecoder`, `SubtitleText` (plain text), `SubtitleCue`, `CueRouter` |
 | `src/Marquee.Core/Screen` | `ScreenModel`, `CardModel`, `Notices`, `VolumeCurve` |
 | `src/Marquee.Core/Display` | Auto-HDR: `HdrSession`, `HdrContent`, `WindowsHdrDisplay` |
+| `src/Marquee.Core/AppData` | `AppPaths` (every path in one place), `FirstRunStore` (first-run state and the auto-HDR consent) |
+| `src/Marquee.Core/Identity` | `TitleChain`, `ReleaseName`, `CinemetaClient` and its cache: what is playing |
+| `src/Marquee.Core/Resume` | `ResumeStore`, `ResumePolicy`, `ResumeTracker`: where you left off |
+| `src/Marquee.Core/Launch` | `Registration` and `RegistrationEntries` (per-user registry, behind `IRegistryWriter`), `ActivationArgs` (a redirected launch's command line; `LaunchArgs` itself is in `Core`) |
 | `src/Marquee.Core/Native` | `FFmpegRuntime`: loads the FFmpeg 8 DLLs and refuses a non-LGPL build |
-| `src/Marquee.App` | The window, the views, `MediaPipeline`, and the check modes (`OverlayCheck`, `SeekTest`, `VolumeCheck`) |
+| `src/Marquee.App` | The window, the views, `MediaPipeline`, `Program` and `SingleInstance`, the ready screen and first-run card, and the check modes (`OverlayCheck`, `SeekTest`, `VolumeCheck`) |
+| `installer/`, `.github/workflows/` | The per-user Inno Setup script and the `Release` workflow |
 | `tests/Marquee.Core.Tests` | xUnit tests; `Fixtures/SyntheticClips.cs` makes the test media with the ffmpeg CLI |
 | `docs/` | This document, the [designs](design/), the normative [DV and Atmos recipe](dolby-vision-and-atmos.md), [research](research/), [acceptance results](acceptance/) and [open items](open-items.md) |
 
@@ -252,6 +259,29 @@ The "Buffering…" line (`PlaybackStatus`) shows after **1 s of real starvation*
 waiting on the pump (or Media Foundation reporting buffering), while not paused. **Network retries alone never show it**: the
 read-ahead keeps the picture going through an outage. A failed source ends starvation and shows the error card instead.
 
+**A held Play is not a pause** (`PlayIntent`, kept by both `PlaybackStatus` and `ScreenModel`). Media Foundation holds a Play while
+a start is open (a seek's Starting deferral waiting on the network; Media Foundation re-seeks on its own, too) and keeps reporting
+Paused. It applies the last Play or Pause once the start lands (Buffering, Paused, then Playing). So a Play asked for, by the
+user's toggle, Windows' media keys (`CommandManager`, handled by the app) or the app's own start (first open, Retry, resume, Watch
+again), counts as playing until the player reports Playing: no paused card, the 1 s rule counts, and the next toggle pauses. The
+app never re-issues Play.
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant S as Screen (PlayIntent)
+  participant MF as Media Foundation
+  participant M as MarqueeSource
+  MF->>M: Starting(position): a re-seek; the pump waits on the stalled network
+  U->>MF: Pause
+  MF-->>S: Paused → paused card
+  U->>S: Play (pending)
+  S-->>U: no card; "Buffering…" after 1 s
+  U->>MF: Play (held: the start is open)
+  M-->>MF: data arrives, the start lands
+  MF-->>S: Buffering, Paused, Playing (the pending Play ends here)
+```
+
 All of these clocks (stall timeout, backoff, give-up, the 1 s rule) take an injected `TimeProvider`.
 
 ## 6. Seeking
@@ -429,7 +459,117 @@ sequenceDiagram
 Retry rebuilds only what is below the player: the `MarqueeSource`, its `MediaStreamSource` and the `MediaPlaybackItem`. The
 `MediaPlayer`, the window and the auto-HDR session stay, so Windows HDR is never toggled again. There is no cap on retries.
 
-## 9. Testing
+## 9. Launch and identity
+
+How Marquee gets found, knows what it is playing, remembers where you stopped, and ships. The design is
+[m5-launch-identity.md](design/m5-launch-identity.md).
+
+### From "Play" to the screen
+
+```mermaid
+sequenceDiagram
+  participant St as Stremio
+  participant W as Windows
+  participant M2 as Marquee (new launch)
+  participant M1 as Marquee (the one that plays)
+  participant C as Cinemeta
+  St->>W: opens playlist.m3u
+  W->>M2: Marquee.exe "...\playlist.m3u" (the .m3u default)
+  M2->>M2: Release only: write the HKCU entries if missing or dangling
+  alt another Marquee holds the instance key
+    M2->>M1: redirect the activation (AppInstance)
+    M2-->>W: exit
+    M1->>M1: save the resume point, replace the item
+  else first instance
+    M2->>M2: open the stream
+  end
+  Note over M2,M1: whichever process plays continues (M2 itself when it was the first instance)
+  M1->>St: GET stats.json (streamName only)
+  M1->>C: search, then meta (cached, off the UI thread)
+  C-->>M1: title, episode, synopsis
+  M1->>M1: fill the cards, apply resume
+```
+
+- **Registration** (`Registration`, `RegistrationEntries` in `Core/Launch`): per user only (HKCU). The `.m3u` / `.m3u8` ProgId, Open
+  with entries, Capabilities, a Default apps entry, an App Paths entry and an Applications entry. The rows are data behind
+  `IRegistryWriter`, so tests use a fake registry. A **Release** launch writes them only when they are missing or point at an exe
+  that no longer exists; it never takes over a valid registration, and never touches `UserChoice` or `UserChoiceLatest`. `--register` takes them over for
+  this exe and exits; `--unregister` restores a pending HDR record first, then removes the entries only if they point at this exe.
+  Debug builds and check modes never register.
+- **Single instance** (`SingleInstance` in the app): a custom `Main` asks `AppInstance` for the key `Marquee` (Release) or
+  `Marquee-Dev` (Debug), so a dev build and the installed player never swallow each other's launches. A second launch redirects
+  to the running one and exits. The running one saves the resume point and opens the new source in a fresh `MediaPipeline` under
+  the same player (the Retry path); a ready (idle) Marquee takes the first-open path instead. A launch with no source only
+  brings the window forward. Check modes, `--register` and `--unregister` never redirect.
+- **The `--` contract:** `Marquee.exe -- <http(s) url>` always means "play this"; everything after `--` is the source. The exe
+  name and this form don't change meaning, so a future native Stremio option can rely on them.
+- **No source:** the ready screen ("Play something in Stremio and it opens here") with a small "Setup" link. The **first-run
+  card** sits on top of it until Marquee is the user's `.m3u` default (read from `UserChoiceLatest`, then `UserChoice`) or the card is dismissed (dismissal is per version, so it can return after an update until Marquee is the default). It holds
+  the two setup steps and the auto-HDR consent toggle; the choice is saved at once in `FirstRunStore`. Only one card shows at a
+  time.
+- **App data:** `AppPaths` owns every path (logs, resume store, Cinemeta cache, HDR restore record, first-run state). Today
+  they all sit under `%LOCALAPPDATA%\Marquee\`; a packaged build later answers from `ApplicationData`.
+
+### What is playing: the title chain
+
+```mermaid
+flowchart LR
+  F["Stremio local server URL"] -->|"stats.json: streamName only"| N["File name"]
+  U["URL's last path segment"] --> N
+  CD["Content-Disposition"] --> N
+  MK["Container title (MKV)"] --> N
+  N --> R["ReleaseName.Parse: title, year, SxxEyy"]
+  R --> CM["CinemetaClient: search, then meta"]
+  CM -->|"equal title, year within 1"| T["Cards: title, episode, synopsis"]
+  CM -->|"no confident match"| X["Cards: cleaned file name"]
+  CM --- CA[("Cache: 30 days per answer, 1 hour per failure")]
+```
+
+`TitleChain` takes the first step that answers. It runs off the UI thread once the media opens, and the cards fill in when it
+answers; **playback never waits for it**. Every timed rule takes a `TimeProvider` and HTTP goes through an injected handler, so
+the tests drive it with a fake clock and a fake server. Nothing is read from Stremio's local server except `streamName`.
+
+### Resume
+
+```mermaid
+flowchart LR
+  K["Key: file name + length<br/>(stats.json or URL segment)"] --> S[("ResumeStore<br/>500 most recent")]
+  S --> P{"saved position > 2 min<br/>and < 95 % of duration?"}
+  P -->|"yes, identity known at open"| O["Open straight at the saved point"]
+  P -->|"identity late, within 30 s"| J["Start at 0, jump once"]
+  P -->|"no"| Z["Start at 0"]
+  O --> N["Notice: Resumed from 0:42:10 · Home to start over (3 s)"]
+  J --> N
+  N --> H["Home undoes it, until the next other seek or 60 s"]
+```
+
+`ResumeTracker` saves on pause, on close, on replacement by a new launch, and every 30 s while playing; reaching the end clears
+the entry. An end after a source failure is not an end: at the 90 s give-up Media Foundation can raise `MediaEnded` with the position at the
+duration, so `PlaybackStatus.OnMediaEnded` reports it as not real (no Finished card, no clear), and `ResumeTracker.OnSourceFailed` (called at the first failure signal, `SourceState.Failed`, before the streams end; only `OnRetry` unfreezes it) saves the last
+good point and stops saving until playback runs again after a Retry. All of it runs on the injected `TimeProvider`. There is deliberately no URL-only key, so one file never ends up with
+two entries.
+
+### Release
+
+```mermaid
+flowchart LR
+  T["git tag vX.Y.Z"] --> A["GitHub Actions, windows-2025"]
+  A --> G["Tests (not Category=Playback): 0 failed, 0 skipped"]
+  G --> B["dotnet publish -c Release -r win-x64<br/>self-contained"]
+  B --> Z["Marquee-X.Y.Z-win-x64.zip"]
+  B --> I["Inno Setup, per user<br/>Marquee-X.Y.Z-setup.exe"]
+  Z --> S["Signing step: empty for now"]
+  I --> S
+  S --> R["Draft GitHub Release + SHA256SUMS"]
+  R --> PU["Owner checks the assets and publishes"]
+```
+
+The version comes from the tag. The installer is per user (no administrator), runs `Marquee.exe --register` after copying files and
+`--unregister` before removing them, and keeps `%LOCALAPPDATA%\Marquee` (resume, cache, logs). Hosted Windows runners have no HEVC or
+Dolby codecs and no audio device, so tests that play media through Media Foundation carry `Category=Playback` and run locally
+before a tag instead (see "Releasing" in [CONTRIBUTING.md](../CONTRIBUTING.md)).
+
+## 10. Testing
 
 | Practice | How |
 |---|---|

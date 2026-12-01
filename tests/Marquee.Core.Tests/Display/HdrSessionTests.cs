@@ -352,4 +352,103 @@ public sealed class HdrSessionTests : IDisposable
         Assert.False(File.Exists(_state));
         Assert.Contains(_log, l => l.Contains("corrupt"));
     }
+
+    [Fact]
+    public void An_sdr_item_after_this_session_switched_restores_now()
+    {
+        _display.Supported.Add(MonitorA);
+        using var session = NewSession();
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+
+        Assert.False(session.PrepareFor(MonitorA, contentIsHdr: false));
+
+        Assert.Equal([(MonitorA, true), (MonitorA, false)], _display.SetCalls);
+        Assert.False(File.Exists(_state));
+
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+        Assert.Equal((MonitorA, true), _display.SetCalls[^1]);
+        Assert.Single(ReadEntries());
+    }
+
+    [Fact]
+    public void An_hdr_item_after_this_session_switched_keeps_hdr_on()
+    {
+        _display.Supported.Add(MonitorA);
+        using var session = NewSession();
+
+        session.PrepareFor(MonitorA, contentIsHdr: true);
+        session.PrepareFor(MonitorA, contentIsHdr: true);
+
+        Assert.Equal([(MonitorA, true)], _display.SetCalls);
+        Assert.Contains(MonitorA, _display.Enabled);
+    }
+
+    [Fact]
+    public void An_sdr_item_never_touches_hdr_the_user_turned_on()
+    {
+        _display.Supported.Add(MonitorA);
+        _display.Enabled.Add(MonitorA);
+        using var session = NewSession();
+
+        Assert.False(session.PrepareFor(MonitorA, contentIsHdr: false));
+
+        Assert.Empty(_display.SetCalls);
+        Assert.Contains(MonitorA, _display.Enabled);
+    }
+
+    [Fact]
+    public void A_failed_restore_now_keeps_the_entry()
+    {
+        _display.Supported.Add(MonitorA);
+        using var session = NewSession();
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+        _display.FailWith = "SetDeviceInfo failed: 31";
+
+        session.PrepareFor(MonitorA, contentIsHdr: false);
+
+        Assert.True(File.Exists(_state));
+        Assert.Contains(_log, l => l.Contains("SetDeviceInfo failed: 31"));
+    }
+
+    [Fact]
+    public void Consent_off_never_switches()
+    {
+        _display.Supported.Add(MonitorA);
+        using var session = NewSession();
+        session.AutoSwitch = false;
+
+        Assert.False(session.PrepareFor(MonitorA, contentIsHdr: true));
+
+        Assert.Empty(_display.SetCalls);
+        Assert.False(File.Exists(_state));
+    }
+
+    [Fact]
+    public void Consent_off_still_restores_what_this_session_switched()
+    {
+        _display.Supported.Add(MonitorA);
+        using var session = NewSession();
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+        session.AutoSwitch = false;
+
+        session.PrepareFor(MonitorA, contentIsHdr: false);
+
+        Assert.Equal([(MonitorA, true), (MonitorA, false)], _display.SetCalls);
+        Assert.False(File.Exists(_state));
+    }
+
+    [Fact]
+    public void Consent_off_move_restores_the_old_display_and_leaves_the_new_alone()
+    {
+        _display.Supported.Add(MonitorA);
+        _display.Supported.Add(MonitorB);
+        using var session = NewSession();
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+        session.AutoSwitch = false;
+
+        session.MoveTo(MonitorB, contentIsHdr: true);
+
+        Assert.Equal([(MonitorA, true), (MonitorA, false)], _display.SetCalls);
+        Assert.False(File.Exists(_state));
+    }
 }

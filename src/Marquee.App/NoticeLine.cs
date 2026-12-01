@@ -16,8 +16,13 @@ sealed class NoticeLine
 {
     /// <summary>Above the buffering and subtitle lines, below the bottom bar.</summary>
     public const int ZIndex = 10;
-    const double Top = 64;
-    const double TopBelowCard = 148; // clears the paused card (caption and chips) and the buffering line
+    /// <summary>The cards' top: the notice's place when nothing else is in the corner.</summary>
+    public const double Top = 64;
+    /// <summary>
+    /// Clears the buffering line, and the paused card without a title (caption and chips). A taller card (the M5 title
+    /// block) pushes it further down: the view passes the card's laid-out bottom (see <see cref="ScreenView"/>).
+    /// </summary>
+    public const double TopBelowCard = 148;
     static readonly Duration Fade = new(TimeSpan.FromMilliseconds(200));
 
     readonly TextBlock _text;
@@ -54,7 +59,10 @@ sealed class NoticeLine
     }
 
     /// <summary>Shows <paramref name="text"/> at once (under the card or buffering line when <paramref name="belowCard"/>), or fades out for null.</summary>
-    public void Show(string? text, bool belowCard)
+    public void Show(string? text, bool belowCard) => Show(text, belowCard ? TopBelowCard : Top);
+
+    /// <summary>Shows <paramref name="text"/> at once with its top at <paramref name="top"/>, or fades out for null.</summary>
+    public void Show(string? text, double top)
     {
         if (text is null)
         {
@@ -70,8 +78,14 @@ sealed class NoticeLine
         _shown = true;
         _fade.Stop();
         _text.Text = text;
-        _text.Margin = new Thickness(72, belowCard ? TopBelowCard : Top, 72, 0);
+        MoveTo(top);
         _text.Opacity = 1;
         _text.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>Moves the line (shown or not) so its top is at <paramref name="top"/>: the card above it changed height.</summary>
+    public void MoveTo(double top)
+    {
+        if (_text.Margin.Top != top) _text.Margin = new Thickness(72, top, 72, 0);
     }
 }

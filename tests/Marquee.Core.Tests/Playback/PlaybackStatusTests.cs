@@ -88,6 +88,74 @@ public class PlaybackStatusTests
     }
 
     [Fact]
+    public void A_play_the_player_holds_is_not_a_pause_and_starts_the_wait()
+    {
+        // The owner's stall: after Play, Media Foundation keeps reporting Paused while a start of its own waits on the
+        // stalled network. The user is no longer paused, so the 1 s rule applies from the Play.
+        var (status, clock, shown) = Create();
+        status.OnPaused(true);
+        status.OnStarvation(true);
+        clock.Advance(Second * 10);
+        Assert.Empty(shown);
+
+        status.OnPlayRequested(); // the player still reports Paused
+        clock.Advance(TimeSpan.FromSeconds(0.9));
+        Assert.False(status.ShowBuffering);
+        clock.Advance(TimeSpan.FromSeconds(0.1));
+        Assert.True(status.ShowBuffering);
+
+        status.OnPauseRequested(); // the user pauses again before the start lands
+        Assert.False(status.ShowBuffering);
+        clock.Advance(Second * 10);
+        Assert.False(status.ShowBuffering);
+    }
+
+    [Fact]
+    public void A_held_play_counts_through_the_landing_and_ends_at_playing()
+    {
+        // When the start lands, Media Foundation reports Buffering, Paused, then Playing: the passing Paused is no pause.
+        var (status, clock, _) = Create();
+        status.OnPaused(true);
+        status.OnPlayRequested();
+        status.OnStarvation(true);
+        status.OnPaused(false);
+        status.OnPaused(true);
+        clock.Advance(Second);
+        Assert.True(status.ShowBuffering);
+
+        status.OnPaused(false);
+        status.OnPlaying();
+        status.OnPaused(true); // a later Paused is a pause again
+        Assert.False(status.ShowBuffering);
+        clock.Advance(Second * 10);
+        Assert.False(status.ShowBuffering);
+    }
+
+    [Fact]
+    public void The_media_ending_drops_a_held_play()
+    {
+        var (status, clock, _) = Create();
+        status.OnPaused(true);
+        status.OnPlayRequested();
+        status.OnMediaEnded(); // as the screen model's OnEnded: the item's held Play goes with it
+        status.OnStarvation(true);
+        clock.Advance(Second * 10);
+        Assert.False(status.ShowBuffering);
+    }
+
+    [Fact]
+    public void Reset_drops_a_held_play()
+    {
+        var (status, clock, _) = Create();
+        status.OnPaused(true);
+        status.OnPlayRequested();
+        status.Reset(); // a Retry: the new item's start asks again
+        status.OnStarvation(true);
+        clock.Advance(Second * 10);
+        Assert.False(status.ShowBuffering);
+    }
+
+    [Fact]
     public void Source_failed_end_sets_one_line_error()
     {
         var (status, clock, _) = Create();

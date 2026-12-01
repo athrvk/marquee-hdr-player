@@ -73,11 +73,28 @@ Unattended runs can't press keys or move the mouse (no input injection): hover, 
 
 When checking a log entry from the owner's run, redact `DISPLAY#…` monitor paths before quoting it.
 
+## Single instance, registration and the `--` contract (M5)
+
+- **One Marquee at a time.** A second Debug launch hands its source to the running Debug Marquee (instance key `Marquee-Dev`), which
+  saves the resume point and replaces the item in the same window, and the new process exits. A launch with no source only brings
+  the window forward. **Check modes (`--overlay-check`, `--seek-test`, `--volume-check`) never redirect**, so they run even while
+  another Marquee is open. A Debug build never touches the installed player (key `Marquee`).
+- **No source** shows the ready screen, and the first-run card on top of it until Marquee is the `.m3u` default.
+- **`--`:** `Marquee.exe -- <url>` takes everything after it as the source, so a URL is never read as a flag.
+- **`--register` / `--unregister`** write or remove the per-user `.m3u` registration and exit without a window.
+- **Never run a Release build, or `--register` / `--unregister`, unattended.** Each rewrites the owner's live Stremio hand-off.
+  Debug builds don't auto-register, so Debug smoke runs are safe. Registration and Release behaviour are owner checks.
+- **Never run `--register` from a Debug build on a machine with an installed Marquee.** The dev build takes over the hand-off and
+  the installed copy, seeing another valid registration, never takes it back. `--register` from the installed copy (or a
+  reinstall) takes it back.
+- Resume points are saved per file in `%LOCALAPPDATA%\Marquee`, so a repeat run of the same clip can resume. Delete the resume file
+  (or use a fresh clip) when you need to start from 0.
+
 ## 4. Check modes
 
 | Flag | What it does |
 |---|---|
-| `--overlay-check` | Cycles 9 overlay phases, 10 s each, over the playing video, for the owner's DV-safety check: none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, finished, error |
+| `--overlay-check` | Cycles 10 overlay phases, 10 s each, over the playing video, for the owner's DV-safety check: none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, title block (M5: the paused card with an invented title), finished, error |
 | `--volume-check` | After `MediaOpened`, cycles 6 s volume phases (100%, 40%, 100%, muted, unmuted) for the owner's ear; the `core: audio routes:` line says which route each track takes |
 | `--seek-test` | Runs 20 seeded-random seeks after `MediaOpened`, logs target, actual, delta and latency, then a summary line. Takes about 2.5 min |
 

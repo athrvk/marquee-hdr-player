@@ -17,3 +17,5 @@ media/
 # Per-user Claude Code settings and agent worktrees
 .claude/settings.local.json
 .claude/worktrees/
+publish/
+dist/

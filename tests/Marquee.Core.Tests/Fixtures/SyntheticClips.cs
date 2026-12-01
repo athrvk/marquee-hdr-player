@@ -64,6 +64,12 @@ public static class SyntheticClips
         "-filter_complex \"[0:a]aformat=sample_fmts=fltp:channel_layouts=5.1(side)[a0]\" " +
         "-map \"[a0]\" -c:a eac3 -b:a 384k -metadata:s:a:0 language=eng -disposition:a:0 default -t 8"));
 
+    private static readonly Lazy<string> Titled = new(() => Generate("titled.mkv", _ =>
+        $"{Sine440} " +
+        "-filter_complex \"[0:a]aformat=sample_fmts=fltp:channel_layouts=5.1(side)[a0]\" " +
+        "-map \"[a0]\" -c:a eac3 -b:a 384k -metadata:s:a:0 language=eng -disposition:a:0 default " +
+        "-metadata title=\"Northbound S01E03 The Pass\" -t 8"));
+
     private const string HevcEncoder =
         $"-c:v libx265 -preset ultrafast -pix_fmt yuv420p {GopEvery2s} " +
         "-x265-params keyint=48:min-keyint=48:scenecut=0:open-gop=0:bframes=0:log-level=error";
@@ -212,6 +218,9 @@ public static class SyntheticClips
 
     /// <summary>E-AC-3 5.1(side) only, eng default, in MKV, 8 s.</summary>
     public static string Eac3OnlyMkv() => Eac3Only.Value;
+
+    /// <summary>The <see cref="Eac3OnlyMkv"/> recipe with the container title "Northbound S01E03 The Pass".</summary>
+    public static string TitledMkv() => Titled.Value;
 
     /// <summary>
     /// HEVC 320x240 24 fps + 7 stereo audio tracks (ac3, aac, eac3, eac3 default, ac3, aac, eac3) + 5 SRT tracks, 8 s.

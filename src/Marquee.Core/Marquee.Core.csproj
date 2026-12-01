@@ -9,6 +9,11 @@
   <ItemGroup>
     <PackageReference Include="FFmpeg.AutoGen" Version="8.1.0" />
     <!-- LGPL FFmpeg 8 shared DLLs (win-x64), copied next to the assembly. -->
-    <PackageReference Include="FFmpegInteropX.Desktop.FFmpeg" Version="8.1.2" />
+    <PackageReference Include="FFmpegInteropX.Desktop.FFmpeg" Version="8.1.2" GeneratePathProperty="true" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The licence texts that must travel with the FFmpeg DLLs: published (zip and installer) under THIRD-PARTY\FFmpeg. -->
+    <Content Include="$(PkgFFmpegInteropX_Desktop_FFmpeg)\licenses\*.txt" LinkBase="THIRD-PARTY\FFmpeg"
+             CopyToOutputDirectory="Never" CopyToPublishDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
 </Project>

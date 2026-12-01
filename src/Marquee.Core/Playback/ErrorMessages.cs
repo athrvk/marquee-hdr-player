@@ -11,6 +11,9 @@ public static partial class ErrorMessages
     public const string Unexpected = "Playback stopped unexpectedly";
     public const string NoSeeking = "Server doesn't support seeking";
 
+    /// <summary>The line for an HLS or DASH stream (thrown as <see cref="Marquee.Core.Video.UnsupportedMediaException"/>, shown verbatim).</summary>
+    public const string UnsupportedStreamType = "This stream type isn't supported yet";
+
     [GeneratedRegex(@"\bHTTP (\d{3})\b")]
     private static partial Regex HttpStatus();
 

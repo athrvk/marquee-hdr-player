@@ -84,9 +84,14 @@ public sealed unsafe class MediaDemuxer : IDisposable
             ? TimeSpan.FromTicks(Rescale(format->start_time, 1, ffmpeg.AV_TIME_BASE))
             : null;
 
+        Title = Tag(format->metadata, "title")?.Trim() is { Length: > 0 } title ? title : null;
+
         FormatName = format->iformat == null ? "" : Marshal.PtrToStringAnsi((IntPtr)format->iformat->name) ?? "";
         LoadsIndexOnFirstSeek = FormatName.Split(',').Contains("matroska", StringComparer.Ordinal);
     }
+
+    /// <summary>The container's own title tag (e.g. Matroska's), trimmed; null when absent or blank. Set at <see cref="Open"/>, never changes.</summary>
+    public string? Title { get; }
 
     /// <summary>The FFmpeg input format's name, e.g. <c>matroska,webm</c> or <c>mov,mp4,m4a,3gp,3g2,mj2</c>.</summary>
     public string FormatName { get; }

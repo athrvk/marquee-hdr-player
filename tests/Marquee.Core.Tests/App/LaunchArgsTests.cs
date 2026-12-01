@@ -74,8 +74,61 @@ public sealed class LaunchArgsTests : IDisposable
     }
 
     [Fact]
-    public void Missing_source_throws()
+    public void No_source_is_the_ready_screen()
     {
-        Assert.Throws<ArgumentException>(() => LaunchArgs.Parse(["--log"]));
+        var args = LaunchArgs.Parse(["--log"]);
+
+        Assert.Null(args.Source);
+        Assert.True(args.Log);
+    }
+
+    [Fact]
+    public void A_check_mode_without_a_source_throws()
+    {
+        Assert.Throws<ArgumentException>(() => LaunchArgs.Parse(["--overlay-check"]));
+    }
+
+    [Fact]
+    public void Double_dash_then_url()
+    {
+        Assert.Equal("http://127.0.0.1:1/x/0", LaunchArgs.Parse(["--", "http://127.0.0.1:1/x/0"]).Source);
+    }
+
+    [Fact]
+    public void Nothing_after_double_dash_is_a_flag()
+    {
+        var args = LaunchArgs.Parse(["--", "--log", "http://127.0.0.1:1/x/0"]);
+
+        Assert.Equal("--log", args.Source);
+        Assert.False(args.Log);
+    }
+
+    [Fact]
+    public void Flags_before_double_dash_still_count()
+    {
+        var args = LaunchArgs.Parse(["--log", "--", "http://127.0.0.1:1/x/0"]);
+
+        Assert.True(args.Log);
+        Assert.Equal("http://127.0.0.1:1/x/0", args.Source);
+    }
+
+    [Fact]
+    public void Double_dash_then_a_flag_like_file_name()
+    {
+        Assert.Equal("--weird-name.mkv", LaunchArgs.Parse(["--", "--weird-name.mkv"]).Source);
+    }
+
+    [Fact]
+    public void Register_and_unregister_flags()
+    {
+        var reg = LaunchArgs.Parse(["--register"]);
+        Assert.True(reg.Register);
+        Assert.False(reg.Unregister);
+        Assert.Null(reg.Source);
+
+        var unreg = LaunchArgs.Parse(["--unregister"]);
+        Assert.True(unreg.Unregister);
+        Assert.False(unreg.Register);
+        Assert.Null(unreg.Source);
     }
 }

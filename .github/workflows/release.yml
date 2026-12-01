@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # The ffmpeg CLI is only the test-media generator on the runner; it is not shipped.
+      - name: Install ffmpeg CLI (tests only)
+        run: choco install ffmpeg -y --no-progress
+
+      - name: Test
+        run: dotnet test tests/Marquee.Core.Tests -c Release --filter "Category!=Playback" --logger trx --results-directory TestResults
+
+      - name: Require 0 failed and 0 skipped
+        shell: pwsh
+        run: |
+          $trx = Get-ChildItem TestResults -Filter *.trx -Recurse
+          if (-not $trx) { throw 'No TRX file found' }
+          foreach ($f in $trx) {
+            [xml]$x = Get-Content $f.FullName
+            $c = $x.TestRun.ResultSummary.Counters
+            Write-Host "$($f.Name): executed=$($c.executed) passed=$($c.passed) failed=$($c.failed) notExecuted=$($c.notExecuted)"
+            if (-not ([int]$c.executed -gt 0)) { throw "No tests executed in $($f.Name)" }
+            if ([int]$c.failed -ne 0 -or [int]$c.notExecuted -ne 0) { throw "Failed or skipped tests in $($f.Name)" }
+          }
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Version from tag
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { throw "Tag '$env:GITHUB_REF_NAME' is not vX.Y.Z" }
+          $v = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+          "VERSION=$v" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Publish (self-contained, win-x64)
+        shell: pwsh
+        run: |
+          dotnet publish src/Marquee.App/Marquee.App.csproj -c Release -r win-x64 --self-contained true `
+            -p:Version=$env:VERSION -p:AssemblyVersion="$env:VERSION.0" -p:FileVersion="$env:VERSION.0" -o publish/Marquee
+          if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed' }
+          $fv = (Get-Item publish/Marquee/Marquee.exe).VersionInfo.FileVersion
+          if ($fv -ne "$env:VERSION.0") { throw "Marquee.exe FileVersion is '$fv', expected '$env:VERSION.0'" }
+          # The app's resources (compiled XAML) live in Marquee.pri; without it the app crashes at startup.
+          if (-not (Test-Path publish/Marquee/Marquee.pri)) { throw 'Marquee.pri is missing from the publish folder' }
+
+      - name: Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path publish/Marquee -DestinationPath "dist/Marquee-$env:VERSION-win-x64.zip"
+
+      - name: Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found on the runner' }
+          # ISCC.exe itself carries no version resource (it reads 0.0.0.0), so take the first real version from Inno's files.
+          $dir = Split-Path $iscc
+          $pv = @('ISCC.exe', 'ISCmplr.dll', 'Compil32.exe') | ForEach-Object {
+            $f = Join-Path $dir $_
+            if (Test-Path $f) { (Get-Item $f).VersionInfo.FileVersion }
+          } | Where-Object { $_ -and $_ -notmatch '^0\.0' } | Select-Object -First 1
+          if ($pv) {
+            Write-Host "Inno Setup version: $pv"
+            if (-not $pv.StartsWith('6.7')) { throw "Inno Setup is $pv, expected 6.7.x" }
+          } else {
+            Write-Warning 'Inno Setup version could not be read; continuing with the installed ISCC'
+          }
+          $src = (Resolve-Path publish/Marquee).Path
+          $out = (Resolve-Path dist).Path
+          & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=$src" "/O$out" installer/Marquee.iss
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
+
+      - name: Sign (empty for now)
+        shell: pwsh
+        run: |
+          Write-Host 'Unsigned: signing is not set up yet (owner ruling 3)'
+
+      - name: SHA256SUMS
+        shell: pwsh
+        run: |
+          $dist = (Resolve-Path dist).Path
+          $lines = Get-ChildItem $dist -File | Where-Object Name -ne 'SHA256SUMS' | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          }
+          [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS'), (($lines -join "`n") + "`n"))
+          Get-Content (Join-Path $dist 'SHA256SUMS')
+
+      - name: Draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --draft --title "Marquee $env:VERSION"

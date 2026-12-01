@@ -1,4 +1,5 @@
 using Marquee.Core.Demux;
+using Marquee.Core.Identity;
 using Marquee.Core.Screen;
 using Marquee.Core.Tracks;
 
@@ -163,5 +164,22 @@ public class CardModelTests
         Assert.Null(CardModel.Total(TimeSpan.FromSeconds(-1)));
         Assert.Equal("0:05", CardModel.Elapsed(TimeSpan.FromSeconds(5), TimeSpan.Zero));
         Assert.Equal("1:00:00", CardModel.Elapsed(TimeSpan.FromHours(1), TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void EpisodeLine_FormatsSeasonEpisodeAndTitle()
+    {
+        Assert.Equal("S1 · E3 \"The Pass\"", CardModel.EpisodeLine(new TitleInfo("Northbound", null, 1, [3], "The Pass", null)));
+        Assert.Equal("S1 · E3", CardModel.EpisodeLine(new TitleInfo("Northbound", null, 1, [3], null, null)));
+        Assert.Equal("S2 · E5–6", CardModel.EpisodeLine(new TitleInfo("Northbound", null, 2, [5, 6], null, null)));
+        Assert.Null(CardModel.EpisodeLine(new TitleInfo("Glass Orchard", 2021, null, [], null, "…")));
+    }
+
+    [Fact]
+    public void FinishedLine_NamesTheTitleWhenKnown()
+    {
+        Assert.Equal("Finished", CardModel.FinishedLine(null));
+        Assert.Equal("Finished · Glass Orchard", CardModel.FinishedLine(new TitleInfo("Glass Orchard", 2021, null, [], null, null)));
+        Assert.Equal("Finished · Northbound · S1 E3", CardModel.FinishedLine(new TitleInfo("Northbound", null, 1, [3], "The Pass", null)));
     }
 }

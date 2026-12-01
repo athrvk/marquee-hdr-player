@@ -13,6 +13,7 @@ public class MarqueeSourceHealthTests
     private static DemuxPacket Packet(int n) =>
         new(0, new byte[16], TimeSpan.FromMilliseconds(n), null, TimeSpan.Zero, true);
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Ended_reports_EndOfMedia_at_eof()
     {
@@ -47,6 +48,7 @@ public class MarqueeSourceHealthTests
         Assert.Equal(before, ended.Count); // disposing afterwards adds nothing
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Ended_reports_SourceFailed_with_reason_when_the_source_dies()
     {
@@ -72,6 +74,7 @@ public class MarqueeSourceHealthTests
         Assert.IsType<SourceState.Failed>(source.SourceState);
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task SourceStateChanged_forwards_Retrying_and_Streaming_through_ReadAhead()
     {

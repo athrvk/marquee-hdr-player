@@ -3,6 +3,7 @@ using Marquee.Core.IO;
 using Marquee.Core.Playback;
 using Marquee.Core.Subtitles;
 using Marquee.Core.Tracks;
+using Marquee.Core.Video;
 using Microsoft.UI.Dispatching;
 using Windows.Media.Core;
 using Windows.Media.Playback;
@@ -53,9 +54,12 @@ sealed class MediaPipeline : IDisposable
 
     MediaPipeline(
         MarqueeSource source, MediaPlaybackItem item, Dictionary<int, TimedMetadataTrack> tracks, CueRouter router,
-        TrackSelection selection, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent)
+        TrackSelection selection, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent, ResilientHttpSource? http,
+        long? contentLength)
     {
         Source = source;
+        _http = http;
+        ContentLength = contentLength;
         Item = item;
         Router = router;
         Selection = selection;
@@ -65,6 +69,21 @@ sealed class MediaPipeline : IDisposable
     }
 
     public MarqueeSource Source { get; }
+
+    // The http source under the read-ahead (the outer byte source), kept for what its first response said.
+    readonly ResilientHttpSource? _http;
+
+    /// <summary>
+    /// What the first successful HTTP response said (Content-Disposition name, media type, length); null for a file, or before
+    /// a response. Safe to read from any thread (see <see cref="ResilientHttpSource.FirstResponse"/>).
+    /// </summary>
+    public HttpResponseInfo? FirstResponse => _http?.FirstResponse;
+
+    /// <summary>
+    /// The media's size in bytes: the first response's length when known (&gt; 0) for http, the file's length for a file;
+    /// null when unknown. Taken once, on the worker that opened the pipeline.
+    /// </summary>
+    public long? ContentLength { get; }
 
     /// <summary>The <see cref="RetryPoint"/> epoch this pipeline was opened in: its failures are captured with it.</summary>
     public int RetryEpoch { get; set; }
@@ -89,13 +108,38 @@ sealed class MediaPipeline : IDisposable
     /// audio is the ranked pick and the subtitles follow the rule. <paramref name="isCurrent"/> tells a cue that reaches the
     /// UI thread whether this pipeline is still the window's.
     /// </para>
+    /// <para>
+    /// HLS and DASH (<see cref="AdaptiveStreams"/>) throw <see cref="UnsupportedMediaException"/> with
+    /// <see cref="ErrorMessages.UnsupportedStreamType"/>: by the URL before any request, or by the first response's media type
+    /// when the open fails (the original failure is logged first).
+    /// </para>
     /// </summary>
     public static MediaPipeline Open(
         string location, PlaybackEnvironment env, TrackCarry? carry, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent)
     {
-        var source = carry?.Audio is { } audio
-            ? MarqueeSource.Open(CreateByteSource(location), env, audio.StreamIndex)
-            : MarqueeSource.Open(CreateByteSource(location), env);
+        if (AdaptiveStreams.IsAdaptive(location, null))
+        {
+            AppLog.Info("open: an HLS or DASH address, not opened (no request made)");
+            throw new UnsupportedMediaException(ErrorMessages.UnsupportedStreamType);
+        }
+        var (bytes, http, file) = CreateByteSource(location);
+        MarqueeSource source;
+        try
+        {
+            // Takes ownership of the byte source: it is disposed before Open throws (its first response stays readable).
+            source = carry?.Audio is { } audio
+                ? MarqueeSource.Open(bytes, env, audio.StreamIndex)
+                : MarqueeSource.Open(bytes, env);
+        }
+        catch (Exception ex) when (AdaptiveStreams.IsAdaptive(location, http?.FirstResponse?.MediaType))
+        {
+            AppLog.Info($"open: the server answered with an HLS or DASH media type ({http?.FirstResponse?.MediaType}); " +
+                $"the open failed with {ex.GetType().Name}: {ex.Message}");
+            throw new UnsupportedMediaException(ErrorMessages.UnsupportedStreamType);
+        }
+        long? contentLength = http is not null
+            ? http.FirstResponse is { Length: > 0 } response ? response.Length : null
+            : FileLength(file);
         try
         {
             // Set below, before any cue can enter (cues enter only once the item plays).
@@ -120,7 +164,8 @@ sealed class MediaPipeline : IDisposable
                 ? new TrackSelection(source.Tracks, env.PreferredLanguage, source.SelectedAudio)
                 : new TrackSelection(
                     source.Tracks, env.PreferredLanguage, source.SelectedAudio, carry.Subtitle, carry.SubtitleExplicit, carry.LastSubtitle);
-            pipeline = new MediaPipeline(source, item, tracks, new CueRouter(source.Tracks.Subtitles), selection, ui, isCurrent);
+            pipeline = new MediaPipeline(
+                source, item, tracks, new CueRouter(source.Tracks.Subtitles), selection, ui, isCurrent, http, contentLength);
             source.SubtitleCueReady += pipeline._cueHandler;
             return pipeline;
         }
@@ -267,15 +312,35 @@ sealed class MediaPipeline : IDisposable
         catch { /* diagnostics only */ }
     }
 
-    static IByteSource CreateByteSource(string source)
+    /// <summary>The byte source for <paramref name="source"/>, with the http source under its read-ahead, or the file's full path.</summary>
+    static (IByteSource Bytes, ResilientHttpSource? Http, string? File) CreateByteSource(string source)
     {
         if (!Uri.TryCreate(source, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            return new FileByteSource(Path.GetFullPath(source));
+        {
+            var path = Path.GetFullPath(source);
+            return (new FileByteSource(path), null, path);
+        }
 
         var http = new ResilientHttpSource(uri, ResilienceOptions.Default);
         // Raised on the read-ahead thread: AppLog is lock-protected, and the source swallows a throwing handler.
         http.StateChanged += state => AppLog.Info($"source: {Describe(state)}");
-        return new ReadAheadSource(http, ResilienceOptions.Default.ReadAheadBytes);
+        return (new ReadAheadSource(http, ResilienceOptions.Default.ReadAheadBytes), http, null);
+    }
+
+    /// <summary>The file's length in bytes, or null when it is empty or can't be read.</summary>
+    static long? FileLength(string? path)
+    {
+        if (path is null) return null;
+        try
+        {
+            var length = new FileInfo(path).Length;
+            return length > 0 ? length : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            AppLog.Warn($"open: the file's length could not be read: {ex.GetType().Name}");
+            return null;
+        }
     }
 
     internal static string Describe(SourceState state) => state switch

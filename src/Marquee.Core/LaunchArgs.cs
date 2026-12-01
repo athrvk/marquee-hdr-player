@@ -1,32 +1,49 @@
 namespace Marquee.Core;
 
-/// <summary>Command line: <c>Marquee.exe &lt;file | http(s) url | .m3u/.m3u8&gt; [--log] [--overlay-check] [--seek-test] [--volume-check]</c>.</summary>
-public sealed record LaunchArgs(string Source, bool Log, bool OverlayCheck, bool SeekTest = false, bool VolumeCheck = false)
+/// <summary>
+/// Command line: <c>Marquee.exe [&lt;file | http(s) url | .m3u/.m3u8&gt;] [--log] [--overlay-check] [--seek-test] [--volume-check]
+/// [--register] [--unregister]</c>, or the public contract <c>Marquee.exe -- &lt;url&gt;</c>. A null <see cref="Source"/> is the ready screen.
+/// </summary>
+public sealed record LaunchArgs(string? Source, bool Log, bool OverlayCheck, bool SeekTest = false, bool VolumeCheck = false,
+    bool Register = false, bool Unregister = false)
 {
+    public bool IsCheckMode => OverlayCheck || SeekTest || VolumeCheck;
+
     /// <summary>
-    /// The first non-flag argument is the source; a <c>.m3u</c>/<c>.m3u8</c> file is replaced by its first http(s) entry.
-    /// Throws <see cref="ArgumentException"/> when there is no source and <see cref="InvalidDataException"/> for a
-    /// playlist with no http(s) entry.
+    /// The first non-flag argument is the source, or the first argument after <c>--</c> (nothing after <c>--</c> is a flag);
+    /// a <c>.m3u</c>/<c>.m3u8</c> file is replaced by its first http(s) entry. No source is not an error (the ready screen);
+    /// throws <see cref="ArgumentException"/> only for a check mode without a source, and <see cref="InvalidDataException"/>
+    /// for a playlist with no http(s) entry.
     /// </summary>
     public static LaunchArgs Parse(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
         string? source = null;
-        bool log = false, overlayCheck = false, seekTest = false, volumeCheck = false;
-        foreach (var arg in args)
+        bool log = false, overlayCheck = false, seekTest = false, volumeCheck = false, register = false, unregister = false;
+        for (var i = 0; i < args.Length; i++)
         {
+            var arg = args[i];
+            if (arg == "--")
+            {
+                // Nothing after "--" is a flag: the next argument is the source, verbatim.
+                if (i + 1 < args.Length) source = args[i + 1];
+                break;
+            }
             if (arg.Equals("--log", StringComparison.OrdinalIgnoreCase)) log = true;
             else if (arg.Equals("--overlay-check", StringComparison.OrdinalIgnoreCase)) overlayCheck = true;
             else if (arg.Equals("--seek-test", StringComparison.OrdinalIgnoreCase)) seekTest = true;
             else if (arg.Equals("--volume-check", StringComparison.OrdinalIgnoreCase)) volumeCheck = true;
+            else if (arg.Equals("--register", StringComparison.OrdinalIgnoreCase)) register = true;
+            else if (arg.Equals("--unregister", StringComparison.OrdinalIgnoreCase)) unregister = true;
             else if (source is null && !arg.StartsWith("--", StringComparison.Ordinal)) source = arg;
         }
 
-        if (string.IsNullOrWhiteSpace(source))
-            throw new ArgumentException("No source given. Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check] [--seek-test] [--volume-check]");
+        if (string.IsNullOrWhiteSpace(source)) source = null;
+        if (source is null && (overlayCheck || seekTest || volumeCheck))
+            throw new ArgumentException("A check mode needs a source. Usage: Marquee.exe [--log] [--overlay-check] [--seek-test] [--volume-check] [--] <file | http(s) url | .m3u>");
 
-        if (IsPlaylist(source)) source = FirstHttpEntry(source);
-        return new LaunchArgs(source, log, overlayCheck, seekTest, volumeCheck);
+        if (source is not null && IsPlaylist(source)) source = FirstHttpEntry(source);
+        return new LaunchArgs(source, log, overlayCheck, seekTest, volumeCheck, register, unregister);
     }
 
     private static bool IsPlaylist(string source) =>

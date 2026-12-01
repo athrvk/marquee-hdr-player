@@ -87,6 +87,7 @@ public class SubtitleCueTests
         }
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Every_text_track_of_a_multi_language_mkv_yields_exactly_its_cues()
     {
@@ -106,6 +107,7 @@ public class SubtitleCueTests
         Assert.Equal(TimeSpan.Zero, source.StartPosition);
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task A_mov_text_track_yields_its_three_cues_and_no_empty_gap_samples()
     {
@@ -123,6 +125,7 @@ public class SubtitleCueTests
         AssertCues(expected, cues.Of(track.StreamIndex), "mov_text");
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Seeking_back_to_the_start_after_the_end_raises_no_cue_twice()
     {
@@ -156,6 +159,7 @@ public class SubtitleCueTests
         Assert.All(again, d => Assert.True(d.Duplicate, $"cue {d.Cue} after the seek was not a duplicate"));
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task An_image_subtitle_track_yields_no_cues_and_playback_ends_normally()
     {

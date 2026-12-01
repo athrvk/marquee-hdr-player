@@ -8,17 +8,29 @@
     <ApplicationIcon>Assets\Marquee.ico</ApplicationIcon>
     <UseWinUI>true</UseWinUI>
     <WindowsPackageType>None</WindowsPackageType>
+    <!-- Without it, dotnet publish leaves out Marquee.pri (with the compiled XAML), and the published app crashes at startup. -->
+    <EnableMsixTooling>true</EnableMsixTooling>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <!-- Carry the .NET runtime too, so the exe runs wherever the SDK is not installed. -->
     <SelfContained>true</SelfContained>
+    <!-- Program.cs owns Main (register modes and single instance run before any XAML). Every configuration. -->
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="Assets\Marquee.ico" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Marquee's own licence at the root of the published folder (FFmpeg's licences come from Marquee.Core). -->
+    <Content Include="..\..\LICENSE" Link="LICENSE.txt" CopyToOutputDirectory="Never" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Marquee.Core\Marquee.Core.csproj" />
   </ItemGroup>
+  <!-- The FFmpeg package's .lib import libraries (link-time only) come in with its native DLLs; they don't ship. -->
+  <Target Name="ExcludeImportLibrariesFromPublish" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Extension)' == '.lib'" />
+    </ItemGroup>
+  </Target>
 </Project>

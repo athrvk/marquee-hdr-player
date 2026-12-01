@@ -1,0 +1,337 @@
+using System.Numerics;
+using Microsoft.UI;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using Windows.UI;
+
+namespace Marquee.App;
+
+/// <summary>
+/// The first-run card (design M5 "First-run card", owner ruling 5), in the M4 language with a designed block: the 45% dim
+/// directly above the picture (as the intermission card's), then a quiet near-black panel (a 12 px corner and a 12% white
+/// hairline; never a bright slab) whose text sits on the cards' 72,64 grid. Inside, top to bottom:
+/// <list type="bullet">
+/// <item>the tracked caption "SET UP MARQUEE" with "(once)" at the right;</item>
+/// <item>the two steps as a list: light, dimmed numerals in their own column, a semi-bold lead-in ("In Stremio:") and the
+/// rest in the body weight; step 2 carries its "Open Default apps" action under the line, and its numeral becomes a ✓ once
+/// Marquee is the <c>.m3u</c> default;</item>
+/// <item>a hairline, then the auto-HDR consent as a monochrome switch at the row's right (on by default);</item>
+/// <item>the "Continue watching" note, quieter;</item>
+/// <item>Done (the primary: the card buttons' outlined box) and Not now (secondary: the same control without the outline).</item>
+/// </list>
+/// Over playback it is a layer, not a gate: the window's keys keep working. Every control (the switch included) is a Border
+/// in the screen's <see cref="HoverStyle"/>, never a XAML Button, CheckBox or ToggleSwitch: those take keyboard focus (Space
+/// would toggle them instead of reaching the window's keys) and draw an accent fill. Its brightest areas are the switch's
+/// small fill when on and the text, at the cards' brightness. Whether it shows is the screen model's
+/// (<see cref="Marquee.Core.Screen.ScreenState.SetupCard"/>, applied by <see cref="ScreenView"/>). UI thread only.
+/// </summary>
+sealed class FirstRunCard
+{
+    /// <summary>Above the intermission card (30), below the panel (100).</summary>
+    public const int ZIndex = 50;
+
+    // The copy, exactly as the design gives it (each step is its lead-in and the rest, drawn in two weights).
+    public const string CaptionText = "SET UP MARQUEE";
+    public const string OnceText = "(once)";
+    public const string Step1Lead = "In Stremio:";
+    public const string Step1Rest = " Settings → Player → External player → \"M3U Playlist\"";
+    public const string Step2Lead = "In Windows:";
+    public const string Step2Rest = " make Marquee the app for .m3u files";
+    public const string AutoHdrText = "Switch Windows HDR on automatically for HDR and Dolby Vision videos";
+    public const string Note = "Stremio's \"Continue watching\" won't update; Marquee remembers where you stopped.";
+
+    // The grid: the text starts on the cards' margin (72,64), inside the panel's padding and hairline.
+    const double TextLeft = 72, TextTop = 64, Pad = 28, Hairline = 1;
+    const double PanelWidth = 680;
+    /// <summary>The column the step numerals sit in, so the steps' lines start together.</summary>
+    const double NumeralColumn = 40;
+    const string IconFont = "Segoe Fluent Icons";
+    const string CheckGlyph = ""; // CheckMark
+    const string OpenGlyph = ""; // OpenInNewWindow
+
+    readonly Border _dim;
+    readonly Border _panel;
+    readonly TextBlock _numeral2;
+    readonly Border _switch;
+    readonly Ellipse _knob;
+    bool _autoHdr;
+
+    public FirstRunCard(Grid root)
+    {
+        _dim = new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0x73, 0, 0, 0)), // 45% of 255, as the intermission card
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false,
+        };
+        // Directly above the picture, as the intermission card's dim (over the ready screen's black it changes nothing).
+        var video = root.Children.FirstOrDefault(c =>
+            c is MediaPlayerElement || c is Panel panel && panel.Children.OfType<MediaPlayerElement>().Any());
+        root.Children.Insert(video is null ? 0 : root.Children.IndexOf(video) + 1, _dim);
+
+        var content = new StackPanel();
+        content.Children.Add(Header());
+
+        content.Children.Add(Step(Numeral("1"), Lines(Step1Lead, Step1Rest), margin: new Thickness(0, 28, 0, 0)));
+
+        _numeral2 = Numeral("2");
+        var step2 = new StackPanel();
+        step2.Children.Add(Lines(Step2Lead, Step2Rest));
+        var defaultApps = ActionButton("Open Default apps", OpenGlyph, () => DefaultAppsClicked?.Invoke());
+        defaultApps.Margin = new Thickness(0, 14, 0, 0);
+        step2.Children.Add(defaultApps);
+        content.Children.Add(Step(_numeral2, step2, margin: new Thickness(0, 22, 0, 0)));
+
+        content.Children.Add(new Border
+        {
+            Height = 1,
+            Background = new SolidColorBrush(Color.FromArgb(0x1A, 255, 255, 255)), // 10% white
+            Margin = new Thickness(0, 28, 0, 18),
+        });
+
+        _knob = new Ellipse
+        {
+            Width = 12,
+            Height = 12,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(4, 0, 0, 0),
+            TranslationTransition = new Vector3Transition { Duration = HoverStyle.Ease },
+        };
+        _switch = new Border
+        {
+            Width = 40,
+            Height = 22,
+            CornerRadius = new CornerRadius(11),
+            BorderThickness = new Thickness(1),
+            BackgroundTransition = new BrushTransition { Duration = HoverStyle.Ease },
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new Grid { Children = { _knob } },
+        };
+        content.Children.Add(Consent());
+
+        content.Children.Add(new TextBlock
+        {
+            Text = Note,
+            FontFamily = new FontFamily(IntermissionCard.TextFont),
+            FontSize = 14,
+            Foreground = IntermissionCard.White,
+            Opacity = 0.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 16, 0, 0),
+        });
+
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 28, 0, 0) };
+        actions.Children.Add(IntermissionCard.Button("Done", () => DoneClicked?.Invoke()));
+        actions.Children.Add(QuietButton("Not now", () => NotNowClicked?.Invoke()));
+        content.Children.Add(actions);
+
+        _panel = new Border
+        {
+            Width = PanelWidth,
+            Margin = new Thickness(TextLeft - Pad - Hairline, TextTop - Pad - Hairline, 0, 0),
+            Padding = new Thickness(Pad),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            CornerRadius = new CornerRadius(12),
+            // Near-black at 72%: over the ready screen's black a faint lift, over a picture a deep, quiet scrim. The panel's
+            // own area takes the click, so it never reaches the picture.
+            Background = new SolidColorBrush(Color.FromArgb(0xB8, 0x10, 0x10, 0x10)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x1F, 255, 255, 255)), // 12% white hairline
+            BorderThickness = new Thickness(Hairline),
+            Child = content,
+            Visibility = Visibility.Collapsed,
+        };
+        _panel.SizeChanged += (_, _) => SizeChanged?.Invoke();
+        Canvas.SetZIndex(_panel, ZIndex);
+        root.Children.Add(_panel);
+        SetAutoHdr(true);
+    }
+
+    public event Action? DefaultAppsClicked;
+
+    /// <summary>The auto-HDR switch changed (the new value); the card has already redrawn it.</summary>
+    public event Action<bool>? AutoHdrChanged;
+
+    public event Action? DoneClicked;
+
+    public event Action? NotNowClicked;
+
+    /// <summary>The panel's laid-out size changed (the view places the buffering line below it).</summary>
+    public event Action? SizeChanged;
+
+    public bool IsShown => _panel.Visibility == Visibility.Visible;
+
+    /// <summary>Where the panel ends, from the window's top (for the buffering line below it).</summary>
+    public double Bottom => _panel.Margin.Top + _panel.ActualHeight;
+
+    /// <summary>The card's left text edge (the cards' margin).</summary>
+    public static double Left => TextLeft;
+
+    /// <summary>Fills the card before it shows (its visibility is the screen model's, through the view).</summary>
+    /// <param name="isDefault">Marquee is the user's <c>.m3u</c> default: step 2's numeral is a ✓.</param>
+    /// <param name="autoHdr">The auto-HDR consent in effect.</param>
+    public void Prepare(bool isDefault, bool autoHdr)
+    {
+        SetDefault(isDefault);
+        SetAutoHdr(autoHdr);
+    }
+
+    /// <summary>From the view: shows or hides the card and its dim.</summary>
+    public void SetShown(bool shown)
+    {
+        var v = shown ? Visibility.Visible : Visibility.Collapsed;
+        _panel.Visibility = v;
+        _dim.Visibility = v;
+    }
+
+    public void SetDefault(bool isDefault)
+    {
+        _numeral2.Text = isDefault ? CheckGlyph : "2";
+        _numeral2.FontFamily = new FontFamily(isDefault ? IconFont : IntermissionCard.TextFont);
+        _numeral2.FontSize = isDefault ? 16 : 18;
+        _numeral2.Opacity = isDefault ? 0.9 : 0.42;
+        _numeral2.Margin = new Thickness(0, isDefault ? 2 : 0, 0, 0); // the glyph sits on the line's centre
+    }
+
+    void SetAutoHdr(bool on)
+    {
+        _autoHdr = on;
+        // On: a soft white fill with a black knob at the right; off: an outline with a dimmed knob at the left. White no
+        // brighter than the cards' text (88% at rest, through the row's hover style).
+        _switch.Background = new SolidColorBrush(on ? Colors.White : Color.FromArgb(0x00, 255, 255, 255));
+        _switch.BorderBrush = on ? new SolidColorBrush(Colors.White) : IntermissionCard.Outline;
+        _knob.Fill = new SolidColorBrush(on ? Colors.Black : Color.FromArgb(0xB0, 255, 255, 255));
+        _knob.Translation = new Vector3(on ? 18 : 0, 0, 0);
+    }
+
+    /// <summary>The tracked caption, with "(once)" quietly at the right edge.</summary>
+    static Grid Header()
+    {
+        var header = new Grid();
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var caption = IntermissionCard.Caption(CaptionText);
+        caption.FontSize = 13;
+        caption.CharacterSpacing = 140;
+        caption.Opacity = 0.62;
+        header.Children.Add(caption);
+        var once = new TextBlock
+        {
+            Text = OnceText,
+            FontFamily = new FontFamily(IntermissionCard.TextFont),
+            FontSize = 13,
+            Foreground = IntermissionCard.White,
+            Opacity = 0.4,
+        };
+        Grid.SetColumn(once, 1);
+        header.Children.Add(once);
+        return header;
+    }
+
+    /// <summary>A step's numeral: light and dimmed, in the step line's size and line box, so their baselines meet.</summary>
+    static TextBlock Numeral(string number) => new()
+    {
+        Text = number,
+        FontFamily = new FontFamily(IntermissionCard.TextFont),
+        FontSize = 18,
+        FontWeight = FontWeights.Light,
+        Foreground = IntermissionCard.White,
+        Opacity = 0.42,
+        LineHeight = StepLineHeight,
+        LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+    };
+
+    const double StepLineHeight = 26;
+
+    static Grid Step(TextBlock numeral, FrameworkElement body, Thickness margin)
+    {
+        var row = new Grid { Margin = margin };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(NumeralColumn) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.Children.Add(numeral);
+        Grid.SetColumn(body, 1);
+        row.Children.Add(body);
+        return row;
+    }
+
+    /// <summary>A step's line: its lead-in semi-bold, the rest in the body weight, slightly softer.</summary>
+    static TextBlock Lines(string lead, string rest)
+    {
+        var line = new TextBlock
+        {
+            FontFamily = new FontFamily(IntermissionCard.TextFont),
+            FontSize = 18,
+            Foreground = IntermissionCard.White,
+            TextWrapping = TextWrapping.Wrap,
+            LineHeight = StepLineHeight,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+        };
+        line.Inlines.Add(new Run { Text = lead, FontWeight = FontWeights.SemiBold });
+        line.Inlines.Add(new Run { Text = rest, Foreground = new SolidColorBrush(Color.FromArgb(0xD9, 255, 255, 255)) }); // 85%
+        return line;
+    }
+
+    /// <summary>The consent: its line at the left and the switch at the right, the whole row one control in the hover style.</summary>
+    Border Consent()
+    {
+        var row = new Grid { ColumnSpacing = 24 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.Children.Add(new TextBlock
+        {
+            Text = AutoHdrText,
+            FontFamily = new FontFamily(IntermissionCard.TextFont),
+            FontSize = 16,
+            Foreground = IntermissionCard.White,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        Grid.SetColumn(_switch, 1);
+        row.Children.Add(_switch);
+        // The padding is pulled back by a negative margin, so the text and the switch stay on the panel's edges.
+        var consent = new Border { Padding = new Thickness(10, 8, 10, 8), Margin = new Thickness(-10, 0, -10, 0), Child = row };
+        IntermissionCard.Clickable(consent, () =>
+        {
+            SetAutoHdr(!_autoHdr);
+            AutoHdrChanged?.Invoke(_autoHdr);
+        });
+        return consent;
+    }
+
+    /// <summary>The card buttons' outlined box with a trailing glyph (an action that leaves Marquee: it opens Settings).</summary>
+    static Border ActionButton(string text, string glyph, Action click)
+    {
+        var box = IntermissionCard.Box(text, 14, IntermissionCard.ButtonPadding);
+        box.HorizontalAlignment = HorizontalAlignment.Left;
+        var label = (TextBlock)box.Child;
+        box.Child = null;
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        content.Children.Add(label);
+        content.Children.Add(new TextBlock
+        {
+            Text = glyph,
+            FontFamily = new FontFamily(IconFont),
+            FontSize = 12,
+            Foreground = IntermissionCard.White,
+            VerticalAlignment = VerticalAlignment.Center,
+            Opacity = 0.8,
+        });
+        box.Child = content;
+        IntermissionCard.Clickable(box, click);
+        return box;
+    }
+
+    /// <summary>A secondary action: the card button without its outline (the same hover style, the same size).</summary>
+    static Border QuietButton(string text, Action click)
+    {
+        var box = IntermissionCard.Box(text, 14, IntermissionCard.ButtonPadding);
+        box.BorderBrush = new SolidColorBrush(Color.FromArgb(0x00, 255, 255, 255)); // keeps the 1 px, so both line up
+        IntermissionCard.Clickable(box, click);
+        return box;
+    }
+}

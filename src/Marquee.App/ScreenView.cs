@@ -1,3 +1,4 @@
+using Marquee.Core.Identity;
 using Marquee.Core.Screen;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -10,7 +11,12 @@ namespace Marquee.App;
 /// and its dim, the buffering line, the subtitle line's lift, the notice line, the bottom bar and its times, and the cursor.
 /// It also feeds the model the pointer moves and the pointer over the bar. The views are created here in their z-order: the
 /// dim directly above the picture, then the buffering line and the subtitle line (z 0, in that order), the notice line (10),
-/// the bar (20) and the card (30); the panel (100) is added after.
+/// the bar (20), the card (30) and the first-run card (50, M5, with its own dim); the panel (100) is added after.
+/// <para>
+/// The first-run card shows when the model says so (<see cref="ScreenState.SetupCard"/>: open, and no error card). While it
+/// shows, the Finished or Paused card is not drawn (it shares its corner), and the buffering line and the notice line move
+/// below it, so real starvation and a notice (the resume line, say) are still seen.
+/// </para>
 /// <para>
 /// <see cref="ScreenModel.Changed"/> arrives on any thread: a render is always queued to the UI thread and reads the state
 /// there, so a render never runs inside another (hiding the bar raises <see cref="BottomBar.PointerOverChanged"/>, which
@@ -31,10 +37,13 @@ sealed class ScreenView
     readonly CursorGrid _root;
     readonly DispatcherQueue _queue;
     readonly bool _live;
-    readonly bool _canRetry;
+    readonly Func<bool> _canRetry;
     readonly Func<(TimeSpan Position, TimeSpan Duration)?> _times;
     readonly Func<IReadOnlyList<Chip>> _chips;
+    readonly Func<TitleInfo?> _title;
     readonly IntermissionCard? _card;
+    readonly Thickness _bufferingMargin;
+    bool _bufferingBelowSetup;
     readonly FrameworkElement? _bufferingLine;
     readonly NoticeLine? _notice;
     readonly BottomBar? _bar;
@@ -46,16 +55,21 @@ sealed class ScreenView
     // What the card shows now: rebuilt only when one of these changes.
     Card _cardKind = Card.None;
     IReadOnlyList<Chip> _cardChips = [];
+    TitleInfo? _cardTitle;
     string? _cardError;
-    bool _cardRetrying;
-    (string? Text, bool BelowCard) _shownNotice;
+    bool _cardRetrying, _cardCanRetry;
+    (string? Text, NoticeSpot Spot) _shownNotice;
     Windows.Foundation.Point? _lastPointer;
 
     /// <param name="times">The position to show (a pending seek's target) and the duration, or null before the media opens.</param>
     /// <param name="chips">The paused card's chips for the current selection.</param>
-    /// <param name="canRetry">False when there is nothing to reopen (no media was given): the error card has no Retry.</param>
+    /// <param name="title">What's playing (the paused card's title block, the Finished line), or null while unknown. When it
+    /// changes, the window calls <see cref="Refresh"/>: a card showing then is redrawn with it.</param>
+    /// <param name="canRetry">Read each time the error card is drawn (UI thread): false while there is nothing to reopen (no
+    /// media was given, and none was handed over since), so the error card has no Retry.</param>
     public ScreenView(CursorGrid root, ScreenModel model, DispatcherQueue queue, bool live,
-        Func<(TimeSpan Position, TimeSpan Duration)?> times, Func<IReadOnlyList<Chip>> chips, bool canRetry)
+        Func<(TimeSpan Position, TimeSpan Duration)?> times, Func<IReadOnlyList<Chip>> chips, Func<TitleInfo?> title,
+        Func<bool> canRetry)
     {
         _root = root;
         _model = model;
@@ -64,14 +78,25 @@ sealed class ScreenView
         _canRetry = canRetry;
         _times = times;
         _chips = chips;
+        _title = title;
         if (live)
         {
             _card = new IntermissionCard(root); // first: its dim goes directly above the picture
+            // The notice under the paused card follows the card's laid-out height (a title block makes it taller).
+            _card.SizeChanged += () => _notice?.MoveTo(NoticeTop());
             _bufferingLine = StatusOverlay.BuildBufferingLine();
+            _bufferingMargin = _bufferingLine.Margin;
             _bufferingLine.Visibility = Visibility.Collapsed;
             root.Children.Add(_bufferingLine);
         }
         Subtitles = new SubtitleOverlay(root, queue); // above the buffering line (same z-index, added later)
+        // Made in every mode, so the window can wire it; drawn only when live (never shown in a check mode).
+        FirstRun = new FirstRunCard(root);
+        FirstRun.SizeChanged += () =>
+        {
+            if (_bufferingBelowSetup) PlaceBufferingLine(belowSetup: true);
+            _notice?.MoveTo(NoticeTop()); // a notice under the card follows its laid-out height
+        };
         if (live)
         {
             _notice = new NoticeLine(root);
@@ -96,6 +121,9 @@ sealed class ScreenView
         root.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnPointerMoved), handledEventsToo: true);
         model.Changed += QueueRender;
     }
+
+    /// <summary>The first-run card (made here for its z-order; the window fills it and wires its actions, the model shows it).</summary>
+    public FirstRunCard FirstRun { get; }
 
     /// <summary>The subtitle line (made here for its z-order; the window wires it to the cue router or the overlay check).</summary>
     public SubtitleOverlay Subtitles { get; }
@@ -163,9 +191,15 @@ sealed class ScreenView
             AppLog.Info($"screen: card={state.Card} bar={(state.BarVisible ? "shown" : "hidden")} " +
                 $"cursor={(state.CursorVisible ? "shown" : "hidden")} buffering={(state.BufferingLine ? "shown" : "hidden")}" +
                 $"{(state.Retrying ? " retrying (Retry disabled)" : "")}" +
+                $"{(state.SetupCard ? " first-run card up" : "")}" +
                 $"{(state.Notice is { } n ? $" notice=\"{n}\"" : "")}");
 
-        RenderCard(state);
+        // One card at a time (Error > the first-run card > Finished and Paused; the model hides the first-run card under an
+        // error). While it shows, the Finished or Paused card waits under it, undrawn; the model and the keys are unchanged.
+        // The buffering line and the notice line (not cards) still show, below it.
+        FirstRun.SetShown(state.SetupCard);
+        RenderCard(state.SetupCard ? state with { Card = Card.None } : state);
+        PlaceBufferingLine(belowSetup: state.SetupCard && state.BufferingLine);
         _bufferingLine!.Visibility = state.BufferingLine ? Visibility.Visible : Visibility.Collapsed;
 
         _bar!.Show(state.BarVisible);
@@ -177,38 +211,92 @@ sealed class ScreenView
         }
         else _tick.Stop();
 
-        var notice = (state.Notice, BelowCard: state.Card == Card.Paused || state.BufferingLine);
+        // The notice is not a card: with the first-run card up it shows below it (and below the buffering line there).
+        var notice = (Notice: state.Notice, Spot: NoticePlacement.For(state));
         if (notice != _shownNotice)
         {
             _shownNotice = notice;
-            _notice!.Show(notice.Notice, notice.BelowCard);
+            _notice!.Show(notice.Notice, NoticeTop());
         }
+        else _notice!.MoveTo(NoticeTop());
 
         _root.SetCursorVisible(state.CursorVisible);
+    }
+
+    /// <summary>The buffering line in its own place, or under the first-run card (on the card's text edge) while that shows.</summary>
+    void PlaceBufferingLine(bool belowSetup)
+    {
+        if (_bufferingLine is null) return;
+        _bufferingBelowSetup = belowSetup;
+        _bufferingLine.Margin = belowSetup
+            ? new Thickness(FirstRunCard.Left, FirstRun.Bottom + 24, _bufferingMargin.Right, _bufferingMargin.Bottom)
+            : _bufferingMargin;
+    }
+
+    /// <summary>The space between the paused card's last line and the notice under it.</summary>
+    const double NoticeGap = 24;
+
+    /// <summary>
+    /// The notice's top: the cards' top alone; under the paused card, below its laid-out bottom (never above the old fixed
+    /// place); under the buffering line, its fixed place. With the first-run card up: below the card, as the buffering line
+    /// is (<see cref="PlaceBufferingLine"/>), and under the buffering line by the same step as in its own place when both show.
+    /// </summary>
+    double NoticeTop()
+    {
+        double belowSetup = Math.Ceiling(FirstRun.Bottom + NoticeGap);
+        return _shownNotice.Spot switch
+        {
+            NoticeSpot.BelowCard => _cardKind == Card.Paused && _card is { } card
+                ? Math.Max(NoticeLine.TopBelowCard, Math.Ceiling(card.Bottom + NoticeGap))
+                : NoticeLine.TopBelowCard,
+            NoticeSpot.BelowBuffering => NoticeLine.TopBelowCard,
+            NoticeSpot.BelowSetupCard => belowSetup,
+            NoticeSpot.BelowSetupCardAndBuffering => belowSetup + (NoticeLine.TopBelowCard - _bufferingMargin.Top),
+            _ => NoticeLine.Top,
+        };
     }
 
     void RenderCard(ScreenState state)
     {
         var chips = state.Card == Card.Paused ? _chips() : [];
+        var title = state.Card is Card.Paused or Card.Finished ? _title() : null;
         var error = state.Card == Card.Error ? state.ErrorMessage : null;
         bool retrying = state.Card == Card.Error && state.Retrying;
-        if (state.Card == _cardKind && error == _cardError && retrying == _cardRetrying && chips.SequenceEqual(_cardChips)) return;
+        bool canRetry = state.Card == Card.Error && _canRetry();
+        if (state.Card == _cardKind && error == _cardError && retrying == _cardRetrying && canRetry == _cardCanRetry
+            && chips.SequenceEqual(_cardChips) && ReferenceEquals(title, _cardTitle)) return;
         _cardKind = state.Card;
         _cardChips = chips;
+        _cardTitle = title;
         _cardError = error;
         _cardRetrying = retrying;
+        _cardCanRetry = canRetry;
         switch (state.Card)
         {
             case Card.Paused:
-                _card!.ShowPaused(chips);
-                AppLog.Info($"screen: paused card [{string.Join(" | ", chips.Select(c => c.Text + (c.OpensPanel ? " (opens the panel)" : "")))}]");
+                _card!.ShowPaused(title, chips);
+                AppLog.Info($"screen: paused card{DescribeTitle(title)} " +
+                    $"[{string.Join(" | ", chips.Select(c => c.Text + (c.OpensPanel ? " (opens the panel)" : "")))}]");
                 break;
-            case Card.Finished: _card!.ShowFinished(); break;
+            case Card.Finished:
+                var line = CardModel.FinishedLine(title);
+                _card!.ShowFinished(line);
+                AppLog.Info($"screen: finished card \"{line}\"");
+                break;
             case Card.Error:
-                _card!.ShowError(error ?? "", !_canRetry ? RetryButton.Hidden : retrying ? RetryButton.Disabled : RetryButton.Enabled);
+                _card!.ShowError(error ?? "", !canRetry ? RetryButton.Hidden : retrying ? RetryButton.Disabled : RetryButton.Enabled);
                 break;
             default: _card!.Hide(); break;
         }
+    }
+
+    /// <summary>For the log: the paused card's title block, or "no title" while it isn't known.</summary>
+    internal static string DescribeTitle(TitleInfo? title)
+    {
+        if (title is null) return ", no title";
+        var episode = CardModel.EpisodeLine(title) is { } e ? $" · {e}" : "";
+        var synopsis = string.IsNullOrWhiteSpace(title.Synopsis) ? "no synopsis" : $"synopsis {title.Synopsis.Length} chars";
+        return $", title \"{title.Title}\"{episode} · {synopsis}";
     }
 
     void OnRightTimeClicked()

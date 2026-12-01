@@ -199,6 +199,7 @@ public class MarqueeSourceTests
         }
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_hevc_eac3_mkv_to_end()
     {
@@ -214,6 +215,7 @@ public class MarqueeSourceTests
         AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Playback_from_a_start_time_begins_at_the_keyframe_at_or_before_it()
     {
@@ -248,12 +250,14 @@ public class MarqueeSourceTests
         }
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_hevc_bframes_mkv_to_end()
     {
         await PlayFileToEndAsync(SyntheticClips.HevcBframesMkv());
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_h264_bframes_mp4_to_end()
     {
@@ -265,6 +269,7 @@ public class MarqueeSourceTests
         AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Decode_timestamps_are_monotonic_per_stream()
     {
@@ -300,12 +305,14 @@ public class MarqueeSourceTests
         }
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_mp4_to_end()
     {
         await PlayFileToEndAsync(SyntheticClips.H264AacMp4());
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_audio_only_mkv()
     {
@@ -318,6 +325,7 @@ public class MarqueeSourceTests
         AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_video_only_mkv()
     {
@@ -340,6 +348,7 @@ public class MarqueeSourceTests
         Assert.True(source.Disposed, "Open must dispose the source it was given when it throws");
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Undecodable_audio_is_dropped_and_the_video_plays()
     {
@@ -378,6 +387,7 @@ public class MarqueeSourceTests
         Assert.Equal("eac3", source.Audio?.CodecName);
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_file_with_many_unselected_tracks()
     {
@@ -391,6 +401,7 @@ public class MarqueeSourceTests
         AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_poorly_interleaved_file()
     {
@@ -402,6 +413,7 @@ public class MarqueeSourceTests
         AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_eac3_decoded_to_pcm_without_the_dolby_decoder()
     {
@@ -409,6 +421,7 @@ public class MarqueeSourceTests
         await PlayFileToEndAsync(SyntheticClips.HevcEac3Mkv(), new PlaybackEnvironment(false, false));
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_hevc_dts_mkv_with_the_dts_decoded_to_pcm()
     {
@@ -422,6 +435,7 @@ public class MarqueeSourceTests
         AssertPlayedToEnd(source, await PlayAsync(source));
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_hevc_aac_mpegts_to_end()
     {
@@ -489,6 +503,7 @@ public class MarqueeSourceTests
         Assert.Equal(TimeSpan.Zero, source.StartPosition);
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Plays_file_whose_audio_ends_30s_before_video()
     {
@@ -509,6 +524,7 @@ public class MarqueeSourceTests
         Assert.Contains(result.Logs, l => l.Contains($"stream {source.Audio!.Index} ended", StringComparison.Ordinal));
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Lagging_audio_is_not_ended_early()
     {
@@ -526,6 +542,7 @@ public class MarqueeSourceTests
         Assert.DoesNotContain(result.Logs, l => l.Contains(" ended", StringComparison.Ordinal));
     }
 
+    [Trait("Category", "Playback")]
     [FfmpegFact]
     public async Task Source_failure_mid_playback_ends_cleanly_with_a_log()
     {

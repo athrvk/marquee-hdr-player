@@ -6,15 +6,18 @@ namespace Marquee.App;
 
 public partial class App : Application
 {
-    Window? _window;
+    readonly LaunchArgs? _launch;
+    readonly string? _launchError;
+    readonly AppServices _services;
+    MainWindow? _window;
     HdrSession? _hdr;
 
-    /// <summary>Where Auto-HDR records a display it switched on, so a crashed run is undone at the next launch.</summary>
-    static string HdrStateFile => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Marquee", "hdr-restore.json");
-
-    public App()
+    /// <summary>From <see cref="Program"/>: the parsed command line (or why it failed) and the app-wide services.</summary>
+    internal App(LaunchArgs? launch, string? launchError, AppServices services)
     {
+        _launch = launch;
+        _launchError = launchError;
+        _services = services;
         InitializeComponent();
         UnhandledException += (_, e) =>
         {
@@ -29,28 +32,21 @@ public partial class App : Application
         AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreHdr();
     }
 
-    // Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check] [--seek-test] [--volume-check]
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        var raw = Environment.GetCommandLineArgs().Skip(1).ToArray();
-        AppLog.Init(enabled: raw.Contains("--log", StringComparer.OrdinalIgnoreCase));
-        AppLog.Info($"args: {raw.Length} argument(s)");
-
         AppLog.Info($"hdr: struct sizes {WindowsHdrDisplay.StructSizes()}");
         var display = new WindowsHdrDisplay(AppLog.Info);
-        HdrSession.RestorePending(display, HdrStateFile, AppLog.Info);
-        _hdr = new HdrSession(display, HdrStateFile, AppLog.Info);
+        // Before anything reads the auto-HDR consent: a crashed run's display is put back whatever the consent says.
+        HdrSession.RestorePending(display, _services.Paths.HdrRestoreRecord, AppLog.Info);
+        _hdr = new HdrSession(display, _services.Paths.HdrRestoreRecord, AppLog.Info);
+        // The auto-HDR consent (owner ruling 5), from the first-run state; the first-run card's toggle changes it later.
+        _hdr.AutoSwitch = _services.FirstRun.Load().AutoHdr;
+        AppLog.Info($"hdr: auto-switch {(_hdr.AutoSwitch ? "on" : "off")} (first-run state)");
 
-        LaunchArgs? launch = null;
-        string? error = null;
-        try { launch = LaunchArgs.Parse(raw); }
-        catch (Exception ex) when (ex is ArgumentException or InvalidDataException or IOException)
-        {
-            error = ex.Message;
-            AppLog.Error($"launch args: {ex.Message}");
-        }
-
-        _window = new MainWindow(launch, error, display, _hdr);
+        // A launch without a source (and no argument error) is the ready screen, not an error.
+        _window = new MainWindow(_launch, _launchError, display, _hdr, _services);
+        // Redirected launches reach the window from here on (only when this process owns the instance key).
+        SingleInstance.Attach(_window.DispatcherQueue, _window.OnRedirected);
         _window.Activate();
     }
 
