@@ -544,7 +544,9 @@ flowchart LR
 ```
 
 `ResumeTracker` saves on pause, on close, on replacement by a new launch, and every 30 s while playing; reaching the end clears
-the entry. All of it runs on the injected `TimeProvider`. There is deliberately no URL-only key, so one file never ends up with
+the entry. An end after a source failure is not an end: at the 90 s give-up Media Foundation can raise `MediaEnded` with the position at the
+duration, so `PlaybackStatus.OnMediaEnded` reports it as not real (no Finished card, no clear), and `ResumeTracker.OnSourceFailed` saves the last
+good point and stops saving until playback runs again after a Retry. All of it runs on the injected `TimeProvider`. There is deliberately no URL-only key, so one file never ends up with
 two entries.
 
 ### Release

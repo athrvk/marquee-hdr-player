@@ -14,7 +14,7 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
     private readonly object _gate = new();
     private ResumeKey? _key;
     private ITimer? _timer;
-    private bool _playedOnce, _ended, _disposed;
+    private bool _playedOnce, _ended, _disposed, _failed;
     private DateTimeOffset? _opened, _resumed;
     private bool _userSeeked, _lateUsed, _undone;
 
@@ -81,6 +81,7 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
             if (_disposed) return;
             _playedOnce = true;
             _ended = false;
+            _failed = false; // playing again (a Retry): the source works
             _timer ??= clock.CreateTimer(_ => SaveNow(), null, SaveEvery, SaveEvery);
         }
     }
@@ -102,7 +103,7 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
         ResumeKey? key;
         lock (_gate)
         {
-            if (!_playedOnce || _ended) return null;
+            if (!_playedOnce || _ended || _failed) return null;
             key = _key;
         }
         if (key is null) return null;
@@ -119,11 +120,25 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
         }
     }
 
+    /// <summary>
+    /// The source gave up (SourceFailed): saves the last good point now, then stops saving and ignores <see cref="OnEnded"/>
+    /// until playback runs again (<see cref="OnPlaying"/>, after a Retry). Media Foundation can report the position jumped to
+    /// the duration, and an end after it, at the give-up: neither may overwrite or clear the point. File I/O: call it off the
+    /// source's thread.
+    /// </summary>
+    public void OnSourceFailed()
+    {
+        TrySaveNow();
+        lock (_gate) _failed = true;
+        StopTimer();
+    }
+
     public void OnEnded()
     {
         ResumeKey? key;
         lock (_gate)
         {
+            if (_failed) return; // an end after a source failure is not an end
             _ended = true;
             key = _key;
         }

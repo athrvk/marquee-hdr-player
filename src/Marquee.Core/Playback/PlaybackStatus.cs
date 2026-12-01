@@ -71,8 +71,22 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
     /// <summary>Pause was asked of the player: a pending Play is dropped.</summary>
     public void OnPauseRequested() => Update(() => _intent.PauseRequested());
 
-    /// <summary>The player reports the media ended (MediaEnded): a pending Play goes with the item, as on the screen.</summary>
-    public void OnMediaEnded() => Update(() => _intent.Clear());
+    /// <summary>
+    /// The player reports the media ended (MediaEnded): a pending Play goes with the item, as on the screen. Returns whether
+    /// it is a real end. An end after (or with) a source failure is not one: at the give-up Media Foundation can raise it
+    /// with the position jumped to the duration, and it must neither show Finished nor clear the resume point; the error
+    /// card stays. <see cref="Reset"/> (a Retry) makes the next end real again.
+    /// </summary>
+    public bool OnMediaEnded()
+    {
+        bool real = false;
+        Update(() =>
+        {
+            _intent.Clear();
+            real = !_failed;
+        });
+        return real;
+    }
 
     public void OnEnded(EndReason reason, string? detail)
     {

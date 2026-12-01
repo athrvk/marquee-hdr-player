@@ -24,9 +24,6 @@ release pipeline. Left over:
   as a toggle (it pauses the held Play). A dedicated Play key and the media flyout's Play button do the same. The full fix is to drive
   `SystemMediaTransportControls` from the play intent (CommandManager off, status Playing while a Play is held). The flyout's
   position, fast-forward and rewind commands are still unhandled and bypass the skip coalescer.
-- At the 90 s give-up Media Foundation can raise `MediaEnded` (the position jumps to the duration), and its handler clears the
-  item's resume entry (`ResumeTracker.OnEnded`): a mid-film give-up can lose the saved point. Ignore `MediaEnded` after a
-  `SourceFailed` end.
 - Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
 
 ## Engine

@@ -1798,7 +1798,9 @@ public sealed partial class MainWindow : Window
                     AppLog.Error($"source failed: {detail}"); // raw detail: log only
                     _skips.Release("the source failed");
                 }
-                _status.OnEnded(reason, detail);
+                _status.OnEnded(reason, detail); // first: a MediaEnded from now on is no end
+                // The last good point is saved before anything can clear it (a file write: on a worker).
+                if (reason == EndReason.SourceFailed && _resume is { } failedTracker) _ = Task.Run(failedTracker.OnSourceFailed);
             }));
         _status.OnStarvation(source.IsStarved);
         // Both can have happened before we subscribed: they are not replayed.
@@ -1807,6 +1809,7 @@ public sealed partial class MainWindow : Window
         {
             if (ended == EndReason.SourceFailed) CaptureRetryStart(pipeline.RetryEpoch, "the source had failed before it was attached");
             _status.OnEnded(ended, source.EndDetail);
+            if (ended == EndReason.SourceFailed && _resume is { } failedTracker) _ = Task.Run(failedTracker.OnSourceFailed);
         }
         AppLog.Info($"streams: video={Describe(source.Video)} audio={Describe(source.Audio)}");
 
@@ -1987,10 +1990,16 @@ public sealed partial class MainWindow : Window
                 AppLog.Warn("MediaEnded for a replaced item, ignored");
                 return;
             }
-            AppLog.Info("MediaEnded");
             _seekTest?.Abort("MediaEnded");
-            _screen.OnEnded();
-            _status.OnMediaEnded(); // both drop a held Play with the item
+            // An end after a source failure is not an end (at the give-up Media Foundation can report one with the position at
+            // the duration): no Finished card, the resume point stays, the error card stays.
+            if (!_status.OnMediaEnded())
+            {
+                AppLog.Warn("MediaEnded after a source failure: not an end, the error card and the resume point stay");
+                return;
+            }
+            AppLog.Info("MediaEnded");
+            _screen.OnEnded(); // both drop a held Play with the item
             // The end clears the item's resume entry (a file write: on a worker).
             if (_resume is { } tracker) _ = Task.Run(tracker.OnEnded);
         };
