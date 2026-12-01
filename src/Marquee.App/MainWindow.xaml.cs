@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Marquee.Core;
+using Marquee.Core.AppData;
 using Marquee.Core.Demux;
 using Marquee.Core.Display;
 using Marquee.Core.Playback;
@@ -55,6 +56,11 @@ public sealed partial class MainWindow : Window
     DisplayTarget? _hdrTarget;
     bool? _contentIsHdr;
     bool _closed;
+    // M5: the ready screen (made only for a launch without a source) and the first-run card over it or over playback;
+    // whether Marquee was the .m3u default when last checked (the card's ✓ on step 2).
+    ReadyScreen? _ready;
+    readonly FirstRunCard _firstRun;
+    bool _isM3uDefault;
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
     {
@@ -103,6 +109,13 @@ public sealed partial class MainWindow : Window
             Title = $"Marquee: {message}";
             AppLog.Info($"error card: {message}");
         };
+        // Above the cards, below the panel (made after the view, so its dim also goes directly above the picture).
+        _firstRun = new FirstRunCard(Root);
+        _firstRun.DefaultAppsClicked += OpenDefaultApps;
+        _firstRun.AutoHdrChanged += OnAutoHdrChanged;
+        _firstRun.DoneClicked += () => CloseFirstRun(dismiss: true);
+        _firstRun.NotNowClicked += () => CloseFirstRun(dismiss: false);
+        Activated += OnWindowActivated;
         // The video layer takes the clicks on the picture and on the letterbox (the player inside it is scaled in a window).
         VideoHost.Tapped += OnPlayerTapped;
         VideoHost.DoubleTapped += OnPlayerDoubleTapped;
@@ -122,7 +135,9 @@ public sealed partial class MainWindow : Window
         ToggleFullscreen();
 
         if (error is not null) ShowError(error);
+        else if (launch?.Source is null) ShowReady();
         else _ = StartAsync();
+        FirstRunAtLaunch(launch);
     }
 
     /// <summary>
@@ -163,6 +178,112 @@ public sealed partial class MainWindow : Window
         Activate();
         // The redirecting launch allowed this process to take the foreground (AllowSetForegroundWindow).
         if (!SetForegroundWindow(_hwnd)) AppLog.Warn("activation: the window could not be brought to the front");
+    }
+
+    // ---- The ready screen and the first-run card (design M5 "Launched with no source", "First-run card") ----
+
+    /// <summary>Marquee's own page in Settings → Default apps (its RegisteredApplications name).</summary>
+    const string DefaultAppsUri = "ms-settings:defaultapps?registeredAppUser=Marquee";
+
+    /// <summary>A launch without a source: the ready screen. Closing the window exits, as always.</summary>
+    void ShowReady()
+    {
+        _ready = new ReadyScreen(Root);
+        _ready.SetupClicked += () => ShowFirstRun("the Setup link");
+        _ready.Show();
+        _screen.SetReady(true);
+        AppLog.Info("ready screen shown");
+    }
+
+    /// <summary>
+    /// The first-run card at launch: while Marquee isn't the .m3u default and the card wasn't dismissed for this version;
+    /// never in a check mode, nor when the command line couldn't be read (then it can't tell a check mode).
+    /// </summary>
+    void FirstRunAtLaunch(LaunchArgs? launch)
+    {
+        _isM3uDefault = IsM3uDefault();
+        bool show = launch is { IsCheckMode: false }
+            && FirstRun.ShouldShow(_services.FirstRun.Load(), _isM3uDefault, _services.Version);
+        var why = launch is null ? ", launch args error" : launch.IsCheckMode ? ", check mode" : "";
+        AppLog.Info($"first-run card: {(show ? "shown" : "hidden")} (default={(_isM3uDefault ? "yes" : "no")}{why})");
+        if (show) ShowFirstRun(null);
+    }
+
+    /// <param name="why">What opened it (the Setup link), or null at launch (already logged).</param>
+    void ShowFirstRun(string? why)
+    {
+        if (_closed || _firstRun.IsShown) return;
+        if (why is not null)
+        {
+            _isM3uDefault = IsM3uDefault();
+            AppLog.Info($"first-run card: shown ({why}, default={(_isM3uDefault ? "yes" : "no")})");
+        }
+        // The toggle shows the consent in effect (read from the first-run state at startup, then set by the toggle).
+        _firstRun.Show(_isM3uDefault, _hdr.AutoSwitch);
+        _ready?.Hide(); // the card takes the ready screen's place at the top-left
+        _screen.SetSetupCardOpen(true);
+    }
+
+    /// <summary>Done (dismissed for this version, saved) or Not now (this run only): back to the ready screen or playback.</summary>
+    void CloseFirstRun(bool dismiss)
+    {
+        if (_closed || !_firstRun.IsShown) return;
+        if (dismiss) _services.FirstRun.Dismiss(_services.Version);
+        _firstRun.Hide();
+        _screen.SetSetupCardOpen(false);
+        _ready?.Show();
+        AppLog.Info(dismiss ? $"first-run card: Done (dismissed for {_services.Version})" : "first-run card: Not now");
+    }
+
+    /// <summary>
+    /// The consent toggle: saved the moment it changes and handed to the HDR session. It applies from the next open (the
+    /// display as it is stays): turning it off never restores a display this session already switched.
+    /// </summary>
+    void OnAutoHdrChanged(bool on)
+    {
+        if (_closed) return;
+        _hdr.AutoSwitch = on;
+        _services.FirstRun.SetAutoHdr(on);
+        AppLog.Info($"first-run card: auto-HDR {(on ? "on" : "off")} (saved; applies from the next open)");
+    }
+
+    async void OpenDefaultApps()
+    {
+        AppLog.Info("first-run card: Open Default apps");
+        try
+        {
+            if (!await Windows.System.Launcher.LaunchUriAsync(new Uri(DefaultAppsUri)))
+                AppLog.Warn("first-run card: Settings did not open");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"first-run card: Settings did not open: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>Back from Settings (the window regains focus): re-check the .m3u default and update step 2's ✓.</summary>
+    void OnWindowActivated(object sender, WindowActivatedEventArgs e)
+    {
+        if (_closed || e.WindowActivationState == WindowActivationState.Deactivated || !_firstRun.IsShown) return;
+        var isDefault = IsM3uDefault();
+        if (isDefault == _isM3uDefault) return;
+        _isM3uDefault = isDefault;
+        _firstRun.SetDefault(isDefault);
+        AppLog.Info($"first-run card: default={(isDefault ? "yes" : "no")} (re-checked on activation)");
+    }
+
+    /// <summary>Reads the .m3u UserChoice (read only); a failure reads as "not the default", never a crash.</summary>
+    bool IsM3uDefault()
+    {
+        try
+        {
+            return _services.Registration.IsM3uDefault();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"first-run card: the .m3u default could not be read: {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
     }
 
     const int SW_RESTORE = 9;

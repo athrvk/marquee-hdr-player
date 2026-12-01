@@ -163,9 +163,13 @@ sealed class ScreenView
             AppLog.Info($"screen: card={state.Card} bar={(state.BarVisible ? "shown" : "hidden")} " +
                 $"cursor={(state.CursorVisible ? "shown" : "hidden")} buffering={(state.BufferingLine ? "shown" : "hidden")}" +
                 $"{(state.Retrying ? " retrying (Retry disabled)" : "")}" +
+                $"{(state.SetupCard ? " first-run card up" : "")}" +
                 $"{(state.Notice is { } n ? $" notice=\"{n}\"" : "")}");
 
-        RenderCard(state);
+        // The first-run card (M5) is a layer in the card's place at the top-left: while it is up, the Paused and Finished cards
+        // and the notice (which share that place) wait under it, undrawn; the model and the keys are unchanged. The error card
+        // and the buffering line always show (a failed open or real starvation is never hidden).
+        RenderCard(state.SetupCard && state.Card != Card.Error ? state with { Card = Card.None } : state);
         _bufferingLine!.Visibility = state.BufferingLine ? Visibility.Visible : Visibility.Collapsed;
 
         _bar!.Show(state.BarVisible);
@@ -177,7 +181,7 @@ sealed class ScreenView
         }
         else _tick.Stop();
 
-        var notice = (state.Notice, BelowCard: state.Card == Card.Paused || state.BufferingLine);
+        var notice = (Notice: state.SetupCard ? null : state.Notice, BelowCard: state.Card == Card.Paused || state.BufferingLine);
         if (notice != _shownNotice)
         {
             _shownNotice = notice;

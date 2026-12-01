@@ -29,6 +29,43 @@ public class ScreenModelTests
         Assert.Equal(new ScreenState(Card.None, false, false, false, false, null, null, Retrying: false), m.State);
     }
 
+    // ---- the ready screen and the first-run card (M5) ----
+
+    [Fact]
+    public void The_ready_screen_never_shows_the_bar_and_keeps_the_cursor()
+    {
+        var (m, clock, _) = Create(started: false);
+        m.SetReady(true);
+        Assert.True(m.State.CursorVisible);
+        m.PointerMoved();
+        Assert.False(m.State.BarVisible);
+        clock.Advance(ScreenModel.IdleHide * 2);
+        Assert.True(m.State.CursorVisible); // nothing plays: the cursor never hides
+        Assert.Equal(Card.None, m.State.Card);
+        m.SetReady(false); // a source opens from the ready screen
+        m.PointerMoved();
+        Assert.True(m.State.BarVisible);
+    }
+
+    [Fact]
+    public void The_first_run_card_keeps_the_cursor_and_leaves_the_playback_card_as_it_is()
+    {
+        var (m, clock, seen) = Create();
+        m.SetPaused(true);
+        m.SetSetupCardOpen(true);
+        Assert.True(m.State.SetupCard);
+        Assert.Equal(Card.Paused, m.State.Card); // the keys still act on the paused card under it
+        Assert.True(m.State.CursorVisible);
+        m.SetPaused(false);
+        m.PointerMoved();
+        clock.Advance(ScreenModel.IdleHide * 2);
+        Assert.True(m.State.CursorVisible); // the card's buttons stay reachable
+        m.SetSetupCardOpen(false);
+        Assert.False(m.State.SetupCard);
+        Assert.False(m.State.CursorVisible);
+        Assert.Contains(seen, s => s.SetupCard);
+    }
+
     [Fact]
     public void Paused_shows_the_paused_card_and_dims()
     {

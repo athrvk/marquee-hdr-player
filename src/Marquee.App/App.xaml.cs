@@ -39,18 +39,12 @@ public partial class App : Application
         // Before anything reads the auto-HDR consent: a crashed run's display is put back whatever the consent says.
         HdrSession.RestorePending(display, _services.Paths.HdrRestoreRecord, AppLog.Info);
         _hdr = new HdrSession(display, _services.Paths.HdrRestoreRecord, AppLog.Info);
+        // The auto-HDR consent (owner ruling 5), from the first-run state; the first-run card's toggle changes it later.
+        _hdr.AutoSwitch = _services.FirstRun.Load().AutoHdr;
+        AppLog.Info($"hdr: auto-switch {(_hdr.AutoSwitch ? "on" : "off")} (first-run state)");
 
-        var launch = _launch;
-        var error = _launchError;
-        // The ready screen replaces this card later; until then a launch without a source is the old error.
-        if (error is null && launch?.Source is null)
-        {
-            launch = null;
-            error = "No source given. Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check] [--seek-test] [--volume-check]";
-            AppLog.Error($"launch args: {error}");
-        }
-
-        _window = new MainWindow(launch, error, display, _hdr, _services);
+        // A launch without a source (and no argument error) is the ready screen, not an error.
+        _window = new MainWindow(_launch, _launchError, display, _hdr, _services);
         // Redirected launches reach the window from here on (only when this process owns the instance key).
         SingleInstance.Attach(_window.DispatcherQueue, _window.OnRedirected);
         _window.Activate();

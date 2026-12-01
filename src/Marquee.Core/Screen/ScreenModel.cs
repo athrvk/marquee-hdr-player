@@ -6,9 +6,14 @@ public enum Card { None, Paused, Finished, Error }
 /// A Retry is reopening the media: the error card stays with <see cref="ScreenModel.ReconnectingLine"/> as its line and its
 /// Retry disabled (Close stays live), until the new media attaches or fails.
 /// </param>
+/// <param name="SetupCard">
+/// The first-run card is up (M5): a layer in the card's place, so the view draws it instead of the Paused and Finished cards
+/// and the notice (never instead of the error card or the buffering line). <see cref="Card"/> is unchanged by it: the keys
+/// still act on the card under it.
+/// </param>
 public sealed record ScreenState(
     Card Card, bool Dim, bool BarVisible, bool CursorVisible, bool BufferingLine, string? Notice, string? ErrorMessage,
-    bool Retrying = false);
+    bool Retrying = false, bool SetupCard = false);
 
 public enum TapResult { None, TogglePlay, ClosePanel }
 
@@ -34,7 +39,7 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     private readonly object _gate = new();
     private bool _paused, _started, _userPaused, _buffering, _ended;
-    private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying;
+    private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying, _ready, _setupCard;
     private string? _notice, _error, _pendingPlayerError;
     private ITimer? _idleTimer, _noticeTimer, _errorTimer;
     private int _idleEpoch, _noticeEpoch, _errorEpoch;
@@ -133,6 +138,15 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     public void SetPanelOpen(bool open) => Update(() => _panelOpen = open);
 
+    /// <summary>
+    /// The ready screen (launched with no source, M5): nothing plays, so the bar never shows and the cursor never hides.
+    /// False once a source opens.
+    /// </summary>
+    public void SetReady(bool ready) => Update(() => _ready = ready);
+
+    /// <summary>The first-run card is up (true) or closed: the cursor stays while it is up, for its buttons.</summary>
+    public void SetSetupCardOpen(bool open) => Update(() => _setupCard = open);
+
     public void ShowNotice(string text) => ShowNotice(text, NoticeLife);
 
     public void ShowNotice(string text, TimeSpan life) => Update(() =>
@@ -191,11 +205,12 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
             : _ended ? Card.Finished
             : paused ? Card.Paused
             : Card.None;
-        bool bar = (_pointerActive || paused || _overBar || _panelOpen) && card is not (Card.Finished or Card.Error);
-        // The cursor shows wherever there is something to click: the cards' buttons, the open panel, the bar under the pointer.
-        bool cursor = _pointerActive || card != Card.None || _panelOpen || _overBar;
+        bool bar = !_ready && (_pointerActive || paused || _overBar || _panelOpen) && card is not (Card.Finished or Card.Error);
+        // The cursor shows wherever there is something to click: the cards' buttons, the open panel, the bar under the pointer,
+        // the ready screen and the first-run card.
+        bool cursor = _pointerActive || card != Card.None || _panelOpen || _overBar || _ready || _setupCard;
         return new ScreenState(card, card != Card.None, bar, cursor, _buffering && card == Card.None, _notice,
-            _retrying ? ReconnectingLine : _error, _retrying);
+            _retrying ? ReconnectingLine : _error, _retrying, _setupCard);
     }
 
     private void Update(Action apply)

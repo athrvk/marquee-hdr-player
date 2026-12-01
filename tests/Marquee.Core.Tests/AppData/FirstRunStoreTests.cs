@@ -47,6 +47,27 @@ public class FirstRunStoreTests : IDisposable
         Assert.Null(Record.Exception(() => new FirstRunStore(FilePath, lines.Add).Save(new FirstRunState("0.5.0", false))));
     }
 
+    [Fact]
+    public void Turning_auto_hdr_off_keeps_the_dismissed_version_and_writes_the_field()
+    {
+        var store = new FirstRunStore(FilePath);
+        store.Save(new FirstRunState("0.5.0"));
+        store.SetAutoHdr(false);
+        Assert.Equal(new FirstRunState("0.5.0", AutoHdr: false), store.Load());
+        Assert.Contains("\"AutoHdr\":false", File.ReadAllText(FilePath));
+        store.SetAutoHdr(true);
+        Assert.Equal(new FirstRunState("0.5.0", AutoHdr: true), store.Load());
+    }
+
+    [Fact]
+    public void Dismissing_keeps_the_auto_hdr_choice()
+    {
+        var store = new FirstRunStore(FilePath);
+        store.SetAutoHdr(false); // from no file: the defaults, with the toggle off
+        store.Dismiss("0.5.0");
+        Assert.Equal(new FirstRunState("0.5.0", AutoHdr: false), store.Load());
+    }
+
     [Theory]
     [InlineData(false, null, "0.5.0", true)]
     [InlineData(true, null, "0.5.0", false)]

@@ -17,6 +17,7 @@ enum RetryButton { Enabled, Disabled, Hidden }
 /// chips as 1 px white bordered rounded boxes, 13 px semi-bold). Variants: Paused ("PAUSED" and the chips; the language chip
 /// opens the panel), Finished ("Finished", Watch again, Close) and Error (the friendly cause, Retry, Close). The buttons are
 /// drawn like the chips; they are not XAML Buttons, so they never take keyboard focus (or Space and Enter) from the window.
+/// Its type and button helpers are shared with the ready screen and the first-run card (M5), so every card speaks one style.
 /// <para>
 /// Two layers: the dim goes directly above the video layer (the root's child that is or holds the
 /// <see cref="MediaPlayerElement"/>), under the buffering and subtitle lines, and is never hit-testable; the card's text and
@@ -125,13 +126,13 @@ sealed class IntermissionCard
         _card.Visibility = Visibility.Visible;
     }
 
-    static Brush White => new SolidColorBrush(Colors.White);
-    static Brush Outline => new SolidColorBrush(Color.FromArgb(0x9E, 255, 255, 255)); // 62% white: the outline recedes, the label leads
-    const string TextFont = "Segoe UI Variable Text"; // the optical sizes: Text for 13-14 px, Display for the 22 px line
-    const string DisplayFont = "Segoe UI Variable Display";
+    internal static Brush White => new SolidColorBrush(Colors.White);
+    internal static Brush Outline => new SolidColorBrush(Color.FromArgb(0x9E, 255, 255, 255)); // 62% white: the outline recedes, the label leads
+    internal const string TextFont = "Segoe UI Variable Text"; // the optical sizes: Text for 13-14 px, Display for the 22 px line
+    internal const string DisplayFont = "Segoe UI Variable Display";
 
     /// <summary>The M1 caption: 14 px semi-bold, 80% opacity.</summary>
-    static TextBlock Caption(string text) => new()
+    internal static TextBlock Caption(string text) => new()
     {
         Text = text,
         FontFamily = new FontFamily(TextFont),
@@ -143,7 +144,7 @@ sealed class IntermissionCard
     };
 
     /// <summary>The card's one line for Finished and Error: the M1 card's 22 px line, semi-bold, in the Display optical size.</summary>
-    static TextBlock Heading(string text) => new()
+    internal static TextBlock Heading(string text) => new()
     {
         Text = text,
         FontFamily = new FontFamily(DisplayFont),
@@ -174,16 +175,16 @@ sealed class IntermissionCard
         return row;
     }
 
-    static readonly Thickness ButtonPadding = new(16, 6, 16, 6);
+    internal static readonly Thickness ButtonPadding = new(16, 6, 16, 6);
 
-    static Border Button(string text, Action click)
+    internal static Border Button(string text, Action click)
     {
         var box = Box(text, 14, ButtonPadding);
         Clickable(box, click);
         return box;
     }
 
-    static Border Box(string text, double size, Thickness padding) => new()
+    internal static Border Box(string text, double size, Thickness padding) => new()
     {
         BorderBrush = Outline,
         BorderThickness = new Thickness(1),
@@ -201,7 +202,7 @@ sealed class IntermissionCard
     };
 
     /// <summary>Takes clicks and draws itself in the screen's <see cref="HoverStyle"/>, as the bar's buttons.</summary>
-    static void Clickable(Border box, Action click)
+    internal static void Clickable(Border box, Action click)
     {
         HoverStyle.Attach(box);
         box.Tapped += (_, e) =>
