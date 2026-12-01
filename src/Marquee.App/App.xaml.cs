@@ -6,15 +6,18 @@ namespace Marquee.App;
 
 public partial class App : Application
 {
-    Window? _window;
+    readonly LaunchArgs? _launch;
+    readonly string? _launchError;
+    readonly AppServices _services;
+    MainWindow? _window;
     HdrSession? _hdr;
 
-    /// <summary>Where Auto-HDR records a display it switched on, so a crashed run is undone at the next launch.</summary>
-    static string HdrStateFile => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Marquee", "hdr-restore.json");
-
-    public App()
+    /// <summary>From <see cref="Program"/>: the parsed command line (or why it failed) and the app-wide services.</summary>
+    internal App(LaunchArgs? launch, string? launchError, AppServices services)
     {
+        _launch = launch;
+        _launchError = launchError;
+        _services = services;
         InitializeComponent();
         UnhandledException += (_, e) =>
         {
@@ -29,38 +32,27 @@ public partial class App : Application
         AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreHdr();
     }
 
-    // Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check] [--seek-test] [--volume-check]
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        var raw = Environment.GetCommandLineArgs().Skip(1).ToArray();
-        AppLog.Init(enabled: raw.Contains("--log", StringComparer.OrdinalIgnoreCase));
-        AppLog.Info($"args: {raw.Length} argument(s)");
-
         AppLog.Info($"hdr: struct sizes {WindowsHdrDisplay.StructSizes()}");
         var display = new WindowsHdrDisplay(AppLog.Info);
-        HdrSession.RestorePending(display, HdrStateFile, AppLog.Info);
-        _hdr = new HdrSession(display, HdrStateFile, AppLog.Info);
+        // Before anything reads the auto-HDR consent: a crashed run's display is put back whatever the consent says.
+        HdrSession.RestorePending(display, _services.Paths.HdrRestoreRecord, AppLog.Info);
+        _hdr = new HdrSession(display, _services.Paths.HdrRestoreRecord, AppLog.Info);
 
-        LaunchArgs? launch = null;
-        string? error = null;
-        try
+        var launch = _launch;
+        var error = _launchError;
+        // The ready screen replaces this card later; until then a launch without a source is the old error.
+        if (error is null && launch?.Source is null)
         {
-            launch = LaunchArgs.Parse(raw);
-            // The ready screen replaces this card later; until then a launch without a source is the old error.
-            if (launch.Source is null)
-            {
-                launch = null;
-                error = "No source given. Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check] [--seek-test] [--volume-check]";
-                AppLog.Error($"launch args: {error}");
-            }
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidDataException or IOException)
-        {
-            error = ex.Message;
-            AppLog.Error($"launch args: {ex.Message}");
+            launch = null;
+            error = "No source given. Usage: Marquee.exe <file | http(s) url | .m3u> [--log] [--overlay-check] [--seek-test] [--volume-check]";
+            AppLog.Error($"launch args: {error}");
         }
 
-        _window = new MainWindow(launch, error, display, _hdr);
+        _window = new MainWindow(launch, error, display, _hdr, _services);
+        // Redirected launches reach the window from here on (only when this process owns the instance key).
+        SingleInstance.Attach(_window.DispatcherQueue, _window.OnRedirected);
         _window.Activate();
     }
 

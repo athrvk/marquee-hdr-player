@@ -1,6 +1,6 @@
 namespace Marquee.App;
 
-/// <summary>Plain-text log in %LOCALAPPDATA%\Marquee\logs, written only when started with --log.</summary>
+/// <summary>Plain-text log in the app's log folder (<c>AppPaths.Logs</c>), written only when started with --log.</summary>
 static class AppLog
 {
     static readonly object Gate = new();
@@ -8,12 +8,20 @@ static class AppLog
 
     public static string FilePath => _filePath;
 
-    public static void Init(bool enabled)
+    /// <summary>Once, from Main, before any other thread logs. The first line names the folder (a WinExe has no console).</summary>
+    public static void Init(string folder, bool enabled)
     {
         if (!enabled) return;
-        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Marquee", "logs");
-        Directory.CreateDirectory(dir);
-        _filePath = Path.Combine(dir, $"marquee_{DateTime.Now:yyyyMMdd_HHmmss}.log");
+        try
+        {
+            Directory.CreateDirectory(folder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return; // logging must never take the player down
+        }
+        _filePath = Path.Combine(folder, $"marquee_{DateTime.Now:yyyyMMdd_HHmmss}.log");
+        Info($"log folder: {folder}");
         Info($"log started, pid={Environment.ProcessId}");
     }
 

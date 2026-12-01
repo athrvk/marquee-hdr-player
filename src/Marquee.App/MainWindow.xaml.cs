@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Marquee.Core;
 using Marquee.Core.Demux;
 using Marquee.Core.Display;
@@ -17,6 +18,8 @@ namespace Marquee.App;
 public sealed partial class MainWindow : Window
 {
     readonly LaunchArgs? _launch;
+    // App-wide services (paths, first-run state, registration, version), for the first-run card and the redirects.
+    readonly AppServices _services;
     readonly MediaPlayer _player = new();
     readonly IHdrDisplay _display;
     readonly HdrSession _hdr;
@@ -53,10 +56,11 @@ public sealed partial class MainWindow : Window
     bool? _contentIsHdr;
     bool _closed;
 
-    internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr)
+    internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
     {
         InitializeComponent();
         _ui = DispatcherQueue;
+        _services = services;
         _launch = launch;
         _display = display;
         _hdr = hdr;
@@ -145,6 +149,35 @@ public sealed partial class MainWindow : Window
         _pipeline is { } p && _env is { } env
             ? CardModel.Chips(p.Source.Video, env.DolbyVisionInstalled, p.Selection.Audio, p.Selection.Subtitle)
             : [];
+
+    /// <summary>
+    /// A later launch, redirected to this Marquee (UI thread); <paramref name="args"/> is null when it gave no source. For
+    /// now it only brings the window to the front (a minimized one is restored first).
+    /// </summary>
+    internal void OnRedirected(LaunchArgs? args)
+    {
+        AppLog.Info($"activation: redirected (source given: {(args?.Source is null ? "no" : "yes")})");
+        if (_closed) return;
+        // Win32, so a minimized window comes back whatever its presenter (it starts full screen).
+        if (IsIconic(_hwnd)) ShowWindow(_hwnd, SW_RESTORE);
+        Activate();
+        // The redirecting launch allowed this process to take the foreground (AllowSetForegroundWindow).
+        if (!SetForegroundWindow(_hwnd)) AppLog.Warn("activation: the window could not be brought to the front");
+    }
+
+    const int SW_RESTORE = 9;
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool SetForegroundWindow(IntPtr hWnd);
 
     /// <summary>The title bar and taskbar icon, from the copy next to the exe (the exe's own icon is set at build time).</summary>
     void SetWindowIcon()
