@@ -6,7 +6,7 @@ namespace Marquee.Core;
 /// <see cref="FromPlaylist"/>: the source given was a <c>.m3u</c>/<c>.m3u8</c>, and <see cref="Source"/> is its first playable
 /// entry (Stremio's hand-off is one, so the first-run card treats it as a playlist launch whatever the entry is).
 /// </summary>
-public sealed record LaunchArgs(string? Source, bool Log, bool OverlayCheck, bool SeekTest = false, bool VolumeCheck = false,
+public sealed partial record LaunchArgs(string? Source, bool Log, bool OverlayCheck, bool SeekTest = false, bool VolumeCheck = false,
     bool Register = false, bool Unregister = false, bool FromPlaylist = false)
 {
     public bool IsCheckMode => OverlayCheck || SeekTest || VolumeCheck;
@@ -53,6 +53,10 @@ public sealed record LaunchArgs(string? Source, bool Log, bool OverlayCheck, boo
         !IsHttp(source) &&
         (source.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase) || source.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>A URI scheme of two or more characters and <c>://</c> (http(s) and <c>file:</c> are handled before it).</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[a-zA-Z][a-zA-Z0-9+.-]+://")]
+    private static partial System.Text.RegularExpressions.Regex OtherScheme();
+
     private static bool IsHttp(string s) =>
         s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || s.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
 
@@ -71,6 +75,9 @@ public sealed record LaunchArgs(string? Source, bool Log, bool OverlayCheck, boo
             if (line.StartsWith("file:", StringComparison.OrdinalIgnoreCase) &&
                 Uri.TryCreate(line, UriKind.Absolute, out var fileUri) && fileUri.IsFile)
                 return fileUri.LocalPath;
+            // Another scheme (ftp://, rtsp://, …) isn't playable: a later entry may be. A drive path ("<letter>:" and a
+            // backslash) has no "//", and a scheme here is at least two characters, so a path is never taken for one.
+            if (OtherScheme().IsMatch(line)) continue;
             try { return Path.GetFullPath(Path.Combine(dir, line)); }
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { /* not a path: skip */ }
         }

@@ -61,6 +61,16 @@ public class LogMaskerTests
     }
 
     [Fact]
+    public void An_apostrophe_inside_a_quoted_path_does_not_end_it()
+    {
+        var quoted = $"Could not find file '{FakeDrivePath("Bob's Videos\\x.mkv")}'.";
+        Assert.Equal("Could not find file '…\\x.mkv'.", LogMasker.Mask(quoted, Profile));
+
+        var atEnd = $"opening '{FakeDrivePath("Bob's Videos\\Show's Name\\y.mkv")}'";
+        Assert.Equal("opening '…\\y.mkv'", LogMasker.Mask(atEnd, Profile));
+    }
+
+    [Fact]
     public void An_unquoted_path_with_spaces_keeps_only_its_file_name()
     {
         Assert.Equal("opening …\\file.mkv at 0 s",

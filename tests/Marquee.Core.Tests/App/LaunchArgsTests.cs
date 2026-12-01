@@ -125,6 +125,33 @@ public sealed class LaunchArgsTests : IDisposable
     }
 
     [Fact]
+    public void An_entry_with_another_scheme_is_skipped_for_a_later_playable_one()
+    {
+        var local = Path.Combine(_dir, "later.mkv");
+        var m3u = WritePlaylist("schemes.m3u", "#EXTM3U", "ftp://x", "rtsp://127.0.0.1:1/x", local);
+
+        Assert.Equal(local, LaunchArgs.Parse([m3u]).Source);
+    }
+
+    [Fact]
+    public void A_playlist_with_only_another_scheme_has_nothing_to_play()
+    {
+        var m3u = WritePlaylist("ftp.m3u", "#EXTM3U", "ftp://x");
+
+        var ex = Assert.Throws<InvalidDataException>(() => LaunchArgs.Parse([m3u]));
+        Assert.Equal("The playlist 'ftp.m3u' has nothing to play.", ex.Message);
+    }
+
+    [Fact]
+    public void A_drive_rooted_entry_is_not_a_scheme()
+    {
+        var local = Path.Combine(_dir, "rooted.mkv"); // drive-rooted on Windows: "<letter>:" and a backslash, no "//"
+        var m3u = WritePlaylist("rooted.m3u", "#EXTM3U", local);
+
+        Assert.Equal(local, LaunchArgs.Parse([m3u]).Source);
+    }
+
+    [Fact]
     public void A_playlist_with_nothing_playable_throws_InvalidData()
     {
         var m3u = WritePlaylist("none.m3u", "#EXTM3U", "# only comments", "");

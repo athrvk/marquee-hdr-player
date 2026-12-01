@@ -21,10 +21,11 @@ public static partial class LogMasker
     private static partial Regex DisplayRegex();
 
     // Rooted local path: drive-rooted (<letter>:\...) or UNC (\\server\...). If the path follows a quote character it
-    // runs to the matching quote (or end of line). An unquoted path (it may contain spaces) runs greedily to the LAST
-    // backslash on the line without crossing a quote, then its file name runs to the next whitespace, minus trailing
-    // punctuation. Text between two unquoted paths on one line is over-masked, which errs on the safe side.
-    [GeneratedRegex(@"(?<=(?<q>['""]))(?<quoted>(?:[A-Za-z]:\\|\\\\)[^\r\n]*?)(?=\k<q>)|(?<![\w\\])(?<bare>(?:[A-Za-z]:\\|\\\\)(?:[^\r\n'""]*\\)?\S*)")]
+    // runs to the matching quote that ends it: one followed by the end of the line, whitespace or punctuation, so an
+    // apostrophe inside the path ("Bob's Videos") doesn't end it; without such a quote it is masked as an unquoted path.
+    // An unquoted path (it may contain spaces) runs greedily to the LAST backslash on the line without crossing a quote,
+    // then its file name runs to the next whitespace, minus trailing punctuation. Text between two unquoted paths on one line is over-masked, which errs on the safe side.
+    [GeneratedRegex(@"(?<=(?<q>['""]))(?<quoted>(?:[A-Za-z]:\\|\\\\)[^\r\n]*?)(?=\k<q>(?:$|[\s,.;:)\]]))|(?<![\w\\])(?<bare>(?:[A-Za-z]:\\|\\\\)(?:[^\r\n'""]*\\)?\S*)")]
     private static partial Regex LocalPathRegex();
 
     public static string Mask(string line, string? userProfile)
