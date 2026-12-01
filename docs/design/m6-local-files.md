@@ -1,6 +1,6 @@
 # Marquee M6: local files and hardening design
 
-Date: 2026-12-01. **Status: draft, waiting for the owner's approval.** It extends the binding design
+Date: 2026-12-01. **Status: approved by the owner (2026-12-01).** It extends the binding design
 [playback-design.md](playback-design.md), whose five milestones shipped as v0.5.0, and the milestone designs
 [m4-ui-states.md](m4-ui-states.md) and [m5-launch-identity.md](m5-launch-identity.md). Where they differ, the binding design wins
 unless this document records an owner ruling.
