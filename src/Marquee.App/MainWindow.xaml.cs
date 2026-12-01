@@ -104,6 +104,13 @@ public sealed partial class MainWindow : Window
     // M6 (design "Opening a file"): the item's last open failed in a way a Retry can't help (a file that can't be opened,
     // a dropped or picked playlist with nothing to play), so its error card has Close only. A replacement clears it (UI thread).
     bool _noRetry;
+    // M6, Up next (design "Up next"): the next episode in the current local file's folder, found off the open path at the
+    // item's first open (UI thread; null while unknown, for a stream, or when none is clearly next). The scan's token: a
+    // replacement (null) or a newer scan for the item drops a late answer. The current item's Cinemeta match, for the next
+    // episode's name (set with _title). All three are per item: Replace resets them.
+    NextUp? _next;
+    object? _nextScan;
+    CinemetaMatch? _match;
     // Windows' file picker is open (UI thread): a second Ctrl+O or Open file waits for it.
     bool _pickerOpen;
     // The drag over the window holds a file Marquee opens (worked out at DragEnter; read by every DragOver; UI thread).
@@ -127,7 +134,7 @@ public sealed partial class MainWindow : Window
         // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
         // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
-            () => _title, canRetry: () => _launch?.Source is not null && !_noRetry);
+            () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !_noRetry);
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowError);
         _panel = new TrackPanel(Root);
@@ -142,6 +149,7 @@ public sealed partial class MainWindow : Window
         };
         _view.ChipClicked += chip => OpenPanel($"the {chip.Text} chip");
         _view.WatchAgainClicked += () => WatchAgain("the card's button");
+        _view.PlayNextClicked += () => PlayNext("the card's button");
         _view.RetryClicked += () => Retry("the card's button");
         _view.ScrubCommitted += target =>
         {
@@ -315,6 +323,9 @@ public sealed partial class MainWindow : Window
             _ = _retryPoint.Take(); // a new epoch: a capture the old pipeline still makes is ignored
             _retryPoint.StartLanded(); // the new item starts from its own start, not the old failure's
             _title = null;
+            _match = null;
+            _next = null;
+            _nextScan = null; // a scan still running for the old item drops its answer
             _localName = null;
             _itemStarted = false;
             // The old item's HDR kind is no longer known: a window move before the new item's PrepareDisplayAsync leaves
@@ -798,7 +809,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (!PlaybackReady) return;
-        if (_screen.State.Card == Card.Finished) WatchAgain("space");
+        if (_screen.State.Card == Card.Finished) FinishedPlay("space");
         else TogglePlay("space");
     }
 
@@ -862,7 +873,8 @@ public sealed partial class MainWindow : Window
     /// (its Retry is a button) or before the media has opened.
     /// <list type="bullet">
     /// <item>Pause: <see cref="RequestPause"/>.</item>
-    /// <item>Play on the Finished card: Watch again. Play while the player runs: nothing (it plays already).</item>
+    /// <item>Play on the Finished card: its primary (<see cref="FinishedPlay"/>: Play next when offered, else Watch again).
+    /// Play while the player runs: nothing (it plays already).</item>
     /// <item>Play otherwise: the toggle (<see cref="TogglePlay"/>). Windows sends Play for the play/pause key whenever the
     /// player reports Paused, also while it holds a Play, so there the key pauses, as Space does.</item>
     /// </list>
@@ -879,7 +891,7 @@ public sealed partial class MainWindow : Window
                 AppLog.Info("media key -> pause");
                 RequestPause();
             }
-            else if (card == Card.Finished) WatchAgain("media key");
+            else if (card == Card.Finished) FinishedPlay("media key");
             else if (_player.PlaybackSession.PlaybackState is not
                      (MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening))
                 TogglePlay("media key play");
@@ -982,8 +994,65 @@ public sealed partial class MainWindow : Window
         else if (PlaybackReady && _screen.State.Card == Card.Finished)
         {
             e.Handled = true;
-            WatchAgain("enter");
+            FinishedPlay("enter");
         }
+    }
+
+    /// <summary>
+    /// The Finished card's primary for a key (Enter, Space, the media key's Play): Play next while the card offers it (design
+    /// M6 "Up next": Play next is the focused button), else Watch again as before. UI thread.
+    /// </summary>
+    void FinishedPlay(string why)
+    {
+        if (_next is not null) PlayNext(why);
+        else WatchAgain(why);
+    }
+
+    /// <summary>
+    /// Play next (the Finished card's button, or its keys): the next episode opens through the replace path, as a drop does;
+    /// its resume applies normally (the finished item's entry was cleared by its real end). Only while the card shows it.
+    /// </summary>
+    void PlayNext(string why)
+    {
+        if (_closed || _screen.State.Card != Card.Finished || _next is not { } next) return;
+        AppLog.Info($"play next ({why}): S{next.Season} · E{next.Episode}");
+        OpenLocal(next.Path, "play next");
+    }
+
+    /// <summary>The Finished card's "Up next" line for the offered next episode (with its name once Cinemeta knows it), or null.</summary>
+    string? UpNextLine() =>
+        _next is { } next ? CardModel.UpNextLine(next.Season, next.Episode, _match?.EpisodeName(next.Season, next.Episode)) : null;
+
+    /// <summary>
+    /// The next episode of <paramref name="source"/> (a local file) in its folder, looked for on a worker
+    /// (<see cref="NextEpisode.FindOnDisk"/>; its season and episode from the found file's name). The answer is kept only
+    /// while this is still the item's latest scan (a replacement, or a Retry's new first open, supersedes it); a Finished card
+    /// already showing is redrawn with it. Never throws: a failure only means no Play next.
+    /// </summary>
+    async void FindNextEpisode(string source)
+    {
+        var scan = new object();
+        _nextScan = scan;
+        NextUp? found = null;
+        try
+        {
+            found = await Task.Run(() =>
+            {
+                // A full path: a bare file name from the command line has no folder to list.
+                var path = NextEpisode.FindOnDisk(Path.GetFullPath(source), msg => AppLog.Warn($"next episode: {msg}"));
+                if (path is null) return null;
+                var parsed = ReleaseName.Parse(Path.GetFileName(path));
+                return parsed is { Season: int season, Episodes.Count: > 0 } ? new NextUp(path, season, parsed.Episodes[0]) : null;
+            });
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"next episode: not looked for: {ex.GetType().Name}: {ex.Message}");
+        }
+        if (_closed || !ReferenceEquals(_nextScan, scan)) return;
+        _next = found;
+        AppLog.Info(found is null ? "next episode: none in the folder" : $"next episode: S{found.Season} · E{found.Episode} in the folder");
+        if (found is not null) _view.Refresh();
     }
 
     /// <summary>Watch again (the Finished card): a seek to 0 on the same source, then Play. The card stays until Playing.</summary>
@@ -1571,6 +1640,9 @@ public sealed partial class MainWindow : Window
             // Started once per item (a Retry reuses the task), never in a check mode.
             var localName = _localName ??= launch.IsCheckMode ? Task.FromResult<string?>(null) : StartLocalName(launch.Source!);
             bool firstOpen = !_itemStarted; // also a Retry after a failed first open: nothing has played yet
+            // M6: a local file's next episode, looked for in its folder alongside the open (never awaited by it). Streams
+            // never get Play next: Marquee can't know the next stream.
+            if (firstOpen && !launch.IsCheckMode && LocalSource.IsLocal(launch.Source!)) FindNextEpisode(launch.Source!);
 
             // Opening reads the container synchronously (a network source can block for a long time): keep it off the UI thread.
             // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see MediaPipeline.Open). There too,
@@ -1788,6 +1860,9 @@ public sealed partial class MainWindow : Window
 
     /// <summary>A Retry's (or a resumed first open's) pipeline and where it starts, until its item has opened.</summary>
     sealed record PendingStart(MediaPipeline Pipeline, TimeSpan Start, bool Resume);
+
+    /// <summary>The next episode in the folder (design M6 "Up next"): its full path, season and first episode.</summary>
+    sealed record NextUp(string Path, int Season, int Episode);
 
     // ---- Resume (design M5 "Resume") ----
 
@@ -2018,6 +2093,7 @@ public sealed partial class MainWindow : Window
                 {
                     if (!IsCurrent(pipeline) || _title is not null) return;
                     _title = found.Info;
+                    _match = found.Match; // the series' episode names: the Finished card's "Up next" name
                     AppLog.Info($"title: on the cards{ScreenView.DescribeTitle(found.Info)}");
                     _view.Refresh(); // a paused or Finished card showing now is redrawn with it
                 });

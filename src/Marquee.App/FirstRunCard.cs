@@ -127,7 +127,7 @@ sealed class FirstRunCard
 
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 28, 0, 0) };
         actions.Children.Add(IntermissionCard.Button("Done", () => DoneClicked?.Invoke()));
-        actions.Children.Add(QuietButton("Not now", () => NotNowClicked?.Invoke()));
+        actions.Children.Add(IntermissionCard.QuietButton("Not now", () => NotNowClicked?.Invoke()));
         content.Children.Add(actions);
 
         _panel = new Border
@@ -322,15 +322,6 @@ sealed class FirstRunCard
             Opacity = 0.8,
         });
         box.Child = content;
-        IntermissionCard.Clickable(box, click);
-        return box;
-    }
-
-    /// <summary>A secondary action: the card button without its outline (the same hover style, the same size).</summary>
-    static Border QuietButton(string text, Action click)
-    {
-        var box = IntermissionCard.Box(text, 14, IntermissionCard.ButtonPadding);
-        box.BorderBrush = new SolidColorBrush(Color.FromArgb(0x00, 255, 255, 255)); // keeps the 1 px, so both line up
         IntermissionCard.Clickable(box, click);
         return box;
     }

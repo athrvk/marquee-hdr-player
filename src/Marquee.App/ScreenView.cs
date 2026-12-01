@@ -41,6 +41,7 @@ sealed class ScreenView
     readonly Func<(TimeSpan Position, TimeSpan Duration)?> _times;
     readonly Func<IReadOnlyList<Chip>> _chips;
     readonly Func<TitleInfo?> _title;
+    readonly Func<string?> _upNext;
     readonly IntermissionCard? _card;
     readonly Thickness _bufferingMargin;
     bool _bufferingBelowSetup;
@@ -56,6 +57,7 @@ sealed class ScreenView
     Card _cardKind = Card.None;
     IReadOnlyList<Chip> _cardChips = [];
     TitleInfo? _cardTitle;
+    string? _cardUpNext;
     string? _cardError;
     bool _cardRetrying, _cardCanRetry;
     (string? Text, NoticeSpot Spot) _shownNotice;
@@ -65,11 +67,13 @@ sealed class ScreenView
     /// <param name="chips">The paused card's chips for the current selection.</param>
     /// <param name="title">What's playing (the paused card's title block, the Finished line), or null while unknown. When it
     /// changes, the window calls <see cref="Refresh"/>: a card showing then is redrawn with it.</param>
+    /// <param name="upNext">The Finished card's "Up next" line (M6), or null when no next episode is offered; read each time
+    /// the card is drawn (UI thread). When it changes, the window calls <see cref="Refresh"/>.</param>
     /// <param name="canRetry">Read each time the error card is drawn (UI thread): false while there is nothing to reopen (no
     /// media was given, and none was handed over since), so the error card has no Retry.</param>
     public ScreenView(CursorGrid root, ScreenModel model, DispatcherQueue queue, bool live,
         Func<(TimeSpan Position, TimeSpan Duration)?> times, Func<IReadOnlyList<Chip>> chips, Func<TitleInfo?> title,
-        Func<bool> canRetry)
+        Func<string?> upNext, Func<bool> canRetry)
     {
         _root = root;
         _model = model;
@@ -79,6 +83,7 @@ sealed class ScreenView
         _times = times;
         _chips = chips;
         _title = title;
+        _upNext = upNext;
         if (live)
         {
             _card = new IntermissionCard(root); // first: its dim goes directly above the picture
@@ -109,6 +114,7 @@ sealed class ScreenView
             _bar.ScrubCommit += OnScrubCommit;
             _card!.ChipClicked += chip => ChipClicked?.Invoke(chip);
             _card.WatchAgainClicked += () => WatchAgainClicked?.Invoke();
+            _card.PlayNextClicked += () => PlayNextClicked?.Invoke();
             _card.RetryClicked += () => RetryClicked?.Invoke();
             _card.CloseClicked += () => CloseClicked?.Invoke();
         }
@@ -135,6 +141,7 @@ sealed class ScreenView
     public void SetFullscreen(bool fullscreen) => _bar?.SetFullscreen(fullscreen);
     public event Action<Chip>? ChipClicked;
     public event Action? WatchAgainClicked;
+    public event Action? PlayNextClicked;
     public event Action? RetryClicked;
     public event Action? CloseClicked;
 
@@ -267,14 +274,16 @@ sealed class ScreenView
     {
         var chips = state.Card == Card.Paused ? _chips() : [];
         var title = state.Card is Card.Paused or Card.Finished ? _title() : null;
+        var upNext = state.Card == Card.Finished ? _upNext() : null;
         var error = state.Card == Card.Error ? state.ErrorMessage : null;
         bool retrying = state.Card == Card.Error && state.Retrying;
         bool canRetry = state.Card == Card.Error && _canRetry();
         if (state.Card == _cardKind && error == _cardError && retrying == _cardRetrying && canRetry == _cardCanRetry
-            && chips.SequenceEqual(_cardChips) && ReferenceEquals(title, _cardTitle)) return;
+            && chips.SequenceEqual(_cardChips) && ReferenceEquals(title, _cardTitle) && upNext == _cardUpNext) return;
         _cardKind = state.Card;
         _cardChips = chips;
         _cardTitle = title;
+        _cardUpNext = upNext;
         _cardError = error;
         _cardRetrying = retrying;
         _cardCanRetry = canRetry;
@@ -287,8 +296,9 @@ sealed class ScreenView
                 break;
             case Card.Finished:
                 var line = CardModel.FinishedLine(title);
-                _card!.ShowFinished(line);
-                AppLog.Info($"screen: finished card \"{line}\"");
+                _card!.ShowFinished(line, upNext);
+                AppLog.Info($"screen: finished card \"{line}\"" +
+                    (upNext is null ? " [Watch again | Close]" : $", up next \"{upNext}\" [Play next | Watch again | Close]"));
                 break;
             case Card.Error:
                 _card!.ShowError(error ?? "", !canRetry ? RetryButton.Hidden : retrying ? RetryButton.Disabled : RetryButton.Enabled);
