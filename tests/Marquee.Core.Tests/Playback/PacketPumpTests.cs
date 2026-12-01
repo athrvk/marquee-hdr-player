@@ -870,6 +870,8 @@ public class PacketPumpTests
         while (await pump.ReadAsync(Video).WaitAsync(Wait) is not null) videoCount++;
         Assert.Equal(20, videoCount);
         Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+        // The pump wakes the readers before it raises Ended, so the event may still be on its way.
+        Guard.WaitUntil(() => ended.Count == 1, "first end raised");
         Assert.Single(ended);
         Guard.WaitUntil(() => pump.IsIdle || pump.Exited.IsCompleted, "the pump parking at the end");
         Assert.False(pump.Exited.IsCompleted, "a seekable pump must park at the end, not exit");

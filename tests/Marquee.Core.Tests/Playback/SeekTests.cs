@@ -354,7 +354,7 @@ public class SeekTests
 
     /// <param name="pauseAgain">
     /// False: Pause, then Play while the start is held; it must play once the start lands, with no second Play. True:
-    /// Pause, Play, Pause; it must stay paused. Together they show Media Foundation keeps the commands and applies the
+    /// Pause, Play, Pause; it must end up paused. Together they show Media Foundation keeps the commands and applies the
     /// last one: neither "it drops the held Play" (false would never play) nor "it ignores the commands and carries on
     /// playing" (true would play) fits both.
     /// </param>
@@ -367,54 +367,82 @@ public class SeekTests
         // then pressed Play, and the player kept reporting Paused. So the app re-issues nothing (a re-issue would override a
         // pause pressed meanwhile); the screen follows the user's intent while the player holds it (PlayIntent). Causal:
         // the commands are issued while the stall holds the start, and only the test's release lets it land.
+        var target = TimeSpan.FromSeconds(20);
         foreach (var env in new[] { await PlaybackEnvironment.DetectAsync(), new PlaybackEnvironment(false, false) })
         {
             var file = new StallableSource(SyntheticClips.HevcEac3LongMkv());
             using var source = GuardedOpen.Open(file, env);
+            // Each reported start opens an epoch; every sample served is tagged with the epoch it was served in. Set before
+            // the session, which chains its own SampleServed after this one.
+            var starts = new ConcurrentQueue<TimeSpan>();
+            var served = new ConcurrentQueue<(int Epoch, MarqueeSource.ServedSample Sample)>();
+            int epoch = 0;
+            source.StartReported = t =>
+            {
+                starts.Enqueue(t);
+                Interlocked.Increment(ref epoch);
+            };
+            source.SampleServed = s => served.Enqueue((Volatile.Read(ref epoch), s));
             using var session = new Session(source);
             await session.PlayAsync();
             await session.PlayingOnAsync($"playback under way ({env})");
 
-            // From here: the source's landings, Media Foundation's Starting and Paused requests, and the player's states.
+            // From here, for the failure messages only: the source's landings, Media Foundation's Starting and Paused
+            // requests, and the player's states. How Media Foundation works through the held commands (a resume Starting
+            // and a Paused, the two collapsed, a brief Playing between them) depends on how fast it gets to them, so no
+            // wait or assertion depends on that order.
             var events = new ConcurrentQueue<string>();
             source.SeekLanded += (_, _) => events.Enqueue("landed");
             source.Mss.Starting += (_, e) => events.Enqueue(e.Request.StartPosition is null ? "resume" : "start");
             source.Mss.Paused += (_, _) => events.Enqueue("source paused");
             session.PlaybackSession.PlaybackStateChanged += (s, _) => events.Enqueue($"state {s.PlaybackState}");
             string Trace() => $"events=[{string.Join(", ", events)}] {session}";
-            string[] AfterLanding() => events.SkipWhile(e => e != "landed").ToArray();
 
             file.Stall();
-            int interrupts = file.Interrupts;
-            session.PlaybackSession.Position = TimeSpan.FromSeconds(20);
-            await session.UntilAsync(() => file.HoldsTheSeek(interrupts), $"the start held at the stalled source ({env})");
-            await session.PauseAsync();
-            session.Play();
-            if (pauseAgain) session.Pause();
-            // Issued while the start was still open: nothing has released the stall, so the seek's read still waits.
-            Assert.True(file.HoldsTheSeek(interrupts), $"({env}) {Trace()}");
-            Assert.DoesNotContain("landed", events);
+            try
+            {
+                int interrupts = file.Interrupts;
+                session.PlaybackSession.Position = target;
+                await session.UntilAsync(() => file.HoldsTheSeek(interrupts), $"the start held at the stalled source ({env})");
+                await session.PauseAsync();
+                session.Play();
+                if (pauseAgain) session.Pause();
+                // Issued while the start was still open: nothing has released the stall, so the seek's read still waits.
+                Assert.True(file.HoldsTheSeek(interrupts), $"({env}) {Trace()}");
+                Assert.Empty(starts);
+            }
+            finally
+            {
+                // Released here on a failure too: a source left stalled holds the seek's deferral open, and disposing the
+                // player then hangs instead of the test failing.
+                file.Release();
+            }
 
-            file.Release();
-            await session.UntilAsync(() => events.Contains("landed"), $"the held start landing ({env})");
+            var start = Assert.Single(await StartsAsync(1, "the held start landing"));
+            Assert.InRange(start - source.StartPosition, target - Gop, target);
             if (!pauseAgain)
             {
+                // The last command was Play: playback runs on from the landing, with no second Play.
                 int frames = session.Frames;
                 await session.UntilAsync(
                     () => session.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && session.Frames >= frames + 10,
                     $"playback running after the landing, with no second Play ({env})");
-                Assert.True(session.Position >= TimeSpan.FromSeconds(20) - Gop, $"({env}) {Trace()}");
+                Assert.True(session.Position >= target - Gop, $"({env}) {Trace()}");
             }
             else
             {
-                // The held Play is applied (a resume Starting), then the later Pause (the source paused after it): the
-                // last command wins. (Whether a brief Playing is reported in between depends on how fast Media Foundation works
-                // through its queue, so the test doesn't assert either way.)
+                // The last command was Pause. A seek is the barrier that settles it: Media Foundation runs the commands in
+                // order and a seek leaves the play state as it is, so by the time its start is reported the held Pause,
+                // Play and Pause have all been applied. Had Media Foundation dropped the last Pause (or ignored the
+                // commands), the player would be playing from here on. Waited on at the source (the barrier's start), not
+                // on SeekCompleted, which can arrive before it.
+                var barrier = TimeSpan.FromSeconds(30);
+                session.PlaybackSession.Position = barrier;
+                var again = (await StartsAsync(2, "the barrier seek's start"))[1] - source.StartPosition;
+                Assert.InRange(again, barrier - Gop, barrier);
                 await session.UntilAsync(
-                    () => AfterLanding() is var after && Array.IndexOf(after, "resume") is var r and >= 0 &&
-                          Array.IndexOf(after, "source paused", r) >= 0 &&
-                          session.PlaybackSession.PlaybackState == MediaPlaybackState.Paused,
-                    $"the held Play, then the Pause, applied after the landing ({env}): {Trace()}");
+                    () => session.PlaybackSession.PlaybackState == MediaPlaybackState.Paused && session.Position >= barrier - Gop,
+                    $"paused at the barrier once the held commands were applied, the last of them a Pause ({env})");
                 // Still a working player that was paused: one Play now runs it.
                 int frames = session.Frames;
                 session.Play();
@@ -422,7 +450,26 @@ public class SeekTests
                     () => session.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && session.Frames >= frames + 10,
                     $"playback running after a Play once paused ({env})");
             }
+
+            // No stale sample: in each epoch, video starts with a keyframe at that epoch's reported start, and nothing
+            // before it is served.
+            var reported = starts.ToArray();
+            var video = served.Where(s => s.Sample.Stream == source.Video!.Index).ToArray();
+            foreach (var (e, sample) in video.Where(s => s.Epoch >= 1))
+                Assert.True(sample.Timestamp >= reported[e - 1],
+                    $"epoch {e}: video sample at {sample.Timestamp} before the reported start {reported[e - 1]} ({env})");
+            var first = video.Where(s => s.Epoch == reported.Length).Select(s => s.Sample).First();
+            Assert.True(first.IsKeyframe && first.Timestamp == reported[^1],
+                $"first video sample after the last start is at {first.Timestamp} (key={first.IsKeyframe}), start {reported[^1]} ({env})");
+            Assert.Equal(0, session.EndedCount);
             Assert.True(session.Failure is null, $"({env}) {Trace()}");
+
+            // The starts reported so far, once there are at least `count`: a wait on the source, not on the player.
+            async Task<TimeSpan[]> StartsAsync(int count, string what)
+            {
+                await session.UntilAsync(() => starts.Count >= count, $"{what} ({env})");
+                return starts.ToArray();
+            }
         }
     }
 
