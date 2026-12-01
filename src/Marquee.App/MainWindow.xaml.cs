@@ -220,6 +220,9 @@ public sealed partial class MainWindow : Window
         else if (launch?.Source is null) ShowReady();
         else _ = StartAsync();
         FirstRunAtLaunch(launch);
+        // The launch's item is published at once (Playing: the app's own start is a Play), not on the first screen change,
+        // which a normal start may never make (the card stays None through the opening and Playing).
+        if (_launch?.Source is not null) RefreshMediaControls();
     }
 
     /// <summary>
@@ -2351,6 +2354,12 @@ public sealed partial class MainWindow : Window
             AppLog.Info($"MediaOpened natural={ps.NaturalVideoWidth}x{ps.NaturalVideoHeight} duration={ps.NaturalDuration} canSeek={ps.CanSeek}");
             var pipeline = _pipeline;
             pipeline?.PresentSubtitleTracks();
+            // The media controls with the opened item: its status and, now that the duration is known, its timeline.
+            if (pipeline is not null)
+                _ui.TryEnqueue(() =>
+                {
+                    if (IsCurrent(pipeline)) RefreshMediaControls();
+                });
             // The item's first opening: a late identity's 30 s count from here. The tracker records it before the late-identity
             // worker (which awaits _firstOpened) can run, or its answer would come before the opening and be lost. Not while a
             // replacement has no pipeline yet: that opening was the replaced item's.
