@@ -19,8 +19,16 @@
   </ItemGroup>
   <ItemGroup>
     <Content Include="Assets\Marquee.ico" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Marquee's own licence at the root of the published folder (FFmpeg's licences come from Marquee.Core). -->
+    <Content Include="..\..\LICENSE" Link="LICENSE.txt" CopyToOutputDirectory="Never" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Marquee.Core\Marquee.Core.csproj" />
   </ItemGroup>
+  <!-- The FFmpeg package's .lib import libraries (link-time only) come in with its native DLLs; they don't ship. -->
+  <Target Name="ExcludeImportLibrariesFromPublish" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Extension)' == '.lib'" />
+    </ItemGroup>
+  </Target>
 </Project>

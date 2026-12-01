@@ -153,3 +153,6 @@ Dolby Laboratories.
 
 The app icon is ["Movie" by Magnific from Flaticon](https://www.flaticon.com/free-icon/movie_4831192), used under the
 [Flaticon license](https://www.flaticon.com/legal) (free with attribution). It is not covered by the Apache-2.0 license.
+
+Third-party software: Marquee ships the FFmpeg 8 shared libraries, licensed under the LGPL. Their licence texts (FFmpeg's and
+those of the libraries it is built with) ship in each release under `THIRD-PARTY/FFmpeg/`, beside Marquee's own `LICENSE.txt`.

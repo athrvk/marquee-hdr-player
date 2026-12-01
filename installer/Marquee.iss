@@ -11,6 +11,13 @@
 AppId={{3949B6B7-5552-46D7-8B2F-9699951EF32D}
 AppName=Marquee
 AppVersion={#AppVersion}
+AppPublisher=Marquee contributors
+AppPublisherURL=https://github.com/athrvk/marquee-hdr-player
+AppSupportURL=https://github.com/athrvk/marquee-hdr-player/issues
+AppUpdatesURL=https://github.com/athrvk/marquee-hdr-player/releases
+; Marquee has no mutex: a running copy is closed through the Restart Manager so its files aren't left locked.
+CloseApplications=yes
+RestartApplications=no
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\Marquee
 DisableDirPage=yes
