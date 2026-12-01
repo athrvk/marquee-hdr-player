@@ -98,7 +98,9 @@ public class TitleChainTests
 
         Assert.Null(await pending.WaitAsync(HangGuard));
         var after = stub.Count;
-        Assert.Equal(30, after); // one request per virtual second, t = 0 .. 29
+        // One request per virtual second from t = 0; at t = 30 the retry delay and the budget fall due together, and their order
+        // isn't something this test should depend on, so one more request is allowed. The give-up itself is proven above.
+        Assert.InRange(after, 30, 31);
         clock.Advance(TimeSpan.FromSeconds(60));
         Assert.Equal(after, stub.Count);
     }
