@@ -34,7 +34,7 @@ sealed class OverlayCheck
     const string SampleNotice = "Audio · English · Dolby Atmos";
     const string SampleError = "Stream stopped responding";
     // An invented title (M5): the paused card's title block at its fullest (title, episode line, a synopsis that wraps).
-    static readonly TitleInfo SampleTitle = new("Northbound", null, 1, [3], "The Pass",
+    static readonly TitleInfo SampleTitle = new("Northbound", null, 1, new[] { 3 }, "The Pass",
         "A storm closes the mountain road and the crew has until dawn to reach the border.");
 
     readonly Window _window;

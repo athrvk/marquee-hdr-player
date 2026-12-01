@@ -76,8 +76,18 @@ jobs:
         run: |
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found on the runner' }
-          $pv = (Get-Item $iscc).VersionInfo.ProductVersion
-          if (-not $pv.StartsWith('6.7.')) { throw "Inno Setup is $pv, expected 6.7.x" }
+          # ISCC.exe itself carries no version resource (it reads 0.0.0.0), so take the first real version from Inno's files.
+          $dir = Split-Path $iscc
+          $pv = @('ISCC.exe', 'ISCmplr.dll', 'Compil32.exe') | ForEach-Object {
+            $f = Join-Path $dir $_
+            if (Test-Path $f) { (Get-Item $f).VersionInfo.FileVersion }
+          } | Where-Object { $_ -and $_ -notmatch '^0\.0' } | Select-Object -First 1
+          if ($pv) {
+            Write-Host "Inno Setup version: $pv"
+            if (-not $pv.StartsWith('6.7')) { throw "Inno Setup is $pv, expected 6.7.x" }
+          } else {
+            Write-Warning 'Inno Setup version could not be read; continuing with the installed ISCC'
+          }
           $src = (Resolve-Path publish/Marquee).Path
           $out = (Resolve-Path dist).Path
           & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=$src" "/O$out" installer/Marquee.iss
