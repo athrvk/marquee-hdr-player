@@ -64,6 +64,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'dotnet publish failed' }
           $fv = (Get-Item publish/Marquee/Marquee.exe).VersionInfo.FileVersion
           if ($fv -ne "$env:VERSION.0") { throw "Marquee.exe FileVersion is '$fv', expected '$env:VERSION.0'" }
+          # The app's resources (compiled XAML) live in Marquee.pri; without it the app crashes at startup.
+          if (-not (Test-Path publish/Marquee/Marquee.pri)) { throw 'Marquee.pri is missing from the publish folder' }
 
       - name: Zip
         shell: pwsh

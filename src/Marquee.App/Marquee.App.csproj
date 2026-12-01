@@ -8,6 +8,8 @@
     <ApplicationIcon>Assets\Marquee.ico</ApplicationIcon>
     <UseWinUI>true</UseWinUI>
     <WindowsPackageType>None</WindowsPackageType>
+    <!-- Without it, dotnet publish leaves out Marquee.pri (with the compiled XAML), and the published app crashes at startup. -->
+    <EnableMsixTooling>true</EnableMsixTooling>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <!-- Carry the .NET runtime too, so the exe runs wherever the SDK is not installed. -->
     <SelfContained>true</SelfContained>
