@@ -70,6 +70,9 @@ and Marquee never touches your display setting. The ready screen's "Setup" link 
 
 After that, every Play in Stremio opens in Marquee.
 
+For a beginner-friendly walkthrough, with the Store add-ons and an FAQ, see the
+[step-by-step guide to Dolby Vision on Windows with Stremio](https://gist.github.com/athrvk/ec833feb067b5d67242190ef7383f312).
+
 **Known limits**
 
 - Unsigned, as above.
