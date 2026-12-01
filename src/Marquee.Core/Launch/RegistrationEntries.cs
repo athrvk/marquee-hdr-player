@@ -17,6 +17,8 @@ public static class RegistrationEntries
     internal const string AppPathsKey = @"Software\Microsoft\Windows\CurrentVersion\App Paths\Marquee.exe";
     internal const string ApplicationsKey = @"Software\Classes\Applications\Marquee.exe";
     internal const string UserChoiceKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\UserChoice";
+    /// <summary>Windows 11 24H2+: the current choice is the <c>ProgId</c> value of this subkey (read only).</summary>
+    internal const string UserChoiceLatestKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\UserChoiceLatest\ProgId";
 
     internal static string OpenWithProgidsKey(string fileType) => @"Software\Classes\" + fileType + @"\OpenWithProgids";
 

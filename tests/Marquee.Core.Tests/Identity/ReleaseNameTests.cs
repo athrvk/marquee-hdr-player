@@ -32,6 +32,20 @@ public class ReleaseNameTests
         Assert.Equal(season is not null, r.IsSeries);
     }
 
+    // Arabic-Indic digits (U+0660..U+0669) are Unicode digits that int.Parse rejects; they must read as text, never throw.
+    [Theory]
+    [InlineData("Northbound.S١٢E٠٣.2160p.mkv")]
+    [InlineData("Northbound.١x٠٣.1080p.mkv")]
+    [InlineData("Northbound.S01E٠٣.mkv")]
+    public void Parse_UnicodeDigits_ReturnsAResultWithoutThrowing(string input)
+    {
+        var r = ReleaseName.Parse(input);
+
+        Assert.StartsWith("Northbound", r.Title);
+        Assert.Null(r.Season);
+        Assert.Empty(r.Episodes);
+    }
+
     [Fact]
     public void FromRelease_KeepsTitleSeasonAndEpisodes_WithoutEpisodeTitleOrSynopsis()
     {

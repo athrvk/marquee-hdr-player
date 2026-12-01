@@ -26,13 +26,13 @@ public static partial class ReleaseName
         "Extended", "Unrated", "Remastered", "IMAX", "Theatrical",
     };
 
-    [GeneratedRegex(@"^S(\d{1,2})((?:-?E\d{1,3})+)$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^S([0-9]{1,2})((?:-?E[0-9]{1,3})+)$", RegexOptions.IgnoreCase)]
     private static partial Regex SeasonEpisode();
 
-    [GeneratedRegex(@"^(\d{1,2})x(\d{1,3})$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^([0-9]{1,2})x([0-9]{1,3})$", RegexOptions.IgnoreCase)]
     private static partial Regex NxN();
 
-    [GeneratedRegex(@"E(\d{1,3})", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"E([0-9]{1,3})", RegexOptions.IgnoreCase)]
     private static partial Regex EpisodeNumber();
 
     [GeneratedRegex(@"[._\s\[\]\(\)\{\}]+")]

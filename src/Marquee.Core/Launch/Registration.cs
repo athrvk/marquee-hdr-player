@@ -13,7 +13,7 @@ public enum RegistrationState
 }
 
 /// <summary>
-/// Per-user (HKCU) registration of Marquee as a .m3u handler. Never touches <c>UserChoice</c> (read only) or any
+/// Per-user (HKCU) registration of Marquee as a .m3u handler. Never touches <c>UserChoice</c> or <c>UserChoiceLatest</c> (read only) or any
 /// other app's values. A packaged build is registered by its manifest, so it writes nothing.
 /// </summary>
 public sealed class Registration(
@@ -120,10 +120,14 @@ public sealed class Registration(
         notifyAssociationsChanged();
     }
 
-    /// <summary>True when Windows' chosen .m3u handler (UserChoice ProgId, read only) is Marquee.</summary>
+    /// <summary>
+    /// True when Windows' chosen .m3u handler is Marquee. Reads (never writes) <c>UserChoiceLatest\ProgId</c> first
+    /// (Windows 11 24H2+), and <c>UserChoice</c>'s ProgId only when UserChoiceLatest has none.
+    /// </summary>
     public bool IsM3uDefault()
     {
-        var progId = registry.GetString(RegistrationEntries.UserChoiceKey, "ProgId");
+        var progId = registry.GetString(RegistrationEntries.UserChoiceLatestKey, "ProgId")
+            ?? registry.GetString(RegistrationEntries.UserChoiceKey, "ProgId");
         return string.Equals(progId, RegistrationEntries.ProgId, StringComparison.OrdinalIgnoreCase)
             || string.Equals(progId, @"Applications\Marquee.exe", StringComparison.OrdinalIgnoreCase);
     }

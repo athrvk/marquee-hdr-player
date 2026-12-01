@@ -8,6 +8,8 @@ public class RegistrationTests
     private static readonly string OtherExe = Path.Combine(Path.GetTempPath(), "Other Copy", "Marquee.exe");
     private const string CommandKey = @"Software\Classes\Marquee.m3u\shell\open\command";
     private const string UserChoiceKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\UserChoice";
+    // Windows 11 24H2+: the current choice is the "ProgId" value of the ProgId subkey under UserChoiceLatest.
+    private const string UserChoiceLatestKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\UserChoiceLatest\ProgId";
 
     private sealed class Rig
     {
@@ -187,14 +189,17 @@ public class RegistrationTests
     {
         var rig = new Rig();
         rig.Reg.Seed(UserChoiceKey, "ProgId", "VLC.m3u");
+        rig.Reg.Seed(UserChoiceLatestKey, "ProgId", "VLC.m3u");
         var reg = rig.Make();
         reg.EnsureOnLaunch();
         reg.Register();
         reg.IsM3uDefault();
         reg.Unregister(() => { });
         Assert.NotEmpty(rig.Reg.Paths);
+        // "UserChoice" also matches "UserChoiceLatest": neither key is ever written or deleted.
         Assert.DoesNotContain(rig.Reg.Paths, p => p.Contains("UserChoice", StringComparison.OrdinalIgnoreCase));
         Assert.Equal("VLC.m3u", rig.Reg.GetString(UserChoiceKey, "ProgId"));
+        Assert.Equal("VLC.m3u", rig.Reg.GetString(UserChoiceLatestKey, "ProgId"));
     }
 
     [Fact]
@@ -249,10 +254,39 @@ public class RegistrationTests
     [InlineData("Applications\\Marquee.exe", true)]
     [InlineData("VLC.m3u", false)]
     [InlineData(null, false)]
-    public void IsM3uDefault_reads_the_UserChoice_ProgId(string? progId, bool expected)
+    public void IsM3uDefault_reads_the_UserChoice_ProgId_when_UserChoiceLatest_is_absent(string? progId, bool expected)
     {
         var rig = new Rig();
         if (progId is not null) rig.Reg.Seed(UserChoiceKey, "ProgId", progId);
         Assert.Equal(expected, rig.Make().IsM3uDefault());
+    }
+
+    [Theory]
+    [InlineData("Marquee.m3u", true)]
+    [InlineData("Applications\\Marquee.exe", true)]
+    [InlineData("VLC.m3u", false)]
+    public void IsM3uDefault_reads_UserChoiceLatest_first(string latest, bool expected)
+    {
+        var rig = new Rig();
+        rig.Reg.Seed(UserChoiceLatestKey, "ProgId", latest);
+        Assert.Equal(expected, rig.Make().IsM3uDefault());
+    }
+
+    [Fact]
+    public void IsM3uDefault_UserChoiceLatest_naming_another_app_wins_over_UserChoice()
+    {
+        var rig = new Rig();
+        rig.Reg.Seed(UserChoiceKey, "ProgId", "Marquee.m3u");
+        rig.Reg.Seed(UserChoiceLatestKey, "ProgId", "VLC.m3u");
+        Assert.False(rig.Make().IsM3uDefault());
+    }
+
+    [Fact]
+    public void IsM3uDefault_UserChoiceLatest_naming_Marquee_wins_over_UserChoice()
+    {
+        var rig = new Rig();
+        rig.Reg.Seed(UserChoiceKey, "ProgId", "VLC.m3u");
+        rig.Reg.Seed(UserChoiceLatestKey, "ProgId", "Marquee.m3u");
+        Assert.True(rig.Make().IsM3uDefault());
     }
 }
