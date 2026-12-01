@@ -20,6 +20,10 @@ release pipeline. Left over:
 - Owner check for the held Play: on a cold stream that stalls, pause, then Play: the paused card goes and "Buffering…" shows after
   1 s; a second press pauses; playback starts by itself when data arrives; at the 90 s give-up the error card shows. Repeat with
   the keyboard's media play/pause key.
+- Media keys during a held Play: Windows reports a held Play as Paused, so the play/pause key arrives as Play, which Marquee treats
+  as a toggle (it pauses the held Play). A dedicated Play key and the media flyout's Play button do the same. The full fix is to drive
+  `SystemMediaTransportControls` from the play intent (CommandManager off, status Playing while a Play is held). The flyout's
+  position, fast-forward and rewind commands are still unhandled and bypass the skip coalescer.
 - At the 90 s give-up Media Foundation can raise `MediaEnded` (the position jumps to the duration), and its handler clears the
   item's resume entry (`ResumeTracker.OnEnded`): a mid-film give-up can lose the saved point. Ignore `MediaEnded` after a
   `SourceFailed` end.

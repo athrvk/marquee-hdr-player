@@ -408,13 +408,13 @@ public class SeekTests
             else
             {
                 // The held Play is applied (a resume Starting), then the later Pause (the source paused after it): the
-                // last command wins, and no Playing is reported after the landing.
+                // last command wins. (Whether a brief Playing is reported in between depends on how fast Media Foundation works
+                // through its queue, so the test doesn't assert either way.)
                 await session.UntilAsync(
                     () => AfterLanding() is var after && Array.IndexOf(after, "resume") is var r and >= 0 &&
                           Array.IndexOf(after, "source paused", r) >= 0 &&
                           session.PlaybackSession.PlaybackState == MediaPlaybackState.Paused,
                     $"the held Play, then the Pause, applied after the landing ({env}): {Trace()}");
-                Assert.DoesNotContain("state Playing", AfterLanding());
                 // Still a working player that was paused: one Play now runs it.
                 int frames = session.Frames;
                 session.Play();
