@@ -52,8 +52,8 @@ Download from the project's GitHub Releases page. Each release has two builds of
 **Marquee is not code-signed yet,** so Windows warns about it:
 
 - **SmartScreen** ("Windows protected your PC"): choose **More info**, then **Run anyway**.
-- **Smart App Control**, if it's on, can block an unsigned app outright, with no way to allow a single file. Your options are to
-  leave Smart App Control off (once it's off, Windows can't turn it back on without a reset) or to wait for a signed release.
+- **Smart App Control**, if it is on (enforcement mode), blocks unsigned apps and has no way to allow a single one. Your options are
+  to turn Smart App Control off in Windows Security or to wait for a signed release.
 
 ## First run and Stremio setup
 
@@ -63,7 +63,7 @@ Start Marquee once. With nothing to play it shows a ready screen and a **setup c
 1. In Stremio, choose Settings, Player, External player, **M3U Playlist**. Stremio then writes a small `.m3u` file and opens it with
    whatever app Windows uses for `.m3u`.
 2. In Windows, make Marquee that app. The card's **Open Default apps** button opens Marquee's own page in Settings; pick Marquee
-   for `.m3u` there. The card shows a tick when it's done, and stops appearing once Marquee is the default.
+   for `.m3u` there. The card shows a tick when it's done, and stops appearing once Marquee is the default. If you only dismiss it, it can return after an update.
 
 The card also has one switch: **Switch Windows HDR on automatically** for HDR and Dolby Vision videos (on by default). Turn it off
 and Marquee never touches your display setting. The ready screen's "Setup" link brings the card back.

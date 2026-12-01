@@ -12,12 +12,11 @@ release pipeline. Left over:
   Play opening Marquee, a second episode replacing the first, `--unregister` leaving no entries and HDR off (`docs/acceptance/`).
 - Single instance: elevated launch is untested. Windows can refuse to hand a launch from a normal-rights process to an elevated
   Marquee (or the other way round); check what the user sees.
-- Single instance: confirm in the log that a replacement disposes the old pipeline's `MediaSource` (the old scope item said it should; Retry's known gap is under App).
 - Releases are unsigned (SmartScreen and Smart App Control warn). Options when the owner is ready: Certum's open-source certificate
   or SignPath; the workflow has an empty signing step waiting. See `docs/research/distribution.md`.
 - winget, once the first release is published (`wingetcreate new`, by the owner); the Microsoft Store and auto-update are later.
 - Local-file associations (`.mkv`, `.mp4`): one row each in `RegistrationEntries`.
-- Windows' "Dolby Digital Plus decoder for PC OEMs" hint: a one-time line when the package is missing is **not built** (moved to App).
+- The one-time hint when the Dolby decoder is missing is tracked under App.
 - TMDB is the fallback title source if Cinemeta (Stremio's undocumented metadata add-on, with no stated terms or rate limits) ever changes or throttles. TMDB is a documented API, but it needs an API key (one shipped in an open-source binary, or per-user keys) and an attribution line. Owner decision 2026-12-01: keep Cinemeta for M5.
 - Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
 
@@ -89,6 +88,7 @@ release pipeline. Left over:
 
 ## App
 
+- A one-time hint when Dolby's "Dolby Digital Plus decoder for PC OEMs" package is missing (not built; Atmos silently falls back to the 5.1 bed).
 - One subtitle-track failure (`new TimedMetadataTrack` or `ExternalTimedMetadataTracks.Add`) fails the whole playback; wrap each track in its own try/catch.
 - When a switch hold ends without the switch, the panel and the followed subtitle show the new audio track while the old one plays; on `AudioSwitchEnded`, reset to `SelectedAudio` and re-run the subtitle rule unless the pick is explicit.
 - Watch again can be swallowed while a skip is in flight or a paused audio switch is held at the end; release the coalescer on MediaEnded, or let Watch again cancel it.
@@ -96,7 +96,7 @@ release pipeline. Left over:
 - The `A` notice shows before `PickAudio` and stays if the pick bails.
 - `SeekTo`'s catch-all release should wrap only the position set; its log misleads when the old seek lands between `Scrub` and `TryRetargetSeek`.
 - `PlayRetried` via `SeekTo` swallows a position-set exception, and `Play()` still runs.
-- Retry: `_seekTest` keeps the first pipeline's source; the old `MediaSource` is left for the GC instead of closed; a failed start seek never calls `StartLanded`; Space during a Retry's opening is overridden by `PlayRetried`.
+- Retry: `_seekTest` keeps the first pipeline's source; the old `MediaSource` is left for the GC instead of closed (a single-instance replacement should be checked in the log for the same gap); a failed start seek never calls `StartLanded`; Space during a Retry's opening is overridden by `PlayRetried`.
 - The media source and playback item aren't disposed on close during open or at teardown, and the cue handlers are never detached (minor: the process exits).
 - A stale MediaFailed delivered after the new item's `_onPlayer` is set passes the gate (small window).
 - If a Retry's new media fails with the same line within one render, the window title and the log's `error card:` line aren't refreshed (cosmetic).

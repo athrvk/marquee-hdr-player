@@ -448,7 +448,7 @@ sequenceDiagram
   participant St as Stremio
   participant W as Windows
   participant M2 as Marquee (new launch)
-  participant M1 as Marquee (running)
+  participant M1 as Marquee (the one that plays)
   participant C as Cinemeta
   St->>W: opens playlist.m3u
   W->>M2: Marquee.exe "...\playlist.m3u" (the .m3u default)
@@ -460,6 +460,7 @@ sequenceDiagram
   else first instance
     M2->>M2: open the stream
   end
+  Note over M2,M1: whichever process plays continues (M2 itself when it was the first instance)
   M1->>St: GET stats.json (streamName only)
   M1->>C: search, then meta (cached, off the UI thread)
   C-->>M1: title, episode, synopsis
@@ -480,7 +481,7 @@ sequenceDiagram
 - **The `--` contract:** `Marquee.exe -- <http(s) url>` always means "play this"; everything after `--` is the source. The exe
   name and this form don't change meaning, so a future native Stremio option can rely on them.
 - **No source:** the ready screen ("Play something in Stremio and it opens here") with a small "Setup" link. The **first-run
-  card** sits on top of it until Marquee is the user's `.m3u` default (read from `UserChoice`) or the card is dismissed. It holds
+  card** sits on top of it until Marquee is the user's `.m3u` default (read from `UserChoice`) or the card is dismissed (dismissal is per version, so it can return after an update until Marquee is the default). It holds
   the two setup steps and the auto-HDR consent toggle; the choice is saved at once in `FirstRunStore`. Only one card shows at a
   time.
 - **App data:** `AppPaths` owns every path (logs, resume store, Cinemeta cache, HDR restore record, first-run state). Today
