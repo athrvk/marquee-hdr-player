@@ -1,0 +1,226 @@
+using Marquee.Core.Identity;
+
+namespace Marquee.Core.Tests.Identity;
+
+public class CinemetaClientTests
+{
+    private const string Base = CinemetaTestKit.Base;
+
+    [Fact]
+    public async Task Series_lookup_calls_search_then_meta()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.RespondNorthbound();
+
+        var match = await kit.Client.LookupAsync(CinemetaTestKit.NorthboundS1E3);
+
+        Assert.Equal([CinemetaTestKit.NorthboundSearch, CinemetaTestKit.NorthboundMeta], kit.Stub.Requests);
+        Assert.NotNull(match);
+        Assert.Equal("tt0000001", match.Id);
+        Assert.Equal("series", match.Type);
+        Assert.Equal("Northbound", match.Name);
+        Assert.Equal(2019, match.Year);
+        Assert.Equal("The Pass", match.EpisodeTitle);
+        Assert.Equal("A crew crosses the range.", match.Synopsis);
+    }
+
+    [Fact]
+    public async Task An_episode_overview_beats_the_series_description()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.NorthboundSearch, 200, CinemetaTestKit.SearchJson("tt0000001", "series", "Northbound", "2019"))
+            .Respond(CinemetaTestKit.NorthboundMeta, 200,
+                "{\"meta\":{\"id\":\"tt0000001\",\"type\":\"series\",\"name\":\"Northbound\",\"description\":\"Series text.\"," +
+                "\"videos\":[{\"season\":1,\"episode\":3,\"name\":\"The Pass\",\"overview\":\"Snow closes the pass.\"}]}}");
+
+        var match = await kit.Client.LookupAsync(CinemetaTestKit.NorthboundS1E3);
+
+        Assert.Equal("Snow closes the pass.", match?.Synopsis);
+    }
+
+    [Fact]
+    public async Task Movie_search_escapes_the_query()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.OrchardSearch, 200, CinemetaTestKit.SearchJson("tt0000002", "movie", "Glass Orchard", "2021"))
+            .Respond(Base + "/meta/movie/tt0000002.json", 200, CinemetaTestKit.MovieMeta());
+
+        var match = await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", 2021));
+
+        Assert.Equal([CinemetaTestKit.OrchardSearch, Base + "/meta/movie/tt0000002.json"], kit.Stub.Requests);
+        Assert.Equal("A quiet grove.", match?.Synopsis);
+        Assert.Null(match?.EpisodeTitle);
+    }
+
+    [Theory]
+    [InlineData("Glass Orchard", "2022", 2021, true)]
+    [InlineData("Glass Orchard", "2023", 2021, false)]
+    [InlineData("Glass Orchards", "2021", 2021, false)]
+    [InlineData("glass  orchard!", "2021", null, true)]
+    [InlineData("Glass Orchard", "", 2021, true)]
+    public async Task Accept_rule_needs_an_equal_title_and_a_year_within_one(string name, string releaseInfo, int? year, bool accepted)
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.OrchardSearch, 200, CinemetaTestKit.SearchJson("tt0000002", "movie", name, releaseInfo))
+            .Respond(Base + "/meta/movie/tt0000002.json", 200, CinemetaTestKit.MovieMeta());
+
+        var match = await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", year));
+
+        Assert.Equal(accepted, match is not null);
+    }
+
+    [Fact]
+    public async Task The_first_acceptable_result_wins_in_list_order()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.OrchardSearch, 200,
+                "{\"metas\":[" +
+                "{\"id\":\"tt0000009\",\"type\":\"movie\",\"name\":\"Glass Orchard\",\"releaseInfo\":\"1980\"}," +
+                "{\"id\":\"tt0000003\",\"type\":\"movie\",\"name\":\"Glass Orchard\",\"releaseInfo\":\"2021\"}," +
+                "{\"id\":\"tt0000004\",\"type\":\"movie\",\"name\":\"Glass Orchard\",\"releaseInfo\":\"2021\"}]}")
+            .Respond(Base + "/meta/movie/tt0000003.json", 200, CinemetaTestKit.MovieMeta("tt0000003"));
+
+        var match = await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", 2021));
+
+        Assert.Equal("tt0000003", match?.Id);
+        Assert.Equal([CinemetaTestKit.OrchardSearch, Base + "/meta/movie/tt0000003.json"], kit.Stub.Requests);
+    }
+
+    [Fact]
+    public async Task An_answer_is_cached_for_30_days()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.RespondNorthbound();
+        await kit.Client.LookupAsync(CinemetaTestKit.NorthboundS1E3);
+        Assert.Equal(2, kit.Stub.Requests.Count);
+
+        kit.Clock.Advance(TimeSpan.FromDays(29));
+        var again = await kit.Client.LookupAsync(CinemetaTestKit.NorthboundS1E3);
+        Assert.Equal(2, kit.Stub.Requests.Count);
+        Assert.Equal("The Pass", again?.EpisodeTitle);
+
+        kit.Clock.Advance(TimeSpan.FromDays(1) + TimeSpan.FromSeconds(1));
+        await kit.Client.LookupAsync(CinemetaTestKit.NorthboundS1E3);
+        Assert.Equal(4, kit.Stub.Requests.Count);
+    }
+
+    [Fact]
+    public async Task A_cached_answer_survives_a_new_client_on_the_same_file()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.RespondNorthbound();
+        await kit.Client.LookupAsync(CinemetaTestKit.NorthboundS1E3);
+
+        var second = new CinemetaClient(new CinemetaCache(kit.CachePath, kit.Clock), kit.Clock, kit.Stub);
+        var match = await second.LookupAsync(CinemetaTestKit.NorthboundS1E3);
+
+        Assert.Equal(2, kit.Stub.Requests.Count);
+        Assert.Equal("The Pass", match?.EpisodeTitle);
+    }
+
+    [Fact]
+    public async Task A_no_match_answer_is_cached_too()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.OrchardSearch, 200, "{\"metas\":[]}");
+
+        Assert.Null(await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", null)));
+        kit.Clock.Advance(TimeSpan.FromDays(29));
+        Assert.Null(await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", null)));
+
+        Assert.Equal([CinemetaTestKit.OrchardSearch], kit.Stub.Requests);
+    }
+
+    [Fact]
+    public async Task A_failure_is_cached_for_one_hour()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.OrchardSearch, 503, "");
+
+        Assert.Null(await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", null)));
+        Assert.Single(kit.Stub.Requests);
+
+        kit.Clock.Advance(TimeSpan.FromMinutes(59));
+        Assert.Null(await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", null)));
+        Assert.Single(kit.Stub.Requests);
+
+        kit.Clock.Advance(TimeSpan.FromMinutes(2));
+        Assert.Null(await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", null)));
+        Assert.Equal(2, kit.Stub.Requests.Count);
+    }
+
+    [Fact]
+    public async Task A_timeout_is_a_failure_and_never_throws()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Hang(CinemetaTestKit.OrchardSearch);
+
+        var lookup = kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", null));
+        await kit.Stub.Entered.WaitAsync(CinemetaTestKit.HangGuard);
+        kit.Clock.Advance(CinemetaClient.RequestTimeout);
+        var match = await lookup.WaitAsync(CinemetaTestKit.HangGuard);
+
+        Assert.Null(match);
+        Assert.Contains(kit.Log, l => l.StartsWith("cinemeta lookup failed", StringComparison.Ordinal));
+
+        // The failure is cached, so the next lookup does not hang on the network again.
+        Assert.Null(await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", null)));
+        Assert.Single(kit.Stub.Requests);
+    }
+
+    [Fact]
+    public async Task A_caller_cancel_gives_null_and_is_not_cached_as_a_failure()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Hang(CinemetaTestKit.OrchardSearch);
+        using var cts = new CancellationTokenSource();
+
+        var lookup = kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", null), cts.Token);
+        await kit.Stub.Entered.WaitAsync(CinemetaTestKit.HangGuard);
+        cts.Cancel();
+
+        Assert.Null(await lookup.WaitAsync(CinemetaTestKit.HangGuard));
+        Assert.False(kit.Cache.TryGet(CinemetaClient.CacheKey(CinemetaTestKit.Movie("Glass Orchard", null)), out _));
+    }
+
+    [Theory]
+    [InlineData("<html>")]
+    [InlineData("{}")]
+    [InlineData("{\"metas\":7}")]
+    [InlineData("{\"metas\":[{\"name\":5}]}")]
+    public async Task Garbage_answers_give_null(string body)
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.OrchardSearch, 200, body);
+
+        Assert.Null(await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", null)));
+    }
+
+    [Fact]
+    public async Task Garbage_meta_gives_null()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.OrchardSearch, 200, CinemetaTestKit.SearchJson("tt0000002", "movie", "Glass Orchard", "2021"))
+            .Respond(Base + "/meta/movie/tt0000002.json", 200, "{\"meta\":[]}");
+
+        Assert.Null(await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", 2021)));
+    }
+
+    [Theory]
+    [InlineData("Glass Orchard", "glass orchard")]
+    [InlineData("  Glass   Orchard! ", "glass orchard")]
+    [InlineData("Crème Brûlée", "creme brulee")]
+    [InlineData("Salt & Pepper", "salt and pepper")]
+    [InlineData("Mr. Nobody: Part 2", "mr nobody part 2")]
+    public void Normalize_folds_case_accents_and_symbols(string title, string expected)
+    {
+        Assert.Equal(expected, CinemetaClient.Normalize(title));
+    }
+
+    [Fact]
+    public void The_cache_key_has_type_title_year_and_episode()
+    {
+        Assert.Equal("series|northbound||S1E3", CinemetaClient.CacheKey(CinemetaTestKit.NorthboundS1E3));
+        Assert.Equal("movie|glass orchard|2021|", CinemetaClient.CacheKey(CinemetaTestKit.Movie("Glass Orchard", 2021)));
+    }
+}
