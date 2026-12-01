@@ -42,7 +42,7 @@ Windows 11, x64.
 
 ## Install
 
-Download from the project's GitHub Releases page. Each release has two builds of the same app, plus a `SHA256SUMS` file to check them:
+Download from the project's [GitHub Releases](https://github.com/athrvk/marquee-hdr-player/releases) page. Each release has two builds of the same app, plus a `SHA256SUMS` file to check them:
 
 - **`Marquee-X.Y.Z-setup.exe`**, a per-user installer. It needs no administrator rights and installs to
   `%LOCALAPPDATA%\Programs\Marquee`. Uninstalling removes the app but keeps your resume points and logs in `%LOCALAPPDATA%\Marquee`.
@@ -128,7 +128,7 @@ self-contained, and the LGPL FFmpeg 8 DLLs are copied next to it.
 
 Milestones 1 to 5 are built: the engine, resilience and seeking, tracks and subtitles, the screen states, and launch, identity and
 release (registration, the first-run card, single instance, titles, resume, and the GitHub Actions release build). The first
-public release hasn't been cut yet; it waits for the owner's clean-install acceptance run. Still to come is on the
+public release, [v0.5.0](https://github.com/athrvk/marquee-hdr-player/releases/tag/v0.5.0), is out. Still to come is on the
 [open items](docs/open-items.md) list; the big ones are opening local files and code signing.
 
 ## Documentation
