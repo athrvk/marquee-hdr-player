@@ -101,6 +101,32 @@ public class TitleChainTests
     }
 
     [Fact]
+    public void PickWithStep_names_the_step_the_name_came_from()
+    {
+        var local = Path.Combine(Path.GetTempPath(), "Northbound.S01E03.The.Pass.1080p.mkv");
+        Assert.Equal(("local.mkv", TitleStep.LocalFile), TitleChain.PickWithStep(local, "local.mkv", "cd.mkv", "Container"));
+        Assert.Equal(("stats.mkv", TitleStep.StremioStats),
+            TitleChain.PickWithStep("http://127.0.0.1:11470/testid/0", "stats.mkv", null, null));
+        Assert.Equal(("Northbound.mkv", TitleStep.Url),
+            TitleChain.PickWithStep("https://media.example.invalid/v/Northbound.mkv", "Northbound.mkv", null, null));
+        Assert.Equal(("cd.mkv", TitleStep.ContentDisposition),
+            TitleChain.PickWithStep("https://media.example.invalid/v/1", " ", "cd.mkv", "Container"));
+        Assert.Equal(("Container", TitleStep.ContainerTitle),
+            TitleChain.PickWithStep("https://media.example.invalid/v/1", null, "", "Container"));
+        Assert.Equal((null, TitleStep.None), TitleChain.PickWithStep("https://media.example.invalid/v/1", null, null, " "));
+    }
+
+    [Theory]
+    [InlineData(TitleStep.LocalFile, "local file")]
+    [InlineData(TitleStep.StremioStats, "stremio stats")]
+    [InlineData(TitleStep.Url, "url")]
+    [InlineData(TitleStep.ContentDisposition, "content-disposition")]
+    [InlineData(TitleStep.ContainerTitle, "container title")]
+    [InlineData(TitleStep.None, "none")]
+    public void Describe_words_each_step_for_the_log(TitleStep step, string expected) =>
+        Assert.Equal(expected, TitleChain.Describe(step));
+
+    [Fact]
     public void Pick_follows_the_chain_order()
     {
         Assert.Equal("cd.mkv", TitleChain.Pick(null, "cd.mkv", "Container"));

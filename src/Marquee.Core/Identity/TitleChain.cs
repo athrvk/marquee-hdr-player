@@ -2,6 +2,9 @@ using System.Text.Json;
 
 namespace Marquee.Core.Identity;
 
+/// <summary>Which step of the title chain gave the file name (see <see cref="TitleChain.PickWithStep"/>).</summary>
+public enum TitleStep { None, LocalFile, StremioStats, Url, ContentDisposition, ContainerTitle }
+
 /// <summary>
 /// Where a playing item's file name comes from. Steps 1-2 are local and fast
 /// (<see cref="LocalFileNameAsync"/>): a local path's file name, Stremio's local server
@@ -87,6 +90,39 @@ public sealed class TitleChain(TimeProvider clock, HttpMessageHandler? handler =
 
         return null;
     }
+
+    /// <summary>
+    /// <see cref="Pick"/>, also naming the chain step the name came from (for the log): a local path's
+    /// <see cref="TitleStep.LocalFile"/>, Stremio's <see cref="TitleStep.StremioStats"/>, the <see cref="TitleStep.Url"/>'s
+    /// last segment, then <see cref="TitleStep.ContentDisposition"/> and <see cref="TitleStep.ContainerTitle"/>;
+    /// <see cref="TitleStep.None"/> with a null name when every step is blank.
+    /// </summary>
+    public static (string? Name, TitleStep Step) PickWithStep(
+        string location, string? localName, string? contentDispositionName, string? containerTitle)
+    {
+        if (!string.IsNullOrWhiteSpace(localName))
+        {
+            var step = !IsHttpUrl(location) ? TitleStep.LocalFile
+                : StatsUrl(location) is not null ? TitleStep.StremioStats
+                : TitleStep.Url;
+            return (localName, step);
+        }
+
+        if (!string.IsNullOrWhiteSpace(contentDispositionName)) return (contentDispositionName, TitleStep.ContentDisposition);
+        if (!string.IsNullOrWhiteSpace(containerTitle)) return (containerTitle, TitleStep.ContainerTitle);
+        return (null, TitleStep.None);
+    }
+
+    /// <summary>The words for a step in the log: "local file", "stremio stats", "url", "content-disposition", "container title", "none".</summary>
+    public static string Describe(TitleStep step) => step switch
+    {
+        TitleStep.LocalFile => "local file",
+        TitleStep.StremioStats => "stremio stats",
+        TitleStep.Url => "url",
+        TitleStep.ContentDisposition => "content-disposition",
+        TitleStep.ContainerTitle => "container title",
+        _ => "none",
+    };
 
     private static bool IsHttpUrl(string location) =>
         Uri.TryCreate(location, UriKind.Absolute, out var uri)

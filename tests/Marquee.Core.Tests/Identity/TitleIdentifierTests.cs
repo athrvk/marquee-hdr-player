@@ -53,6 +53,51 @@ public class TitleIdentifierTests
         Assert.Empty(kit.Stub.Requests);
     }
 
+    [Fact]
+    public async Task Resolve_says_when_the_answer_is_cinemetas()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.RespondNorthbound();
+
+        var result = await TitleIdentifier.ResolveAsync(FileName, kit.Client, CancellationToken.None);
+
+        Assert.True(result?.FromCinemeta);
+        Assert.Equal("The Pass", result?.Info.EpisodeTitle);
+    }
+
+    [Fact]
+    public async Task Resolve_says_when_the_answer_is_the_cleaned_name()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.NorthboundSearch, 200, "{\"metas\":[]}");
+
+        var result = await TitleIdentifier.ResolveAsync(FileName, kit.Client, CancellationToken.None);
+
+        Assert.False(result?.FromCinemeta);
+        Assert.Equal(new TitleInfo("Northbound", null, 1, [3], null, null), result?.Info, new TitleInfoComparer());
+    }
+
+    [Fact]
+    public async Task Resolve_treats_a_failure_as_the_cleaned_name()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.NorthboundSearch, 503, "");
+
+        var result = await TitleIdentifier.ResolveAsync(FileName, kit.Client, CancellationToken.None);
+
+        Assert.False(result?.FromCinemeta);
+        Assert.Equal("Northbound", result?.Info.Title);
+    }
+
+    [Fact]
+    public async Task Resolve_without_a_file_name_is_null()
+    {
+        using var kit = new CinemetaTestKit();
+
+        Assert.Null(await TitleIdentifier.ResolveAsync(" ", kit.Client, CancellationToken.None));
+        Assert.Empty(kit.Stub.Requests);
+    }
+
     /// <summary>TitleInfo holds a list, so record equality is by reference; compare the members.</summary>
     private sealed class TitleInfoComparer : IEqualityComparer<TitleInfo?>
     {

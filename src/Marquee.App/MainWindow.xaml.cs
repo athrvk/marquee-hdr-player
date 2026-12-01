@@ -4,6 +4,7 @@ using Marquee.Core;
 using Marquee.Core.AppData;
 using Marquee.Core.Demux;
 using Marquee.Core.Display;
+using Marquee.Core.Identity;
 using Marquee.Core.Playback;
 using Marquee.Core.Screen;
 using Marquee.Core.Tracks;
@@ -63,6 +64,11 @@ public sealed partial class MainWindow : Window
     // The first-run card is open (UI thread). Whether it shows is the screen model's: an error card hides it until it clears.
     bool _firstRunOpen;
     bool _isM3uDefault;
+    // M5, what's playing (design "Knowing what's playing"): the card's title once identified (UI thread; kept across a Retry,
+    // the same media). Each open starts the title chain's local steps (its `localName` task, never awaited by playback).
+    // Closing cancels a lookup still running.
+    TitleInfo? _title;
+    readonly CancellationTokenSource _titleLookup = new();
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
     {
@@ -81,7 +87,7 @@ public sealed partial class MainWindow : Window
         // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
         // A launch-argument error has nothing to reopen: its error card has no Retry.
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
-            canRetry: launch is not null);
+            () => _title, canRetry: launch is not null);
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowError);
         _panel = new TrackPanel(Root);
@@ -1023,6 +1029,9 @@ public sealed partial class MainWindow : Window
                 _env = env;
             }
 
+            // The title chain's local steps run alongside the open, on their own worker; playback never waits for them.
+            var localName = StartLocalName(launch.Source!);
+
             // Opening reads the container synchronously (a network source can block for a long time): keep it off the UI thread.
             // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see MediaPipeline.Open).
             var pipeline = await Task.Run(() => MediaPipeline.Open(launch.Source!, env, carry, _ui, IsCurrent));
@@ -1033,6 +1042,7 @@ public sealed partial class MainWindow : Window
             }
             pipeline.RetryEpoch = epoch;
             Attach(pipeline, launch.OverlayCheck);
+            IdentifyTitle(pipeline, localName);
 
             if (_playerHooked)
             {
@@ -1198,6 +1208,61 @@ public sealed partial class MainWindow : Window
         if (_retryPoint.Capture(epoch, queued, inFlight, position))
             LogLater($"retry: start recorded ({why}): queued skip {(queued is { } q ? Fmt(q) : "none")}, seek in flight " +
                 $"{(inFlight is { } f ? Fmt(f) : "none")}, position {Fmt(position)}");
+    }
+
+    // ---- What's playing (design M5 "Knowing what's playing", "The cards with a title") ----
+
+    /// <summary>
+    /// The title chain's steps 1-2 for <paramref name="source"/>, on a worker (a Stremio URL asks its local server for
+    /// <c>stats.json</c>); never for an HLS or DASH address, which is refused before any request. Never throws.
+    /// </summary>
+    Task<string?> StartLocalName(string source) =>
+        AdaptiveStreams.IsAdaptive(source, null)
+            ? Task.FromResult<string?>(null)
+            : Task.Run(() => _services.Titles.LocalFileNameAsync(source, _titleLookup.Token));
+
+    /// <summary>
+    /// Once a pipeline is attached and nothing is identified yet: on a worker, the file name (the local steps, else the first
+    /// response's Content-Disposition name, else the container title), then Cinemeta through its cache (no confident match:
+    /// the cleaned file name). The answer reaches the cards on the UI thread only while <paramref name="pipeline"/> is still
+    /// the window's; playback never waits for it. Not in the overlay check, whose title phase shows an invented title.
+    /// </summary>
+    void IdentifyTitle(MediaPipeline pipeline, Task<string?> localName)
+    {
+        if (_title is not null || _launch is not { OverlayCheck: false, Source: { } source }) return;
+        var token = _titleLookup.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var local = await localName.ConfigureAwait(false);
+                var (name, step) = TitleChain.PickWithStep(
+                    source, local, pipeline.FirstResponse?.FileName, pipeline.Source.ContainerTitle);
+                if (name is null)
+                {
+                    AppLog.Info("title: no file name from any step; the cards show no title");
+                    return;
+                }
+                AppLog.Info($"title: file name from {TitleChain.Describe(step)}");
+                // All of it here, off the UI thread: the cache's file is read before the lookup's first await.
+                var found = await TitleIdentifier.ResolveAsync(name, _services.Cinemeta, token).ConfigureAwait(false);
+                if (found is null || token.IsCancellationRequested) return;
+                AppLog.Info(found.FromCinemeta ? "title: cinemeta match" : "title: no confident match (the cleaned file name)");
+                if (string.IsNullOrWhiteSpace(found.Info.Title)) return;
+                _ui.TryEnqueue(() =>
+                {
+                    if (!IsCurrent(pipeline) || _title is not null) return;
+                    _title = found.Info;
+                    AppLog.Info($"title: on the cards{ScreenView.DescribeTitle(found.Info)}");
+                    _view.Refresh(); // a paused or Finished card showing now is redrawn with it
+                });
+            }
+            catch (Exception ex)
+            {
+                // Never surfaces beyond the log (a parse or lookup bug must not touch playback).
+                AppLog.Warn($"title: not identified: {ex.GetType().Name}: {ex.Message}");
+            }
+        });
     }
 
     /// <summary>Whether <paramref name="pipeline"/> is still the window's (a queued callback from a replaced one does nothing).</summary>
@@ -1448,6 +1513,7 @@ public sealed partial class MainWindow : Window
         // Restore first, so a teardown that hangs or throws can't leave HDR on. Runs even when playback never started;
         // Dispose also blocks any later switch. Each step is guarded so one failure can't skip the rest.
         Teardown("hdr session dispose", _hdr.Dispose);
+        Teardown("title lookup cancel", _titleLookup.Cancel);
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
         Teardown("seek test stop", () => _seekTest?.Stop());
         Teardown("volume check stop", () => _volumeCheck?.Stop());

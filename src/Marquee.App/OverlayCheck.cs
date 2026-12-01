@@ -1,3 +1,4 @@
+using Marquee.Core.Identity;
 using Marquee.Core.Screen;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -9,18 +10,19 @@ namespace Marquee.App;
 /// <summary>
 /// Risk check for the screen's overlays: cycles each overlay kind over the playing video, 10 s per phase, so the owner can
 /// watch whether the monitor leaves Dolby Vision mode. Every phase draws the real view (the buffering line, the subtitle
-/// overlay, <see cref="BottomBar"/>, <see cref="NoticeLine"/>, <see cref="IntermissionCard"/>) with sample data. Playback is
-/// paused during the paused phase only. Each phase is logged and shown in the title. Only created with <c>--overlay-check</c>.
+/// overlay, <see cref="BottomBar"/>, <see cref="NoticeLine"/>, <see cref="IntermissionCard"/>) with sample data; the title-block
+/// phase (M5) is the paused card with an invented title. Playback is paused during the paused and title-block phases only. Each phase is logged and shown in the title. Only created with <c>--overlay-check</c>.
 /// </summary>
 sealed class OverlayCheck
 {
     static readonly TimeSpan PhaseLength = TimeSpan.FromSeconds(10);
 
-    enum Phase { None, BufferingLine, SubtitleLine, BottomBar, Scrubbing, NoticeLine, Paused, Finished, Error }
+    enum Phase { None, BufferingLine, SubtitleLine, BottomBar, Scrubbing, NoticeLine, Paused, TitleBlock, Finished, Error }
 
     static readonly string[] PhaseNames =
     [
-        "none", "buffering line", "subtitle line", "bottom bar", "bar while scrubbing", "notice line", "paused", "finished", "error",
+        "none", "buffering line", "subtitle line", "bottom bar", "bar while scrubbing", "notice line", "paused", "title block",
+        "finished", "error",
     ];
 
     // Sample data: 0:42:10 of 1:50:41, scrubbing to 1:02:30.
@@ -31,6 +33,9 @@ sealed class OverlayCheck
     const string SampleSubtitle = "This is how a subtitle line looks over Dolby Vision.";
     const string SampleNotice = "Audio · English · Dolby Atmos";
     const string SampleError = "Stream stopped responding";
+    // An invented title (M5): the paused card's title block at its fullest (title, episode line, a synopsis that wraps).
+    static readonly TitleInfo SampleTitle = new("Northbound", null, 1, [3], "The Pass",
+        "A storm closes the mountain road and the crew has until dawn to reach the border.");
 
     readonly Window _window;
     readonly MediaPlayer _player;
@@ -76,7 +81,7 @@ sealed class OverlayCheck
 
     void Advance()
     {
-        var wasPaused = _phase == (int)Phase.Paused;
+        var wasPaused = _phase >= 0 && IsPausedPhase((Phase)_phase);
         _phase = (_phase + 1) % PhaseNames.Length;
         var phase = (Phase)_phase;
 
@@ -84,21 +89,25 @@ sealed class OverlayCheck
         _subtitles.Show(phase == Phase.SubtitleLine ? SampleSubtitle : null);
         _bar.SetScrubPreview(phase == Phase.Scrubbing ? SampleScrub.TotalSeconds / SampleTotal.TotalSeconds : null,
             phase == Phase.Scrubbing ? CardModel.Elapsed(SampleScrub, SampleTotal) : null);
-        _bar.Show(phase is Phase.BottomBar or Phase.Scrubbing or Phase.Paused);
+        _bar.Show(phase is Phase.BottomBar or Phase.Scrubbing || IsPausedPhase(phase));
         _notice.Show(phase == Phase.NoticeLine ? SampleNotice : null, belowCard: false);
         switch (phase)
         {
-            case Phase.Paused: _card.ShowPaused(SampleChips); break;
-            case Phase.Finished: _card.ShowFinished(); break;
+            case Phase.Paused: _card.ShowPaused(null, SampleChips); break;
+            case Phase.TitleBlock: _card.ShowPaused(SampleTitle, SampleChips); break;
+            case Phase.Finished: _card.ShowFinished(CardModel.FinishedLine(SampleTitle)); break;
             case Phase.Error: _card.ShowError(SampleError, RetryButton.Enabled); break;
             default: _card.Hide(); break;
         }
 
-        if (phase == Phase.Paused) _player.Pause();
+        // The paused and title-block phases run back to back, paused throughout.
+        if (IsPausedPhase(phase)) _player.Pause();
         else if (wasPaused) _player.Play();
 
         var title = $"Overlay check — phase {_phase + 1}: {PhaseNames[_phase]}";
         _window.Title = title;
         AppLog.Info(title);
     }
+
+    static bool IsPausedPhase(Phase phase) => phase is Phase.Paused or Phase.TitleBlock;
 }

@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using Marquee.Core;
 using Marquee.Core.AppData;
 using Marquee.Core.Display;
+using Marquee.Core.Identity;
 using Marquee.Core.Launch;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -62,7 +63,11 @@ static class Program
             new FirstRunStore(paths.FirstRunState, AppLog.Info),
             new Registration(new CurrentUserRegistry(), exePath ?? "", File.Exists, PackageIdentity.HasIdentity(),
                 ShellNotify.AssociationsChanged, AppLog.Info),
-            version);
+            version,
+            // One of each per process: each owns an HttpClient. Their log lines come from worker threads (AppLog is locked).
+            new TitleChain(TimeProvider.System, log: AppLog.Info),
+            new CinemetaClient(new CinemetaCache(paths.CinemetaCache, TimeProvider.System, AppLog.Info), TimeProvider.System,
+                log: AppLog.Info));
 
         // Run and exit: no XAML, no window, never redirected.
         if (flags.Register || flags.Unregister) return RunRegistrationMode(flags, services, exePath);

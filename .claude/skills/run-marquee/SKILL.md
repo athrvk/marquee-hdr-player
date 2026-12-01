@@ -77,7 +77,7 @@ When checking a log entry from the owner's run, redact `DISPLAY#…` monitor pat
 
 | Flag | What it does |
 |---|---|
-| `--overlay-check` | Cycles 9 overlay phases, 10 s each, over the playing video, for the owner's DV-safety check: none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, finished, error |
+| `--overlay-check` | Cycles 10 overlay phases, 10 s each, over the playing video, for the owner's DV-safety check: none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, title block (M5: the paused card with an invented title), finished, error |
 | `--volume-check` | After `MediaOpened`, cycles 6 s volume phases (100%, 40%, 100%, muted, unmuted) for the owner's ear; the `core: audio routes:` line says which route each track takes |
 | `--seek-test` | Runs 20 seeded-random seeks after `MediaOpened`, logs target, actual, delta and latency, then a summary line. Takes about 2.5 min |
 

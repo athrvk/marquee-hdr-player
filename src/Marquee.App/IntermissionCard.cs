@@ -1,3 +1,4 @@
+using Marquee.Core.Identity;
 using Marquee.Core.Screen;
 using Microsoft.UI;
 using Microsoft.UI.Text;
@@ -21,7 +22,8 @@ enum RetryButton { Enabled, Disabled, Hidden }
 /// <para>
 /// Two layers: the dim goes directly above the video layer (the root's child that is or holds the
 /// <see cref="MediaPlayerElement"/>), under the buffering and subtitle lines, and is never hit-testable; the card's text and
-/// buttons sit above the bottom bar (<see cref="ZIndex"/>) and take clicks, so a click on the card never reaches the picture. No title text before M5. UI thread only.
+/// buttons sit above the bottom bar (<see cref="ZIndex"/>) and take clicks, so a click on the card never reaches the picture.
+/// M5 adds what's playing: the paused card's title block and the Finished line's title. UI thread only.
 /// </para>
 /// </summary>
 sealed class IntermissionCard
@@ -54,6 +56,7 @@ sealed class IntermissionCard
             Background = new SolidColorBrush(Colors.Transparent), // the card's own area takes the click, not the picture
             Visibility = Visibility.Collapsed,
         };
+        _card.SizeChanged += (_, _) => SizeChanged?.Invoke();
         Canvas.SetZIndex(_card, ZIndex);
         root.Children.Add(_card);
     }
@@ -69,22 +72,102 @@ sealed class IntermissionCard
 
     public bool IsShown => _card.Visibility == Visibility.Visible;
 
-    public void ShowPaused(IReadOnlyList<Chip> chips)
+    /// <summary>The card's laid-out size changed (a title block arrived, a card was rebuilt): the view re-places the notice line.</summary>
+    public event Action? SizeChanged;
+
+    /// <summary>Where the card's text ends, from the window's top (for the notice line below it).</summary>
+    public double Bottom => _card.Margin.Top + _card.ActualHeight;
+
+    /// <summary>The widest a title block line runs before it trims (the error line's width).</summary>
+    const double TitleMaxWidth = 900;
+
+    /// <summary>
+    /// "PAUSED", then the title block when <paramref name="title"/> is known (design M5 "The cards with a title"), then the
+    /// chips. The block is the M1 mock-up's ramp: the title at 56 px (Display, semi-bold, one line), the episode line at 22 px
+    /// (<see cref="CardModel.EpisodeLine"/>; a movie has none), the synopsis at 18 px (at most two lines, then an ellipsis),
+    /// each quieter than the one above it. Every line stops at 900 px.
+    /// </summary>
+    public void ShowPaused(TitleInfo? title, IReadOnlyList<Chip> chips)
     {
         Begin();
         _card.Children.Add(Caption("PAUSED"));
+        if (title is not null && !string.IsNullOrWhiteSpace(title.Title)) _card.Children.Add(TitleBlock(title));
         if (chips.Count > 0)
         {
             var row = Row();
+            // Below a title block the chips step back from the synopsis, as a group of their own.
+            if (title is not null) row.Margin = new Thickness(0, 16, 0, 0);
             foreach (var chip in chips) row.Children.Add(BuildChip(chip));
             _card.Children.Add(row);
         }
     }
 
-    public void ShowFinished()
+    /// <summary>The title, episode line and synopsis, set tight under the caption (their own rhythm, not the card's 10 px).</summary>
+    static StackPanel TitleBlock(TitleInfo title)
+    {
+        var block = new StackPanel { Margin = new Thickness(0, -2, 0, 0) };
+        block.Children.Add(new TextBlock
+        {
+            Text = title.Title,
+            FontFamily = new FontFamily(DisplayFont),
+            FontSize = 56,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = White,
+            MaxWidth = TitleMaxWidth,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            LineHeight = 68,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            // The 56 px Display face's side bearing: its stem lines up with the caption and the lines below (as the ready
+            // screen's wordmark).
+            Margin = new Thickness(-3, 0, 0, 0),
+        });
+        if (CardModel.EpisodeLine(title) is { } episode)
+        {
+            block.Children.Add(new TextBlock
+            {
+                Text = episode,
+                FontFamily = new FontFamily(DisplayFont),
+                FontSize = 22,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = White,
+                Opacity = 0.88,
+                MaxWidth = TitleMaxWidth,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                TextWrapping = TextWrapping.NoWrap,
+                Margin = new Thickness(0, 2, 0, 0),
+            });
+        }
+        if (!string.IsNullOrWhiteSpace(title.Synopsis))
+        {
+            block.Children.Add(new TextBlock
+            {
+                Text = title.Synopsis,
+                FontFamily = new FontFamily(TextFont),
+                FontSize = 18,
+                Foreground = White,
+                Opacity = 0.72,
+                MaxWidth = TitleMaxWidth,
+                TextWrapping = TextWrapping.Wrap,
+                MaxLines = 2,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                LineHeight = 27,
+                LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 12, 0, 0),
+            });
+        }
+        return block;
+    }
+
+    /// <summary>The Finished card: its line (<see cref="CardModel.FinishedLine"/>: "Finished · Northbound · S1 E3"), Watch again and Close.</summary>
+    public void ShowFinished(string line)
     {
         Begin();
-        _card.Children.Add(Heading("Finished"));
+        var heading = Heading(line);
+        heading.MaxWidth = TitleMaxWidth;
+        heading.TextTrimming = TextTrimming.CharacterEllipsis;
+        _card.Children.Add(heading);
         _card.Children.Add(Actions(("Watch again", () => WatchAgainClicked?.Invoke()), ("Close", () => CloseClicked?.Invoke())));
     }
 
