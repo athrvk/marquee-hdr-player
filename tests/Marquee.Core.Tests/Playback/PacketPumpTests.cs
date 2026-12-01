@@ -1595,4 +1595,35 @@ public class PacketPumpTests
         Assert.Equal(TimeSpan.FromSeconds(4), await other.SeekAsync(TimeSpan.FromSeconds(5)).WaitAsync(Wait));
         Assert.Equal(TimeSpan.FromSeconds(4), await seek.WaitAsync(Wait));
     }
+
+    // ---- Timestamp jumps ----
+
+    [Fact]
+    public async Task A_bogus_timestamp_jump_does_not_end_the_lane()
+    {
+        // One corrupt video packet at +3 h in the middle of 30 s. Only audio is read, so video fills and the overflow
+        // budget runs out: real pressure, the state in which a stale lane is ended. Were the demux position to take the
+        // +3 h, audio would look hours stale and be ended at once; it must play to its real end instead.
+        var logs = new ConcurrentQueue<string>();
+        var packets = Interleaved(30);
+        var bogus = Frame(Video, 3 * 60 * 60 * 1000, 500, keyframe: false);
+        packets.Insert(packets.FindIndex(p => p.StreamIndex == Video && p.Timestamp == TimeSpan.FromSeconds(15)) + 1, bogus);
+        var reader = new TimelineReader(packets, Video);
+        using var pump = SeekablePump(reader, [VideoLane(2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
+        pump.Start();
+
+        var audio = new List<TimeSpan>();
+        while (await pump.ReadAsync(Audio).WaitAsync(Wait) is { } sample) audio.Add(sample.Timestamp);
+
+        Assert.Equal(packets.Where(p => p.StreamIndex == Audio).Select(p => p.Timestamp), audio);
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+        Assert.Equal(0, Count(logs, "ended"));
+        var jump = Assert.Single(logs, l => l.Contains("jump", StringComparison.Ordinal));
+        Assert.Contains("stream 0", jump);
+
+        // The bogus packet itself was delivered, in file order.
+        var video = new List<TimeSpan>();
+        while (await pump.ReadAsync(Video).WaitAsync(Wait) is { } sample) video.Add(sample.Timestamp);
+        Assert.Equal(packets.Where(p => p.StreamIndex == Video).Select(p => p.Timestamp), video);
+    }
 }
