@@ -1,4 +1,6 @@
+using Marquee.Core.IO;
 using Marquee.Core.Playback;
+using Marquee.Core.Video;
 
 namespace Marquee.Core.Tests.Playback;
 
@@ -68,6 +70,29 @@ public sealed class LocalSourceTests : IDisposable
     [InlineData("HTTP://x.test/a", false)]
     public void IsLocal_follows_the_byte_source_rule(string location, bool expected) =>
         Assert.Equal(expected, LocalSource.IsLocal(location));
+
+    [Fact]
+    public void A_text_file_named_mkv_is_unopenable_media()
+    {
+        var path = Path.Combine(_dir, "notes.mkv");
+        File.WriteAllText(path, "These are notes, not a video.\r\nNothing here plays.\r\n");
+
+        var ex = Record.Exception(() => GuardedOpen.Open(new FileByteSource(path), new PlaybackEnvironment(false, false)).Dispose());
+
+        Assert.IsType<InvalidDataException>(ex);
+        Assert.True(LocalSource.IsUnopenableMedia(path, ex));
+    }
+
+    [Fact]
+    public void Only_a_local_files_invalid_data_is_unopenable_media()
+    {
+        var local = Path.Combine(_dir, "a.mkv");
+        Assert.True(LocalSource.IsUnopenableMedia(local, new InvalidDataException("bad")));
+        Assert.False(LocalSource.IsUnopenableMedia("http://x.test/a.mkv", new InvalidDataException("bad")));
+        Assert.False(LocalSource.IsUnopenableMedia(local, new IOException("bad")));
+        Assert.False(LocalSource.IsUnopenableMedia(local, new UnsupportedMediaException("no video")));
+        Assert.False(LocalSource.IsUnopenableMedia(local, new SourceFailedException("gave up")));
+    }
 
     [Fact]
     public void IsLocal_is_true_for_a_file_path()

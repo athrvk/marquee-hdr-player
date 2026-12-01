@@ -152,6 +152,12 @@ sealed class MediaPipeline : IDisposable
                 $"the open failed with {ex.GetType().Name}: {ex.Message}");
             throw new UnsupportedMediaException(ErrorMessages.UnsupportedStreamType);
         }
+        catch (Exception ex) when (LocalSource.IsUnopenableMedia(location, ex))
+        {
+            // A local file that isn't media (or is corrupt): "Marquee can't open this file", no Retry, like a missing one.
+            AppLog.Info($"open: the file isn't playable media: {ex.Message}");
+            throw new UnopenableFileException(location, ex);
+        }
         long? contentLength = http is not null
             ? http.FirstResponse is { Length: > 0 } response ? response.Length : null
             : FileLength(file);
@@ -188,7 +194,7 @@ sealed class MediaPipeline : IDisposable
 
             var embedded = source.Tracks.Subtitles.Where(AddTrack).ToList();
             // Subtitle files next to a local video (file is its full path): read whole, before the item is built (the M3 rule).
-            var files = file is null ? [] : ReadSubtitleFiles(file);
+            var files = file is null ? [] : ReadSubtitleFilesGuarded(file);
             var withFiles = files.Where(f => AddTrack(f.Track)).ToList();
             var catalog = (source.Tracks with { Subtitles = embedded }).WithFiles([.. withFiles.Select(f => f.Track)]);
 
@@ -358,6 +364,20 @@ sealed class MediaPipeline : IDisposable
         var at = DateTime.Now;
         try { _ui.TryEnqueue(() => AppLog.Detail($"{message} (at {at:HH:mm:ss.fff})")); }
         catch { /* diagnostics only */ }
+    }
+
+    /// <summary>
+    /// <see cref="ReadSubtitleFiles"/>, which never fails the open: anything it throws is logged by type (a message may carry a
+    /// path) and gives no file tracks.
+    /// </summary>
+    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues)> ReadSubtitleFilesGuarded(string videoPath)
+    {
+        try { return ReadSubtitleFiles(videoPath); }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"subtitles: files not read: {ex.GetType().Name}");
+            return [];
+        }
     }
 
     /// <summary>

@@ -8,6 +8,13 @@ public static class LocalSource
         !Uri.TryCreate(location, UriKind.Absolute, out var uri) ||
         (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps);
 
+    /// <summary>
+    /// True when <paramref name="ex"/>, from opening <paramref name="location"/> as media, means a local file that isn't
+    /// playable media (not a media file, or corrupt): the demuxer's <see cref="InvalidDataException"/>. Such a file gets
+    /// <see cref="ErrorMessages.CantOpenFile"/> and no Retry, like a missing one. A stream's failure keeps its own line.
+    /// </summary>
+    public static bool IsUnopenableMedia(string location, Exception ex) => ex is InvalidDataException && IsLocal(location);
+
     /// <summary>Throws <see cref="UnopenableFileException"/> when the file is missing, is a folder, is empty, or can't be opened for reading.</summary>
     public static void Check(string path)
     {

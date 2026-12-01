@@ -14,7 +14,9 @@ public static partial class ErrorMessages
     /// <summary>The line for an HLS or DASH stream (thrown as <see cref="Marquee.Core.Video.UnsupportedMediaException"/>, shown verbatim).</summary>
     public const string UnsupportedStreamType = "This stream type isn't supported yet";
 
-    /// <summary>The line for a local file that is missing, a folder, empty or unreadable (<see cref="UnopenableFileException"/>).</summary>
+    /// <summary>
+    /// The line for a local file that is missing, a folder, empty, unreadable or not playable media (<see cref="UnopenableFileException"/>).
+    /// </summary>
     public const string CantOpenFile = "Marquee can't open this file";
 
     [GeneratedRegex(@"\bHTTP (\d{3})\b")]
