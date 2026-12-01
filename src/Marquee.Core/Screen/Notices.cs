@@ -9,6 +9,9 @@ public static class Notices
     public const string NoSubtitles = "No subtitles";
     public const string Muted = "Muted";
 
+    /// <summary>A drop (or a picked item) with no file Marquee opens: nothing changes (design M6 "Opening a file").</summary>
+    public const string CantOpenThatFile = "Marquee can't open that file";
+
     public static readonly TimeSpan ResumedLife = TimeSpan.FromSeconds(3);
 
     public static string Resumed(TimeSpan position, TimeSpan duration) =>

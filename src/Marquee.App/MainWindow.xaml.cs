@@ -14,7 +14,10 @@ using Microsoft.Graphics.Display;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Media.Playback;
+using Windows.Storage;
+using Windows.Storage.Pickers;
 using AudioTrack = Marquee.Core.Tracks.AudioTrack;
 
 namespace Marquee.App;
@@ -98,6 +101,13 @@ public sealed partial class MainWindow : Window
     // Counts the user's seeks (UI thread; read by the late-identity worker): one between the tracker's late answer and the
     // jump on the UI thread drops the jump.
     int _userSeeks;
+    // M6 (design "Opening a file"): the item's last open failed in a way a Retry can't help (a file that can't be opened,
+    // a dropped or picked playlist with nothing to play), so its error card has Close only. A replacement clears it (UI thread).
+    bool _noRetry;
+    // Windows' file picker is open (UI thread): a second Ctrl+O or Open file waits for it.
+    bool _pickerOpen;
+    // The drag over the window holds a file Marquee opens (worked out at DragEnter; read by every DragOver; UI thread).
+    bool _dragAccepted;
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
     {
@@ -117,7 +127,7 @@ public sealed partial class MainWindow : Window
         // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
         // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
-            () => _title, canRetry: () => _launch?.Source is not null);
+            () => _title, canRetry: () => _launch?.Source is not null && !_noRetry);
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowError);
         _panel = new TrackPanel(Root);
@@ -159,6 +169,12 @@ public sealed partial class MainWindow : Window
         // The video layer takes the clicks on the picture and on the letterbox (the player inside it is scaled in a window).
         VideoHost.Tapped += OnPlayerTapped;
         VideoHost.DoubleTapped += OnPlayerDoubleTapped;
+        // M6: a video or a playlist dropped anywhere on the window opens (no drop overlay over the picture).
+        Root.AllowDrop = true;
+        Root.DragEnter += OnDragEnter;
+        Root.DragOver += OnDragOver;
+        Root.DragLeave += (_, _) => _dragAccepted = false;
+        Root.Drop += OnDrop;
         // The player has the monitor's size; the window's size only changes how it is scaled (SizeVideoToMonitor, PlaceVideo).
         VideoHost.SizeChanged += (_, _) => PlaceVideo();
         Root.Loaded += (_, _) =>
@@ -243,8 +259,13 @@ public sealed partial class MainWindow : Window
     /// </list>
     /// The new item then opens under the same player as a first open does: the launch's auto-HDR rule (an HDR item after
     /// SDR switches and waits for the display; SDR after an item this session switched restores now), its resume, its title.
+    /// <para>
+    /// M6: a file dropped or picked in the window comes here too (<see cref="OpenLocal"/>), with
+    /// <paramref name="resolvePlaylist"/>: after the teardown, a playlist is read off the UI thread and replaced by its first
+    /// playable entry; one that can't be read, or has nothing to play, shows the error card with Close only.
+    /// </para>
     /// </summary>
-    async void Replace(LaunchArgs args)
+    async void Replace(LaunchArgs args, bool resolvePlaylist = false)
     {
         int ticket = _tickets.Begin();
         try
@@ -288,6 +309,7 @@ public sealed partial class MainWindow : Window
             _screen.Retrying(false);
             _screen.ClearError();
             _screen.Reopening();
+            _noRetry = false;
             _playedOnce = false;
             _subtitleOverlay.Show(null);
             _carry = null;
@@ -321,7 +343,14 @@ public sealed partial class MainWindow : Window
             }
             if (_closed || Superseded(ticket)) return;
 
-            // 5. The new item, as a first open.
+            // 5. A dropped or picked playlist: its first playable entry, read on a worker (a share can be slow to answer).
+            if (resolvePlaylist)
+            {
+                if (await ResolvePlaylistAsync(args.Source!, ticket) is not { } resolved) return;
+                args = resolved;
+            }
+
+            // 6. The new item, as a first open.
             _opening = true;
             try { await OpenAsync(args, ticket, TimeSpan.Zero, carry: null); }
             finally
@@ -335,6 +364,42 @@ public sealed partial class MainWindow : Window
             if (_tickets.IsLatest(ticket)) _opening = false; // or Retry stays blocked for good
             if (!_closed && _tickets.IsLatest(ticket)) ShowError(ErrorMessages.Unexpected);
         }
+    }
+
+    /// <summary>
+    /// <see cref="Replace"/>'s step for a dropped or picked file (UI thread, after the old item's teardown): a playlist is read
+    /// on a worker and replaced by its first playable entry; anything else comes back as it is. The result is the item's launch
+    /// (<c>_launch</c>), or null when this open stops: superseded, closed, or the playlist can't be read or has nothing to play,
+    /// which shows the error card with Close only (a Retry would read the same file again).
+    /// </summary>
+    async Task<LaunchArgs?> ResolvePlaylistAsync(string path, int ticket)
+    {
+        string? error = null;
+        LaunchArgs? parsed = null;
+        try
+        {
+            parsed = await Task.Run(() => LaunchArgs.Parse(["--", path]));
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException
+                                       or ArgumentException or NotSupportedException)
+        {
+            AppLog.Error($"open: the playlist could not be played: {ex.GetType().Name}: {ex.Message}");
+            // "… has nothing to play." is written for the user; a playlist that can't be read gets the file's line.
+            error = ex is InvalidDataException ? ex.Message : ErrorMessages.CantOpenFile;
+        }
+        if (_closed || Superseded(ticket)) return null;
+        if (parsed?.Source is { } source)
+        {
+            var launch = new LaunchArgs(source, Log: false, OverlayCheck: false);
+            _launch = launch;
+            return launch;
+        }
+        // Nothing opens: no tracker for this item (it would have nothing to save), and no Retry.
+        _resume?.Dispose();
+        _resume = null;
+        _noRetry = true;
+        ShowError(error ?? ErrorMessages.CantOpenFile);
+        return null;
     }
 
     /// <summary>A new tracker for the current item: its playback reads the bar's times only while it is the window's.</summary>
@@ -381,6 +446,8 @@ public sealed partial class MainWindow : Window
     {
         _ready = new ReadyScreen(Root);
         _ready.SetupClicked += () => ShowFirstRun("the Setup link");
+        _ready.OpenClicked += () => OpenPicker("the Open file link");
+        _view.ReadyBottom = () => _ready?.Bottom; // a drop's notice goes below the block
         _ready.Show();
         _screen.SetReady(true);
         AppLog.Info("ready screen shown");
@@ -388,10 +455,17 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// The first-run card at launch: while Marquee isn't the .m3u default and the card wasn't dismissed for this version;
-    /// never in a check mode, nor when the command line couldn't be read (then it can't tell a check mode).
+    /// never in a check mode, nor when the command line couldn't be read (then it can't tell a check mode). M6: never on a
+    /// launch that opens a local file (Explorer, Open with): its step is for Stremio's hand-off, and nothing asks for the video
+    /// default (design "Registration for video files").
     /// </summary>
     void FirstRunAtLaunch(LaunchArgs? launch)
     {
+        if (launch is { IsCheckMode: false, Source: { } source } && LocalSource.IsLocal(source))
+        {
+            AppLog.Info("first-run card: hidden (local file)");
+            return;
+        }
         _isM3uDefault = IsM3uDefault();
         bool show = launch is { IsCheckMode: false }
             && FirstRun.ShouldShow(_services.FirstRun.Load(), _isM3uDefault, _services.Version);
@@ -479,6 +553,181 @@ public sealed partial class MainWindow : Window
             AppLog.Warn($"first-run card: the .m3u default could not be read: {ex.GetType().Name}: {ex.Message}");
             return false;
         }
+    }
+
+    // ---- Opening a file in the window (design M6 "Opening a file"): a drop, the ready screen's Open file, Ctrl+O. Each goes
+    // through the one replace path a redirected launch takes (latest wins by its ticket). ----
+
+    /// <summary>The extensions a drop accepts: the video types and the playlists Marquee registers for.</summary>
+    static readonly HashSet<string> OpenableTypes =
+        new(RegistrationEntries.VideoTypes.Concat(RegistrationEntries.FileTypes), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The one entry for a file dropped or picked in the window (UI thread): it replaces what is there (<see cref="Replace"/>,
+    /// which also takes the ready screen down), and a playlist plays its first playable entry. Ignored in a check mode, whose
+    /// run is tied to the item it was started on.
+    /// </summary>
+    void OpenLocal(string path, string why)
+    {
+        if (_closed) return;
+        if (_launch is { IsCheckMode: true })
+        {
+            AppLog.Info($"open: {why}, ignored in a check mode");
+            return;
+        }
+        AppLog.Info($"open: {why}");
+        Replace(new LaunchArgs(path, Log: false, OverlayCheck: false), resolvePlaylist: true);
+    }
+
+    /// <summary>Ctrl+O: Windows' file picker, at any time (playback keeps going while it is open).</summary>
+    void OnOpenKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        e.Handled = true;
+        OpenPicker("ctrl+o");
+    }
+
+    /// <summary>
+    /// Windows' file picker (UI thread), owned by the window as an unpackaged app's must be: the video types and the playlists,
+    /// plus every file. Playback keeps going while it is open; a pick replaces the item, Cancel changes nothing.
+    /// </summary>
+    async void OpenPicker(string why)
+    {
+        if (_closed) return;
+        if (_pickerOpen)
+        {
+            AppLog.Info($"picker ({why}): already open");
+            return;
+        }
+        _pickerOpen = true;
+        try
+        {
+            var picker = new FileOpenPicker
+            {
+                SuggestedStartLocation = PickerLocationId.VideosLibrary,
+                ViewMode = PickerViewMode.List,
+            };
+            foreach (var type in RegistrationEntries.VideoTypes.Concat(RegistrationEntries.FileTypes))
+                picker.FileTypeFilter.Add(type);
+            picker.FileTypeFilter.Add("*");
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, _hwnd);
+            AppLog.Info($"picker: open ({why})");
+            var file = await picker.PickSingleFileAsync();
+            if (_closed) return;
+            if (file is null)
+            {
+                AppLog.Info("picker: cancelled");
+                return;
+            }
+            if (string.IsNullOrEmpty(file.Path))
+            {
+                // A virtual item (a phone, a cloud placeholder without a path): nothing Marquee can read.
+                AppLog.Info("picker: the picked item has no file path");
+                _screen.ShowNotice(Notices.CantOpenThatFile);
+                return;
+            }
+            OpenLocal(file.Path, $"picked ({why})");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"picker ({why}) failed: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            _pickerOpen = false;
+        }
+    }
+
+    /// <summary>
+    /// A drag comes over the window: whether it holds a file Marquee opens is worked out once, here (the items are read
+    /// asynchronously, under a deferral), and every <see cref="OnDragOver"/> answers from it. Only such a drag gets the copy
+    /// cursor. One without (files of other types, folders) gets no cursor, so its drop never arrives: the notice line says
+    /// "Marquee can't open that file" as it comes over instead, and nothing else changes. A drag of something other than
+    /// files (text, a link) is left alone. No overlay is drawn over the picture.
+    /// </summary>
+    async void OnDragEnter(object sender, DragEventArgs e)
+    {
+        _dragAccepted = false;
+        var deferral = e.GetDeferral();
+        try
+        {
+            bool files = e.DataView.Contains(StandardDataFormats.StorageItems);
+            _dragAccepted = files && await FirstOpenableAsync(e.DataView) is not null;
+            AnswerDrag(e);
+            if (files && !_dragAccepted && !_closed)
+            {
+                AppLog.Info("drag: no file Marquee opens; notice shown");
+                _screen.ShowNotice(Notices.CantOpenThatFile);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"drag: reading the items failed: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    void OnDragOver(object sender, DragEventArgs e) => AnswerDrag(e);
+
+    /// <summary>Copy for an acceptable drag, else none; the cursor's glyph only (no caption, no drop overlay).</summary>
+    void AnswerDrag(DragEventArgs e)
+    {
+        bool accept = _dragAccepted && !_closed;
+        e.AcceptedOperation = accept ? DataPackageOperation.Copy : DataPackageOperation.None;
+        if (e.DragUIOverride is { } ui) ui.IsCaptionVisible = false;
+    }
+
+    /// <summary>
+    /// A drop (only an acceptable drag gets here): the first file with a video or playlist extension, in the order given,
+    /// opens; the rest are ignored. The items are read under the drop's deferral, which completes before the open starts.
+    /// </summary>
+    async void OnDrop(object sender, DragEventArgs e)
+    {
+        _dragAccepted = false;
+        try
+        {
+            string? path;
+            var deferral = e.GetDeferral();
+            try
+            {
+                path = await FirstOpenableAsync(e.DataView);
+                e.AcceptedOperation = path is null ? DataPackageOperation.None : DataPackageOperation.Copy;
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+            if (_closed) return;
+            if (path is null)
+            {
+                AppLog.Info("drop: no file Marquee opens; notice shown");
+                _screen.ShowNotice(Notices.CantOpenThatFile);
+                return;
+            }
+            OpenLocal(path, "dropped");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"drop failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// The path of the first file in <paramref name="view"/>'s storage items whose extension Marquee opens, in the order
+    /// given; null when there is none (folders and items without a file path are skipped).
+    /// </summary>
+    static async Task<string?> FirstOpenableAsync(DataPackageView view)
+    {
+        if (!view.Contains(StandardDataFormats.StorageItems)) return null;
+        var items = await view.GetStorageItemsAsync();
+        foreach (var item in items)
+        {
+            if (!item.IsOfType(StorageItemTypes.File) || string.IsNullOrEmpty(item.Path)) continue;
+            if (OpenableTypes.Contains(Path.GetExtension(item.Path))) return item.Path;
+        }
+        return null;
     }
 
     const int SW_RESTORE = 9;
@@ -1263,14 +1512,26 @@ public sealed partial class MainWindow : Window
     {
         var launch = _launch!;
         int ticket = _tickets.Begin();
-        // The source as given, quoted so a path with spaces is masked whole (a query, ids, the profile folder, other folders).
-        AppLog.Info($"opening \"{launch.Source}\" (overlayCheck={launch.OverlayCheck} volumeCheck={launch.VolumeCheck})");
+        // The source, quoted so a path with spaces is masked whole (a query, ids, the profile folder, other folders). A file's
+        // path is made full first: a relative or forward-slash path would otherwise escape the log's path masking.
+        AppLog.Info($"opening \"{LoggedSource(launch.Source!)}\" (overlayCheck={launch.OverlayCheck} volumeCheck={launch.VolumeCheck})");
         _opening = true;
         try { await OpenAsync(launch, ticket, TimeSpan.Zero, carry: null); }
         finally
         {
             // A newer open (a replacement) owns the flag once it has taken over.
             if (_tickets.IsLatest(ticket)) _opening = false;
+        }
+    }
+
+    /// <summary>A source for the log: a file's full path (the masking matches full paths), a stream's address as given.</summary>
+    static string LoggedSource(string source)
+    {
+        if (!LocalSource.IsLocal(source)) return source;
+        try { return Path.GetFullPath(source); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return Path.GetFileName(source); // not a path that opens: its last part is enough to tell
         }
     }
 
@@ -1391,6 +1652,8 @@ public sealed partial class MainWindow : Window
             // A newer launch took over while this one was failing: its error card would cover the new item.
             if (Superseded(ticket)) return;
             _retryPoint.Capture(epoch, null, null, TimeSpan.Zero); // a Retry's start that never landed is kept
+            // A file that can't be opened stays so on a Retry: its card has Close only (set before the card is drawn).
+            if (ex is UnopenableFileException) _noRetry = true;
             ShowError(ErrorMessages.ForOpen(ex));
         }
     }
@@ -1412,6 +1675,11 @@ public sealed partial class MainWindow : Window
         if (_launch is not { Source: not null } launch)
         {
             AppLog.Info($"retry ({why}): nothing to retry, no media was given");
+            return;
+        }
+        if (_noRetry)
+        {
+            AppLog.Info($"retry ({why}): ignored, the file can't be opened");
             return;
         }
         int ticket = _tickets.Begin();

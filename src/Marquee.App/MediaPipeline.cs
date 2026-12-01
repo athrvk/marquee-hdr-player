@@ -122,6 +122,9 @@ sealed class MediaPipeline : IDisposable
             AppLog.Info("open: an HLS or DASH address, not opened (no request made)");
             throw new UnsupportedMediaException(ErrorMessages.UnsupportedStreamType);
         }
+        // A file that is missing, a folder, empty or unreadable fails here with its own line ("Marquee can't open this file",
+        // no Retry), before the byte source (whose full-path step would otherwise fail as "unexpected").
+        if (LocalSource.IsLocal(location)) LocalSource.Check(location);
         var (bytes, http, file) = CreateByteSource(location);
         MarqueeSource source;
         try

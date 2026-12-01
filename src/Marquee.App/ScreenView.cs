@@ -233,6 +233,9 @@ sealed class ScreenView
             : _bufferingMargin;
     }
 
+    /// <summary>The ready screen's laid-out bottom while it shows, else null (set by the window when it makes one).</summary>
+    public Func<double?> ReadyBottom { get; set; } = () => null;
+
     /// <summary>The space between the paused card's last line and the notice under it.</summary>
     const double NoticeGap = 24;
 
@@ -252,7 +255,8 @@ sealed class ScreenView
             NoticeSpot.BelowBuffering => NoticeLine.TopBelowCard,
             NoticeSpot.BelowSetupCard => belowSetup,
             NoticeSpot.BelowSetupCardAndBuffering => belowSetup + (NoticeLine.TopBelowCard - _bufferingMargin.Top),
-            _ => NoticeLine.Top,
+            // The ready screen holds the cards' top (a drop's notice): below its block, as below the first-run card.
+            _ => ReadyBottom() is { } ready ? Math.Ceiling(ready + NoticeGap) : NoticeLine.Top,
         };
     }
 
