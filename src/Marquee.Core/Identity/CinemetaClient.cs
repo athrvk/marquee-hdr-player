@@ -19,7 +19,7 @@ public sealed partial class CinemetaClient(
         ? new HttpClient { Timeout = Timeout.InfiniteTimeSpan }
         : new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
 
-    [GeneratedRegex(@"[^a-z0-9]+")]
+    [GeneratedRegex(@"[^\p{L}\p{N}]+")]
     private static partial Regex NonAlphanumeric();
 
     /// <summary>The match for a release, or null when Cinemeta has none or cannot be reached.</summary>
@@ -28,7 +28,7 @@ public sealed partial class CinemetaClient(
         string? key = null;
         try
         {
-            // A title with no Latin letters or digits normalizes to nothing: it can't be matched safely, so don't ask.
+            // A title with no letters or digits (any script) normalizes to nothing: it can't be matched safely, so don't ask.
             if (Normalize(release.Title).Length == 0) return null;
             key = CacheKey(release);
             if (cache.TryGet(key, out var cached)) return cached;
@@ -49,7 +49,7 @@ public sealed partial class CinemetaClient(
         }
     }
 
-    /// <summary>NFKD, no combining marks, lower case, "&amp;" as "and", every other symbol a single space.</summary>
+    /// <summary>NFKD, no combining marks, lower case, letters and digits of any script kept, "&amp;" as "and", every other symbol a single space.</summary>
     public static string Normalize(string title)
     {
         var sb = new StringBuilder();
@@ -62,6 +62,12 @@ public sealed partial class CinemetaClient(
 
         return NonAlphanumeric().Replace(sb.ToString(), " ").Trim();
     }
+
+    [GeneratedRegex(@"[A-Za-z]")]
+    private static partial Regex LatinLetter();
+
+    private static bool YearMismatch(int? wanted, int? candidate) =>
+        wanted is int w && candidate is int c && Math.Abs(w - c) > 1;
 
     internal static string CacheKey(ReleaseInfo r) =>
         $"{TypeOf(r)}|{Normalize(r.Title)}|{r.Year?.ToString(CultureInfo.InvariantCulture)}|" +
@@ -80,6 +86,10 @@ public sealed partial class CinemetaClient(
             throw new FormatException("no metas array");
 
         var wanted = Normalize(release.Title);
+        // A non-Latin title (a localized release name) can't equal Cinemeta's English name; Cinemeta's search does
+        // understand it, so a lone, year-consistent result is trusted (acceptance finding, 2026-12-01).
+        var nonLatin = !LatinLetter().IsMatch(release.Title);
+        var candidates = new List<(string Id, int? Year)>();
         string? id = null;
         foreach (var m in metas.EnumerateArray())
         {
@@ -87,13 +97,18 @@ public sealed partial class CinemetaClient(
             var mid = Str(m, "id");
             var name = Str(m, "name");
             if (mid is null || name is null) continue;
+            var year = YearOf(Str(m, "releaseInfo"));
+            candidates.Add((mid, year));
             var normalized = Normalize(name);
             if (normalized.Length == 0 || normalized != wanted) continue;
-            var year = YearOf(Str(m, "releaseInfo"));
-            if (release.Year is int ry && year is int y && Math.Abs(ry - y) > 1) continue;
+            if (YearMismatch(release.Year, year)) continue;
             id = mid;
             break;
         }
+
+        if (id is null && nonLatin && metas.GetArrayLength() == 1 && candidates.Count == 1
+            && !YearMismatch(release.Year, candidates[0].Year))
+            id = candidates[0].Id;
 
         if (id is null) return null;
 

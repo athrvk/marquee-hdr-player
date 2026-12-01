@@ -225,15 +225,79 @@ public class CinemetaClientTests
     }
 
     [Fact]
-    public async Task A_title_that_normalizes_to_nothing_is_not_looked_up()
+    public async Task A_title_with_no_letters_is_not_looked_up()
     {
         using var kit = new CinemetaTestKit();
 
-        var match = await kit.Client.LookupAsync(CinemetaTestKit.Movie("Северный", 2021));
+        var match = await kit.Client.LookupAsync(CinemetaTestKit.Movie("!!!", 2021));
 
         Assert.Null(match);
         Assert.Empty(kit.Stub.Requests);
         Assert.False(File.Exists(kit.CachePath));
+    }
+
+    [Theory]
+    [InlineData("Северный путь", "северныи путь")]
+    [InlineData("  Северный,  путь! ", "северныи путь")]
+    [InlineData("北方 2", "北方 2")]
+    public void Normalize_keeps_letters_and_digits_of_any_script(string title, string expected)
+    {
+        Assert.Equal(expected, CinemetaClient.Normalize(title));
+    }
+
+    [Fact]
+    public void The_cache_key_for_a_non_latin_title_is_not_empty()
+    {
+        Assert.Equal("movie|северныи путь|2021|", CinemetaClient.CacheKey(CinemetaTestKit.Movie("Северный путь", 2021)));
+    }
+
+    private const string CyrillicSearch = Base + "/catalog/series/top/search=%D0%A1%D0%B5%D0%B2%D0%B5%D1%80%D0%BD%D1%8B%D0%B9%20%D0%BF%D1%83%D1%82%D1%8C.json";
+    private static readonly ReleaseInfo CyrillicS1E3 = new("Северный путь", 2019, 1, [3], []);
+
+    [Fact]
+    public async Task A_non_latin_title_with_one_search_result_is_matched()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CyrillicSearch, 200, CinemetaTestKit.SearchJson("tt0000001", "series", "Northbound", "2019–2022"))
+            .Respond(CinemetaTestKit.NorthboundMeta, 200, CinemetaTestKit.SeriesMeta());
+
+        var match = await kit.Client.LookupAsync(CyrillicS1E3);
+
+        Assert.Equal([CyrillicSearch, CinemetaTestKit.NorthboundMeta], kit.Stub.Requests);
+        Assert.Equal("Northbound", match?.Name);
+        Assert.Equal("The Pass", match?.EpisodeTitle);
+        Assert.Equal("A crew crosses the range.", match?.Synopsis);
+    }
+
+    [Fact]
+    public async Task A_non_latin_title_with_several_results_is_not_matched()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CyrillicSearch, 200,
+            "{\"metas\":[{\"id\":\"tt0000001\",\"type\":\"series\",\"name\":\"Northbound\",\"releaseInfo\":\"2019\"}," +
+            "{\"id\":\"tt0000005\",\"type\":\"series\",\"name\":\"Southbound\",\"releaseInfo\":\"2019\"}]}");
+
+        Assert.Null(await kit.Client.LookupAsync(CyrillicS1E3));
+        Assert.Equal([CyrillicSearch], kit.Stub.Requests);
+    }
+
+    [Fact]
+    public async Task A_non_latin_title_whose_single_result_has_the_wrong_year_is_not_matched()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CyrillicSearch, 200, CinemetaTestKit.SearchJson("tt0000001", "series", "Northbound", "2012"));
+
+        Assert.Null(await kit.Client.LookupAsync(CyrillicS1E3));
+        Assert.Equal([CyrillicSearch], kit.Stub.Requests);
+    }
+
+    [Fact]
+    public async Task A_latin_title_never_uses_the_single_result_rule()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.OrchardSearch, 200, CinemetaTestKit.SearchJson("tt0000002", "movie", "Something Else", "2021"));
+
+        Assert.Null(await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", 2021)));
     }
 
     [Fact]
