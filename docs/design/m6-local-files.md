@@ -22,6 +22,8 @@ from the same folder. And when anything goes wrong, from Stremio or from a file,
    button. Without a source, the ready screen stays as minimal as today. No library and no "Continue watching" row.
 3. **Up next:** when an episode ends and the next one is in the same folder, the Finished card offers **Play next**. This
    replaces M4's "No up-next, no autoplay" for local files. There is still no autoplay.
+4. **Subtitle files turn on by M3's rule, with an untagged file counted as the user's language** (see "Subtitle files next to the
+   video").
 
 ## Goals
 
@@ -182,8 +184,10 @@ a format whitelist of `srt,ass,webvtt` and no protocols, then turned into `Subti
 (`TrackCatalog`'s "English (SDH)") plus " · file", for example "English (SDH) · file"; an untagged file reads "Subtitles · file".
 All its cues are added to its `TimedMetadataTrack` up front. `S` cycles through file tracks too.
 
-**Automatic pick:** see "Open questions for the owner". Whatever the answer, when an embedded track and a file track tie, the
-embedded one wins.
+**Automatic pick (ruling 4):** file tracks follow M3's rule in `TrackRanking.PickSubtitle`, except that **an untagged file
+counts as the user's language**. With audio in the user's language, subtitles stay off except a forced track; with foreign
+audio, a track in the user's language turns on (regular over SDH). So a foreign film with `Film.srt` next to it shows subtitles,
+and an English show with `Show.en.srt` next to it doesn't. When an embedded track and a file track tie, the embedded one wins.
 
 ### Up next
 
@@ -275,7 +279,8 @@ Core tests, no timing (FakeTimeProvider and signals only):
   relative local entry and a `file:` URI pick the right one; a playlist with nothing playable gives the existing error.
 - **Subtitle discovery:** file names to (track label, language, forced, SDH) for the examples above, `hi` both ways, English
   language names, and non-matches (`Northbound.S01E03.nfo`, `Northbound.S01E04.srt`, a different show's `.srt`).
-- **Automatic pick:** the owner's answer below, as a table of (audio language, file tracks, embedded tracks) to the picked track.
+- **Automatic pick:** ruling 4 as a table of (audio language, file tracks, embedded tracks) to the picked track, including the
+  untagged file with foreign audio (on) and with own-language audio (off).
 - **Subtitle reading:** generated SRT, ASS and WebVTT text, in UTF-8, UTF-8 with BOM, UTF-16 and a Windows-1252 file with accented
   letters, gives the expected cues; a broken file gives none and no exception; caps are honoured.
 - **Up next:** folder listings (as name lists) to the expected next file: plain next, season roll-over, a gap, a duplicate (none),
@@ -302,7 +307,4 @@ across two generated episode clips.
 
 ## Open questions for the owner
 
-1. **When does a subtitle file next to the video turn on by itself?** Today's rule (M3): with audio in your language, subtitles
-   stay off except a forced track; with foreign audio, a track in your language turns on. An untagged track never matches.
-   Proposed: file tracks follow the same rule, but **an untagged file counts as your language**. So a foreign film with `Film.srt`
-   next to it shows subtitles, and an English show with `Show.en.srt` next to it doesn't.
+None left (the subtitle-file question became ruling 4).
