@@ -73,6 +73,20 @@ Unattended runs can't press keys or move the mouse (no input injection): hover, 
 
 When checking a log entry from the owner's run, redact `DISPLAY#…` monitor paths before quoting it.
 
+## Single instance, registration and the `--` contract (M5)
+
+- **One Marquee at a time.** A second Debug launch hands its source to the running Debug Marquee (instance key `Marquee-Dev`), which
+  saves the resume point and replaces the item in the same window, and the new process exits. A launch with no source only brings
+  the window forward. **Check modes (`--overlay-check`, `--seek-test`, `--volume-check`) never redirect**, so they run even while
+  another Marquee is open. A Debug build never touches the installed player (key `Marquee`).
+- **No source** shows the ready screen, and the first-run card on top of it until Marquee is the `.m3u` default.
+- **`--`:** `Marquee.exe -- <url>` takes everything after it as the source, so a URL is never read as a flag.
+- **`--register` / `--unregister`** write or remove the per-user `.m3u` registration and exit without a window.
+- **Never run a Release build, or `--register` / `--unregister`, unattended.** Each rewrites the owner's live Stremio hand-off.
+  Debug builds don't auto-register, so Debug smoke runs are safe. Registration and Release behaviour are owner checks.
+- Resume points are saved per file in `%LOCALAPPDATA%\Marquee`, so a repeat run of the same clip can resume. Delete the resume file
+  (or use a fresh clip) when you need to start from 0.
+
 ## 4. Check modes
 
 | Flag | What it does |

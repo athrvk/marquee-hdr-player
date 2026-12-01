@@ -1,7 +1,7 @@
 # Marquee
 
-A clean, minimal media player for Windows that plays **Dolby Vision** and **Dolby Atmos** properly. It's built on WinUI 3 and Windows
-Media Foundation, and it's designed to be the external player for [Stremio](https://www.stremio.com/). Marquee reads the stream itself,
+A clean, minimal **Dolby Vision, Dolby Atmos and HDR player** for Windows. It's built on WinUI 3 and Windows Media Foundation.
+Today you use it as the external player for [Stremio](https://www.stremio.com/); opening local files comes later. Marquee reads the stream itself,
 uses FFmpeg (LGPL) only to demux and to decode audio Windows can't, and hands the video and Dolby audio straight to Windows, so the
 monitor switches to Dolby Vision and Atmos keeps its objects. It never freezes when the stream stalls.
 
@@ -18,6 +18,11 @@ monitor switches to Dolby Vision and Atmos keeps its objects. It never freezes w
 - **Picks tracks for you.** The audio in your Windows language, the best format (Atmos with objects first), and subtitles only when
   the audio isn't in your language. One key switches when it guesses wrong.
 - **Text subtitles:** SubRip, ASS/SSA (as plain text), WebVTT and MP4 timed text.
+- **Knows what it's playing.** The pause and finished cards show the title, episode and synopsis, looked up from the stream's file
+  name on Cinemeta (Stremio's metadata service). If the lookup fails you get the cleaned file name, and playback never waits for it.
+- **Resumes where you left off,** per file. Past 2 minutes and before the end, it picks up silently and says so for a moment;
+  Home starts over.
+- **One window.** Pick another episode in Stremio and it replaces the one playing, in the same window.
 - **A minimal screen.** It opens full screen, with nothing but the picture while playing. Move the mouse for a thin bar. Pause for a small card. Finished and
   error cards have one clear way forward.
 
@@ -35,20 +40,55 @@ Windows 11, x64.
 **Tested on** a Dolby Vision monitor with wired headphones. Non-DV displays, SDR-only PCs and Bluetooth Atmos through Marquee are
 **untested** so far.
 
-## Using it with Stremio
+## Install
+
+Download from the project's GitHub Releases page. Each release has two builds of the same app, plus a `SHA256SUMS` file to check them:
+
+- **`Marquee-X.Y.Z-setup.exe`**, a per-user installer. It needs no administrator rights and installs to
+  `%LOCALAPPDATA%\Programs\Marquee`. Uninstalling removes the app but keeps your resume points and logs in `%LOCALAPPDATA%\Marquee`.
+- **`Marquee-X.Y.Z-win-x64.zip`**, portable. Unzip it anywhere and run `Marquee.exe`. If you move the folder later, run
+  `Marquee.exe --register` once from its new place.
+
+**Marquee is not code-signed yet,** so Windows warns about it:
+
+- **SmartScreen** ("Windows protected your PC"): choose **More info**, then **Run anyway**.
+- **Smart App Control**, if it's on, can block an unsigned app outright, with no way to allow a single file. Your options are to
+  leave Smart App Control off (once it's off, Windows can't turn it back on without a reset) or to wait for a signed release.
+
+## First run and Stremio setup
+
+Start Marquee once. With nothing to play it shows a ready screen and a **setup card**. Marquee registers itself for `.m3u` and
+`.m3u8` files, for your user only, but Windows doesn't let any app make itself the default, so two steps are yours:
+
+1. In Stremio, choose Settings, Player, External player, **M3U Playlist**. Stremio then writes a small `.m3u` file and opens it with
+   whatever app Windows uses for `.m3u`.
+2. In Windows, make Marquee that app. The card's **Open Default apps** button opens Marquee's own page in Settings; pick Marquee
+   for `.m3u` there. The card shows a tick when it's done, and stops appearing once Marquee is the default.
+
+The card also has one switch: **Switch Windows HDR on automatically** for HDR and Dolby Vision videos (on by default). Turn it off
+and Marquee never touches your display setting. The ready screen's "Setup" link brings the card back.
+
+After that, every Play in Stremio opens in Marquee.
+
+**Known limits**
+
+- Unsigned, as above.
+- Stremio's "Continue watching" doesn't update when you watch in Marquee: Stremio gets nothing back from an external player.
+  Marquee remembers where you stopped on its own.
+- HLS and DASH streams aren't supported yet; the error card says so.
+
+## Using it from a command line
 
 Marquee plays a local file, an http(s) URL, or an `.m3u` / `.m3u8` playlist (it plays the playlist's first http(s) entry):
 
 ```powershell
 Marquee.exe <file | http(s) URL | .m3u> [--log]
+Marquee.exe -- <http(s) URL>
 ```
 
-To use it from Stremio:
-
-1. In Stremio, choose Settings, Player, External player, **M3U Playlist**. Stremio then writes a small `.m3u` file and opens it with
-   whatever app Windows uses for `.m3u`.
-2. Make Marquee that app: right-click any `.m3u` file, choose Open with, Choose another app, then "Choose an app on your PC",
-   browse to `Marquee.exe` and pick "Always". (Marquee doesn't register itself yet.)
+Everything after `--` is the source, so a URL is never mistaken for a flag. Only one Marquee runs: a second launch hands its
+source to the running one, which replaces what's playing. `--register` and `--unregister` write or remove Marquee's per-user
+registry entries and exit (the installer runs them).
 
 `--log` writes a log to `%LOCALAPPDATA%\Marquee\logs\`. Other flags are for development checks: `--overlay-check`, `--seek-test` and
 `--volume-check`.
@@ -86,14 +126,10 @@ self-contained, and the LGPL FFmpeg 8 DLLs are copied next to it.
 
 ## Status
 
-Milestones 1 to 4 are built: the engine, resilience and seeking, tracks and subtitles, and the screen states. Still to come
-(milestone 5, launch and identity):
-
-- Title, year, episode and synopsis on the cards (from the stream's file name and Cinemeta).
-- Resume where you left off, with Home to undo it.
-- Registering as an `.m3u` app, and a first-run card that explains the two one-time steps.
-- Single instance: a new launch replaces what's playing.
-- The one-time hint about Dolby's decoder when it's missing.
+Milestones 1 to 5 are built: the engine, resilience and seeking, tracks and subtitles, the screen states, and launch, identity and
+release (registration, the first-run card, single instance, titles, resume, and the GitHub Actions release build). The first
+public release hasn't been cut yet; it waits for the owner's clean-install acceptance run. Still to come is on the
+[open items](docs/open-items.md) list; the big ones are opening local files and code signing.
 
 ## Documentation
 
