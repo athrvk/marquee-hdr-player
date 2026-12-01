@@ -10,7 +10,12 @@ namespace Marquee.App;
 /// and its dim, the buffering line, the subtitle line's lift, the notice line, the bottom bar and its times, and the cursor.
 /// It also feeds the model the pointer moves and the pointer over the bar. The views are created here in their z-order: the
 /// dim directly above the picture, then the buffering line and the subtitle line (z 0, in that order), the notice line (10),
-/// the bar (20) and the card (30); the panel (100) is added after.
+/// the bar (20), the card (30) and the first-run card (50, M5, with its own dim); the panel (100) is added after.
+/// <para>
+/// The first-run card shows when the model says so (<see cref="ScreenState.SetupCard"/>: open, and no error card). While it
+/// shows, the Finished or Paused card and the notice are not drawn (they share its corner), and the buffering line moves
+/// below it, so real starvation is still seen.
+/// </para>
 /// <para>
 /// <see cref="ScreenModel.Changed"/> arrives on any thread: a render is always queued to the UI thread and reads the state
 /// there, so a render never runs inside another (hiding the bar raises <see cref="BottomBar.PointerOverChanged"/>, which
@@ -35,6 +40,8 @@ sealed class ScreenView
     readonly Func<(TimeSpan Position, TimeSpan Duration)?> _times;
     readonly Func<IReadOnlyList<Chip>> _chips;
     readonly IntermissionCard? _card;
+    readonly Thickness _bufferingMargin;
+    bool _bufferingBelowSetup;
     readonly FrameworkElement? _bufferingLine;
     readonly NoticeLine? _notice;
     readonly BottomBar? _bar;
@@ -68,10 +75,17 @@ sealed class ScreenView
         {
             _card = new IntermissionCard(root); // first: its dim goes directly above the picture
             _bufferingLine = StatusOverlay.BuildBufferingLine();
+            _bufferingMargin = _bufferingLine.Margin;
             _bufferingLine.Visibility = Visibility.Collapsed;
             root.Children.Add(_bufferingLine);
         }
         Subtitles = new SubtitleOverlay(root, queue); // above the buffering line (same z-index, added later)
+        // Made in every mode, so the window can wire it; drawn only when live (never shown in a check mode).
+        FirstRun = new FirstRunCard(root);
+        FirstRun.SizeChanged += () =>
+        {
+            if (_bufferingBelowSetup) PlaceBufferingLine(belowSetup: true);
+        };
         if (live)
         {
             _notice = new NoticeLine(root);
@@ -96,6 +110,9 @@ sealed class ScreenView
         root.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnPointerMoved), handledEventsToo: true);
         model.Changed += QueueRender;
     }
+
+    /// <summary>The first-run card (made here for its z-order; the window fills it and wires its actions, the model shows it).</summary>
+    public FirstRunCard FirstRun { get; }
 
     /// <summary>The subtitle line (made here for its z-order; the window wires it to the cue router or the overlay check).</summary>
     public SubtitleOverlay Subtitles { get; }
@@ -166,10 +183,12 @@ sealed class ScreenView
                 $"{(state.SetupCard ? " first-run card up" : "")}" +
                 $"{(state.Notice is { } n ? $" notice=\"{n}\"" : "")}");
 
-        // The first-run card (M5) is a layer in the card's place at the top-left: while it is up, the Paused and Finished cards
-        // and the notice (which share that place) wait under it, undrawn; the model and the keys are unchanged. The error card
-        // and the buffering line always show (a failed open or real starvation is never hidden).
-        RenderCard(state.SetupCard && state.Card != Card.Error ? state with { Card = Card.None } : state);
+        // One card at a time (Error > the first-run card > Finished and Paused; the model hides the first-run card under an
+        // error). While it shows, the Finished or Paused card and the notice wait under it, undrawn; the model and the keys
+        // are unchanged. The buffering line still shows, below it.
+        FirstRun.SetShown(state.SetupCard);
+        RenderCard(state.SetupCard ? state with { Card = Card.None } : state);
+        PlaceBufferingLine(belowSetup: state.SetupCard && state.BufferingLine);
         _bufferingLine!.Visibility = state.BufferingLine ? Visibility.Visible : Visibility.Collapsed;
 
         _bar!.Show(state.BarVisible);
@@ -189,6 +208,16 @@ sealed class ScreenView
         }
 
         _root.SetCursorVisible(state.CursorVisible);
+    }
+
+    /// <summary>The buffering line in its own place, or under the first-run card (on the card's text edge) while that shows.</summary>
+    void PlaceBufferingLine(bool belowSetup)
+    {
+        if (_bufferingLine is null) return;
+        _bufferingBelowSetup = belowSetup;
+        _bufferingLine.Margin = belowSetup
+            ? new Thickness(FirstRunCard.Left, FirstRun.Bottom + 24, _bufferingMargin.Right, _bufferingMargin.Bottom)
+            : _bufferingMargin;
     }
 
     void RenderCard(ScreenState state)

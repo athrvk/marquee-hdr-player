@@ -67,6 +67,48 @@ public class ScreenModelTests
     }
 
     [Fact]
+    public void Error_outranks_the_setup_card()
+    {
+        var (m, _, _) = Create();
+        m.SetSetupCardOpen(true);
+        m.OnSourceError("The stream stopped");
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.False(m.State.SetupCard); // one card: the error card, with its own dim only
+        Assert.True(m.State.CursorVisible);
+        m.Retrying(true); // reconnecting is the error card too
+        Assert.False(m.State.SetupCard);
+        m.Retrying(false); // the new media attached: the first-run card comes back
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.True(m.State.SetupCard);
+        m.OnSourceError("The stream stopped");
+        m.ClearError();
+        Assert.True(m.State.SetupCard);
+    }
+
+    [Fact]
+    public void The_setup_card_outranks_the_finished_and_paused_cards_without_changing_them()
+    {
+        var (m, _, _) = Create();
+        m.SetSetupCardOpen(true);
+        m.SetPaused(true);
+        Assert.True(m.State.SetupCard);
+        Assert.Equal(Card.Paused, m.State.Card); // Space still plays, Enter still acts on it
+        m.OnEnded();
+        Assert.True(m.State.SetupCard);
+        Assert.Equal(Card.Finished, m.State.Card);
+    }
+
+    [Fact]
+    public void The_buffering_line_still_shows_with_the_setup_card()
+    {
+        var (m, _, _) = Create();
+        m.SetSetupCardOpen(true);
+        m.SetBufferingLine(true);
+        Assert.True(m.State.SetupCard);
+        Assert.True(m.State.BufferingLine); // the view places it below the first-run card
+    }
+
+    [Fact]
     public void Paused_shows_the_paused_card_and_dims()
     {
         var (m, _, _) = Create();

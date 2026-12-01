@@ -60,6 +60,8 @@ public sealed partial class MainWindow : Window
     // whether Marquee was the .m3u default when last checked (the card's ✓ on step 2).
     ReadyScreen? _ready;
     readonly FirstRunCard _firstRun;
+    // The first-run card is open (UI thread). Whether it shows is the screen model's: an error card hides it until it clears.
+    bool _firstRunOpen;
     bool _isM3uDefault;
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
@@ -109,8 +111,8 @@ public sealed partial class MainWindow : Window
             Title = $"Marquee: {message}";
             AppLog.Info($"error card: {message}");
         };
-        // Above the cards, below the panel (made after the view, so its dim also goes directly above the picture).
-        _firstRun = new FirstRunCard(Root);
+        // Made by the view (above the cards, below the panel); shown and hidden by the screen model.
+        _firstRun = _view.FirstRun;
         _firstRun.DefaultAppsClicked += OpenDefaultApps;
         _firstRun.AutoHdrChanged += OnAutoHdrChanged;
         _firstRun.DoneClicked += () => CloseFirstRun(dismiss: true);
@@ -212,27 +214,29 @@ public sealed partial class MainWindow : Window
     /// <param name="why">What opened it (the Setup link), or null at launch (already logged).</param>
     void ShowFirstRun(string? why)
     {
-        if (_closed || _firstRun.IsShown) return;
+        if (_closed || _firstRunOpen) return;
         if (why is not null)
         {
             _isM3uDefault = IsM3uDefault();
             AppLog.Info($"first-run card: shown ({why}, default={(_isM3uDefault ? "yes" : "no")})");
         }
         // The toggle shows the consent in effect (read from the first-run state at startup, then set by the toggle).
-        _firstRun.Show(_isM3uDefault, _hdr.AutoSwitch);
+        _firstRun.Prepare(_isM3uDefault, _hdr.AutoSwitch);
+        _firstRunOpen = true;
         _ready?.Hide(); // the card takes the ready screen's place at the top-left
-        _screen.SetSetupCardOpen(true);
+        _screen.SetSetupCardOpen(true); // the view shows it (unless the error card is up)
     }
 
     /// <summary>Done (dismissed for this version, saved) or Not now (this run only): back to the ready screen or playback.</summary>
     void CloseFirstRun(bool dismiss)
     {
-        if (_closed || !_firstRun.IsShown) return;
-        if (dismiss) _services.FirstRun.Dismiss(_services.Version);
-        _firstRun.Hide();
+        if (_closed || !_firstRunOpen) return;
+        _firstRunOpen = false;
         _screen.SetSetupCardOpen(false);
         _ready?.Show();
-        AppLog.Info(dismiss ? $"first-run card: Done (dismissed for {_services.Version})" : "first-run card: Not now");
+        if (!dismiss) AppLog.Info("first-run card: Not now");
+        else if (_services.FirstRun.Dismiss(_services.Version)) AppLog.Info($"first-run card: Done (dismissed for {_services.Version})");
+        else AppLog.Warn($"first-run card: Done, but the dismissal for {_services.Version} was not saved (it shows again next launch)");
     }
 
     /// <summary>
@@ -243,8 +247,10 @@ public sealed partial class MainWindow : Window
     {
         if (_closed) return;
         _hdr.AutoSwitch = on;
-        _services.FirstRun.SetAutoHdr(on);
-        AppLog.Info($"first-run card: auto-HDR {(on ? "on" : "off")} (saved; applies from the next open)");
+        if (_services.FirstRun.SetAutoHdr(on))
+            AppLog.Info($"first-run card: auto-HDR {(on ? "on" : "off")} (saved; applies from the next open)");
+        else
+            AppLog.Warn($"first-run card: auto-HDR {(on ? "on" : "off")} for this run only; it was not saved");
     }
 
     async void OpenDefaultApps()
@@ -264,7 +270,7 @@ public sealed partial class MainWindow : Window
     /// <summary>Back from Settings (the window regains focus): re-check the .m3u default and update step 2's ✓.</summary>
     void OnWindowActivated(object sender, WindowActivatedEventArgs e)
     {
-        if (_closed || e.WindowActivationState == WindowActivationState.Deactivated || !_firstRun.IsShown) return;
+        if (_closed || e.WindowActivationState == WindowActivationState.Deactivated || !_firstRunOpen) return;
         var isDefault = IsM3uDefault();
         if (isDefault == _isM3uDefault) return;
         _isM3uDefault = isDefault;

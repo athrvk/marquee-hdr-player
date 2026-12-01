@@ -7,9 +7,10 @@ public enum Card { None, Paused, Finished, Error }
 /// Retry disabled (Close stays live), until the new media attaches or fails.
 /// </param>
 /// <param name="SetupCard">
-/// The first-run card is up (M5): a layer in the card's place, so the view draws it instead of the Paused and Finished cards
-/// and the notice (never instead of the error card or the buffering line). <see cref="Card"/> is unchanged by it: the keys
-/// still act on the card under it.
+/// The first-run card shows (M5). Precedence: Error &gt; the first-run card &gt; Finished and Paused. It is open and no error
+/// card shows: the error card hides it (and its dim) until the error clears. While it shows, the view draws it instead of
+/// the Finished or Paused card and the notice; the buffering line still shows, placed below it. <see cref="Card"/> is
+/// unchanged by it: the keys still act on the card under it.
 /// </param>
 public sealed record ScreenState(
     Card Card, bool Dim, bool BarVisible, bool CursorVisible, bool BufferingLine, string? Notice, string? ErrorMessage,
@@ -144,7 +145,10 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     /// </summary>
     public void SetReady(bool ready) => Update(() => _ready = ready);
 
-    /// <summary>The first-run card is up (true) or closed: the cursor stays while it is up, for its buttons.</summary>
+    /// <summary>
+    /// The first-run card is open (true) or closed: it shows unless the error card does (<see cref="ScreenState.SetupCard"/>),
+    /// and the cursor stays while it is open, for its buttons.
+    /// </summary>
     public void SetSetupCardOpen(bool open) => Update(() => _setupCard = open);
 
     public void ShowNotice(string text) => ShowNotice(text, NoticeLife);
@@ -210,7 +214,7 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
         // the ready screen and the first-run card.
         bool cursor = _pointerActive || card != Card.None || _panelOpen || _overBar || _ready || _setupCard;
         return new ScreenState(card, card != Card.None, bar, cursor, _buffering && card == Card.None, _notice,
-            _retrying ? ReconnectingLine : _error, _retrying, _setupCard);
+            _retrying ? ReconnectingLine : _error, _retrying, SetupCard: _setupCard && card != Card.Error);
     }
 
     private void Update(Action apply)

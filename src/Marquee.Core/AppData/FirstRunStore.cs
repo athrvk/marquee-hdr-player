@@ -23,7 +23,8 @@ public sealed class FirstRunStore(string path, Action<string>? log = null)
         }
     }
 
-    public void Save(FirstRunState state)
+    /// <summary>Writes <paramref name="state"/>; false (and logged) when it could not be saved.</summary>
+    public bool Save(FirstRunState state)
     {
         var temp = path + ".tmp";
         try
@@ -32,19 +33,27 @@ public sealed class FirstRunStore(string path, Action<string>? log = null)
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             File.WriteAllText(temp, JsonSerializer.Serialize(state));
             File.Move(temp, path, overwrite: true);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
             log?.Invoke($"first-run: could not save state ({ex.GetType().Name})");
             try { File.Delete(temp); } catch (Exception) { }
+            return false;
         }
     }
 
-    /// <summary>The auto-HDR consent changed (the first-run card's toggle): saved at once, the dismissed version kept.</summary>
-    public void SetAutoHdr(bool on) => Save(Load() with { AutoHdr = on });
+    /// <summary>
+    /// The auto-HDR consent changed (the first-run card's toggle): saved at once, the dismissed version kept. False when it
+    /// could not be saved.
+    /// </summary>
+    public bool SetAutoHdr(bool on) => Save(Load() with { AutoHdr = on });
 
-    /// <summary>The first-run card's Done: dismissed for <paramref name="version"/>, the auto-HDR choice kept.</summary>
-    public void Dismiss(string version) => Save(Load() with { DismissedForVersion = version });
+    /// <summary>
+    /// The first-run card's Done: dismissed for <paramref name="version"/>, the auto-HDR choice kept. False when it could
+    /// not be saved.
+    /// </summary>
+    public bool Dismiss(string version) => Save(Load() with { DismissedForVersion = version });
 }
 
 /// <summary>When the first-run card is shown.</summary>

@@ -7,9 +7,10 @@ namespace Marquee.App;
 
 /// <summary>
 /// The ready screen (design M5 "Launched with no source"): Marquee launched with nothing to play (the Start menu, right after
-/// install). The window's black, with "Marquee" (56 px, Display, semi-bold) and one line, "Play something in Stremio and it
-/// opens here" (18 px, Text), at the card's top-left margin (72,64), and a small "Setup" link in the screen's
-/// <see cref="HoverStyle"/> that reopens the first-run card. The first-run card takes this place while it is up
+/// install). The window's black, and on the cards' grid (72,64) a calm block: the "Marquee" wordmark (56 px, Display,
+/// semi-bold, tracked in slightly as display type is), the one line, "Play something in Stremio and it opens here" (18 px,
+/// Text, softer), and after a pause a quiet "Setup" link (a settings glyph and the label, dimmer still) in the screen's
+/// <see cref="HoverStyle"/>, which reopens the first-run card. The first-run card takes this place while it is open
 /// (<see cref="Hide"/>, then <see cref="Show"/>). Only the text and the link take the pointer: a click anywhere else reaches
 /// the picture layer as before (a double-click still toggles full screen). UI thread only.
 /// </summary>
@@ -37,7 +38,9 @@ sealed class ReadyScreen
             FontFamily = new FontFamily(IntermissionCard.DisplayFont),
             FontSize = 56,
             FontWeight = FontWeights.SemiBold,
+            CharacterSpacing = -15, // display type, tracked in a touch
             Foreground = IntermissionCard.White,
+            Opacity = 0.96,
             // The Display face's side bearing at 56 px: pulled left so its stem lines up with the line and the link below.
             Margin = new Thickness(-3, 0, 0, 0),
         });
@@ -47,8 +50,8 @@ sealed class ReadyScreen
             FontFamily = new FontFamily(IntermissionCard.TextFont),
             FontSize = 18,
             Foreground = IntermissionCard.White,
-            Opacity = 0.8,
-            Margin = new Thickness(0, 6, 0, 0),
+            Opacity = 0.62,
+            Margin = new Thickness(0, 8, 0, 0),
         });
         _panel.Children.Add(SetupLink());
         Canvas.SetZIndex(_panel, ZIndex);
@@ -65,25 +68,38 @@ sealed class ReadyScreen
     public void Hide() => _panel.Visibility = Visibility.Collapsed;
 
     /// <summary>
-    /// A link, not a button: no outline, just the label (14 px semi-bold, the buttons' type) with the hover tint behind it.
-    /// Its padding is pulled back by a negative margin, so the label lines up with the text above.
+    /// A link, not a button: no outline, a settings glyph and the label (the buttons' 14 px semi-bold), dimmer than the line,
+    /// with the hover tint behind it. Its padding is pulled back by a negative margin, so the glyph lines up with the text above.
     /// </summary>
     Border SetupLink()
     {
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        content.Children.Add(new TextBlock
+        {
+            Text = "", // Segoe Fluent Icons: Settings
+            FontFamily = new FontFamily("Segoe Fluent Icons"),
+            FontSize = 13,
+            Foreground = IntermissionCard.White,
+            Opacity = 0.8, // under the hover style's 88%: quieter than the line
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = "Setup",
+            FontFamily = new FontFamily(IntermissionCard.TextFont),
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            CharacterSpacing = 20,
+            Foreground = IntermissionCard.White,
+            Opacity = 0.8,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
         var link = new Border
         {
-            Padding = new Thickness(10, 5, 10, 5),
-            Margin = new Thickness(-10, 22, 0, 0),
+            Padding = new Thickness(10, 6, 12, 6),
+            Margin = new Thickness(-10, 36, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Left,
-            Child = new TextBlock
-            {
-                Text = "Setup",
-                FontFamily = new FontFamily(IntermissionCard.TextFont),
-                FontSize = 14,
-                FontWeight = FontWeights.SemiBold,
-                CharacterSpacing = 20,
-                Foreground = IntermissionCard.White,
-            },
+            Child = content,
         };
         IntermissionCard.Clickable(link, () => SetupClicked?.Invoke());
         return link;
