@@ -255,8 +255,11 @@ sealed class ScreenView
             NoticeSpot.BelowBuffering => NoticeLine.TopBelowCard,
             NoticeSpot.BelowSetupCard => belowSetup,
             NoticeSpot.BelowSetupCardAndBuffering => belowSetup + (NoticeLine.TopBelowCard - _bufferingMargin.Top),
-            // The ready screen holds the cards' top (a drop's notice): below its block, as below the first-run card.
-            _ => ReadyBottom() is { } ready ? Math.Ceiling(ready + NoticeGap) : NoticeLine.Top,
+            // M6: a drop's notice can come while the error or Finished card, or the ready screen, holds the cards' top:
+            // below the card, as under the paused card; below the ready block, as below the first-run card.
+            _ => _cardKind is Card.Error or Card.Finished && _card is { } shown
+                ? Math.Max(NoticeLine.TopBelowCard, Math.Ceiling(shown.Bottom + NoticeGap))
+                : ReadyBottom() is { } ready ? Math.Ceiling(ready + NoticeGap) : NoticeLine.Top,
         };
     }
 

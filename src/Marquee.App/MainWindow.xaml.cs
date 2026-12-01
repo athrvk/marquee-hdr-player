@@ -173,7 +173,6 @@ public sealed partial class MainWindow : Window
         Root.AllowDrop = true;
         Root.DragEnter += OnDragEnter;
         Root.DragOver += OnDragOver;
-        Root.DragLeave += (_, _) => _dragAccepted = false;
         Root.Drop += OnDrop;
         // The player has the monitor's size; the window's size only changes how it is scaled (SizeVideoToMonitor, PlaceVideo).
         VideoHost.SizeChanged += (_, _) => PlaceVideo();
@@ -646,7 +645,9 @@ public sealed partial class MainWindow : Window
     /// </summary>
     async void OnDragEnter(object sender, DragEventArgs e)
     {
-        _dragAccepted = false;
+        // The answer is replaced only once worked out (DragEnter can come again as the pointer crosses the window's own
+        // elements; clearing it first would drop the copy cursor meanwhile). A stale "yes" can't open the wrong thing: the
+        // drop reads the items again.
         var deferral = e.GetDeferral();
         try
         {
