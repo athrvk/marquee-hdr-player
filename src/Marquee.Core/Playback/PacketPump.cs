@@ -73,8 +73,9 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// <para>
 /// Timestamp jumps: one corrupt packet far in the future (hours ahead, in a damaged file) would otherwise move the demux
 /// position there for good, so every other lane would look hours stale and be ended at the first pressure. So a packet more
-/// than <see cref="TimestampJumpCap"/> past both its lane's last timestamp and the demux position is delivered as usual but
-/// moves neither (logged once per lane per generation). A lane's first packet is never a jump.
+/// than <see cref="TimestampJumpCap"/> past both its lane's last timestamp and the demux position (for a lane's first packet
+/// since a seek, past the demux position) is delivered as usual but moves neither (logged once per lane per generation).
+/// Only the very first packet of a generation, with nothing to measure from, is never a jump.
 /// </para>
 /// <para>
 /// Soft budget: at high bitrates the budget can run out before the demux is 10 s past an ended track, and the pump
@@ -799,8 +800,9 @@ internal sealed class PacketPump : IDisposable
 
     /// <summary>
     /// Records a packet of a selected lane as soon as it is read, before its conversion (which may yield no samples):
-    /// the lane's last timestamp and the demux position. A bogus jump (more than <see cref="TimestampJumpCap"/> past both;
-    /// never a lane's first packet) records neither but is still delivered; the first per lane per generation is logged.
+    /// the lane's last timestamp and the demux position. A bogus jump (more than <see cref="TimestampJumpCap"/> past both,
+    /// or past the demux position for a lane with no packet yet; never the generation's first packet) records neither but
+    /// is still delivered; the first per lane per generation is logged.
     /// False when the packet is from before a seek (nothing is recorded) or the lane has been ended: the packet is
     /// dropped, and the first such drop per lane is logged.
     /// </summary>
@@ -812,8 +814,11 @@ internal sealed class PacketPump : IDisposable
         {
             if (generation != _generation) return false;
             _firstTimestamp ??= t;
-            bool jump = lane.LastTimestamp is { } laneLast && t - laneLast > TimestampJumpCap
-                && (_demuxPosition is not { } demux || t - demux > TimestampJumpCap);
+            // Measured from the lane's last timestamp (and then also past the demux position), else, for the lane's first
+            // packet in this generation, from the demux position; the generation's very first packet has no reference.
+            bool jump = lane.LastTimestamp is { } laneLast
+                ? t - laneLast > TimestampJumpCap && (_demuxPosition is not { } demux || t - demux > TimestampJumpCap)
+                : _demuxPosition is { } reference && t - reference > TimestampJumpCap;
             if (!jump && (_demuxPosition is not { } position || t > position)) _demuxPosition = t;
             if (lane.Ended)
             {
@@ -834,7 +839,8 @@ internal sealed class PacketPump : IDisposable
                 lane.JumpLogged = true;
                 jumpLog = string.Create(CultureInfo.InvariantCulture,
                     $"stream {lane.Stream.Index}: a packet at {t} jumps more than {TimestampJumpCap.TotalMinutes:0} min " +
-                    $"past its last one at {lane.LastTimestamp} (demux at {_demuxPosition}); delivered, but neither the " +
+                    $"past its last one at {(lane.LastTimestamp is { } l ? l.ToString() : "none")} (demux at {_demuxPosition}); " +
+                    $"delivered, but neither the " +
                     $"stream's last timestamp nor the demux position moves (further ones are not logged)");
             }
         }
