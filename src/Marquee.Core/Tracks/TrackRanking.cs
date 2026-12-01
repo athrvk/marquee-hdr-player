@@ -29,16 +29,17 @@ public static class TrackRanking
     /// </summary>
     public static SubtitleTrack? PickSubtitle(AudioTrack? chosenAudio, IReadOnlyList<SubtitleTrack> subs, string userLanguage)
     {
-        var mine = subs.Where(s => LanguageTag.Same(s.Language, userLanguage)).ToList();
+        // An untagged subtitle file counts as the user's language (ruling 4); an untagged embedded track stays neutral.
+        var mine = subs.Where(s => LanguageTag.Same(s.Language, userLanguage) || (s.IsFile && LanguageTag.Primary(s.Language) is null)).ToList();
         var audioIsOwn = chosenAudio is null
             || LanguageTag.Primary(chosenAudio.Language) is null
             || LanguageTag.Same(chosenAudio.Language, userLanguage);
 
         if (audioIsOwn)
-            return mine.Where(s => s.IsForced).OrderByDescending(s => s.IsDefault).ThenBy(s => s.StreamIndex).FirstOrDefault();
+            return mine.Where(s => s.IsForced).OrderBy(s => s.IsFile ? 1 : 0).ThenByDescending(s => s.IsDefault).ThenBy(s => s.StreamIndex).FirstOrDefault();
 
         return mine.Where(s => !s.IsForced)
-            .OrderBy(s => s.IsSdh ? 1 : 0).ThenByDescending(s => s.IsDefault).ThenBy(s => s.StreamIndex)
+            .OrderBy(s => s.IsSdh ? 1 : 0).ThenBy(s => s.IsFile ? 1 : 0).ThenByDescending(s => s.IsDefault).ThenBy(s => s.StreamIndex)
             .FirstOrDefault();
     }
 }

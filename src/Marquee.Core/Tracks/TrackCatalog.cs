@@ -8,7 +8,7 @@ public sealed record AudioTrack(
     bool IsAtmos, bool PlaysObjects, bool IsCommentary, bool IsDefault, long BitRate);
 
 public sealed record SubtitleTrack(
-    int StreamIndex, string? Language, string Label, bool IsForced, bool IsSdh, bool IsDefault);
+    int StreamIndex, string? Language, string Label, bool IsForced, bool IsSdh, bool IsDefault, bool IsFile = false);
 
 /// <summary>The selectable tracks of one file. Image (bitmap) subtitle tracks are only counted.</summary>
 public sealed record TrackCatalog(
@@ -73,6 +73,14 @@ public sealed record TrackCatalog(
         var subTracks = Disambiguate(subs, (t, l) => t with { Label = l }, t => t.Label);
         return new TrackCatalog(audioTracks, subTracks, images);
     }
+
+    /// <summary>A subtitle file next to the video as a track: stream index 1000 + <paramref name="ordinal"/>, never the default.</summary>
+    public static SubtitleTrack FileTrack(Marquee.Core.Subtitles.SidecarFile file, int ordinal) =>
+        new(1000 + ordinal, file.Language, file.Label, file.IsForced, file.IsSdh, false, true);
+
+    /// <summary>The same catalog with subtitle file tracks listed after the embedded ones.</summary>
+    public TrackCatalog WithFiles(IReadOnlyList<SubtitleTrack> files) =>
+        this with { Subtitles = [.. Subtitles, .. files] };
 
     private static string Channels(int ch) => ch switch { 6 => "5.1", 8 => "7.1", _ => $"{ch}.0" };
 
