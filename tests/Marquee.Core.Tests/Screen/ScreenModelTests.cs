@@ -109,6 +109,21 @@ public class ScreenModelTests
     }
 
     [Fact]
+    public void The_notice_still_shows_with_the_setup_card()
+    {
+        var (m, clock, _) = Create();
+        m.SetSetupCardOpen(true);
+        m.ShowNotice(Notices.Resumed(new TimeSpan(0, 42, 10), new TimeSpan(1, 50, 41)), Notices.ResumedLife);
+        Assert.True(m.State.SetupCard);
+        Assert.Equal("Resumed from 0:42:10 · Home to start over", m.State.Notice); // the view places it below the card
+        Assert.Equal(NoticeSpot.BelowSetupCard, NoticePlacement.For(m.State));
+        clock.Advance(Notices.ResumedLife - TimeSpan.FromTicks(1));
+        Assert.NotNull(m.State.Notice);
+        clock.Advance(TimeSpan.FromTicks(1));
+        Assert.Null(m.State.Notice);
+    }
+
+    [Fact]
     public void Paused_shows_the_paused_card_and_dims()
     {
         var (m, _, _) = Create();

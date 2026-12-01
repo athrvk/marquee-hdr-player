@@ -14,8 +14,8 @@ namespace Marquee.App;
 /// the bar (20), the card (30) and the first-run card (50, M5, with its own dim); the panel (100) is added after.
 /// <para>
 /// The first-run card shows when the model says so (<see cref="ScreenState.SetupCard"/>: open, and no error card). While it
-/// shows, the Finished or Paused card and the notice are not drawn (they share its corner), and the buffering line moves
-/// below it, so real starvation is still seen.
+/// shows, the Finished or Paused card is not drawn (it shares its corner), and the buffering line and the notice line move
+/// below it, so real starvation and a notice (the resume line, say) are still seen.
 /// </para>
 /// <para>
 /// <see cref="ScreenModel.Changed"/> arrives on any thread: a render is always queued to the UI thread and reads the state
@@ -58,7 +58,7 @@ sealed class ScreenView
     TitleInfo? _cardTitle;
     string? _cardError;
     bool _cardRetrying;
-    (string? Text, bool BelowCard) _shownNotice;
+    (string? Text, NoticeSpot Spot) _shownNotice;
     Windows.Foundation.Point? _lastPointer;
 
     /// <param name="times">The position to show (a pending seek's target) and the duration, or null before the media opens.</param>
@@ -94,6 +94,7 @@ sealed class ScreenView
         FirstRun.SizeChanged += () =>
         {
             if (_bufferingBelowSetup) PlaceBufferingLine(belowSetup: true);
+            _notice?.MoveTo(NoticeTop()); // a notice under the card follows its laid-out height
         };
         if (live)
         {
@@ -193,8 +194,8 @@ sealed class ScreenView
                 $"{(state.Notice is { } n ? $" notice=\"{n}\"" : "")}");
 
         // One card at a time (Error > the first-run card > Finished and Paused; the model hides the first-run card under an
-        // error). While it shows, the Finished or Paused card and the notice wait under it, undrawn; the model and the keys
-        // are unchanged. The buffering line still shows, below it.
+        // error). While it shows, the Finished or Paused card waits under it, undrawn; the model and the keys are unchanged.
+        // The buffering line and the notice line (not cards) still show, below it.
         FirstRun.SetShown(state.SetupCard);
         RenderCard(state.SetupCard ? state with { Card = Card.None } : state);
         PlaceBufferingLine(belowSetup: state.SetupCard && state.BufferingLine);
@@ -209,7 +210,8 @@ sealed class ScreenView
         }
         else _tick.Stop();
 
-        var notice = (Notice: state.SetupCard ? null : state.Notice, BelowCard: state.Card == Card.Paused || state.BufferingLine);
+        // The notice is not a card: with the first-run card up it shows below it (and below the buffering line there).
+        var notice = (Notice: state.Notice, Spot: NoticePlacement.For(state));
         if (notice != _shownNotice)
         {
             _shownNotice = notice;
@@ -235,14 +237,22 @@ sealed class ScreenView
 
     /// <summary>
     /// The notice's top: the cards' top alone; under the paused card, below its laid-out bottom (never above the old fixed
-    /// place); under the buffering line, its fixed place.
+    /// place); under the buffering line, its fixed place. With the first-run card up: below the card, as the buffering line
+    /// is (<see cref="PlaceBufferingLine"/>), and under the buffering line by the same step as in its own place when both show.
     /// </summary>
     double NoticeTop()
     {
-        if (!_shownNotice.BelowCard) return NoticeLine.Top;
-        return _cardKind == Card.Paused && _card is { } card
-            ? Math.Max(NoticeLine.TopBelowCard, Math.Ceiling(card.Bottom + NoticeGap))
-            : NoticeLine.TopBelowCard;
+        double belowSetup = Math.Ceiling(FirstRun.Bottom + NoticeGap);
+        return _shownNotice.Spot switch
+        {
+            NoticeSpot.BelowCard => _cardKind == Card.Paused && _card is { } card
+                ? Math.Max(NoticeLine.TopBelowCard, Math.Ceiling(card.Bottom + NoticeGap))
+                : NoticeLine.TopBelowCard,
+            NoticeSpot.BelowBuffering => NoticeLine.TopBelowCard,
+            NoticeSpot.BelowSetupCard => belowSetup,
+            NoticeSpot.BelowSetupCardAndBuffering => belowSetup + (NoticeLine.TopBelowCard - _bufferingMargin.Top),
+            _ => NoticeLine.Top,
+        };
     }
 
     void RenderCard(ScreenState state)

@@ -31,17 +31,28 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
         lock (_gate) _opened = clock.GetUtcNow();
     }
 
+    /// <summary>
+    /// The identity arrived after the open: from now on saves use <paramref name="key"/>. The stored point is read first,
+    /// before the key is published, so a save in between (a timer tick, a pause) can't overwrite it with the position near
+    /// 0 and make the policy refuse the jump. A start only within 30 s of <see cref="OnOpened"/>, once, and not after a
+    /// user seek.
+    /// </summary>
     public TimeSpan? OnLateIdentity(ResumeKey key)
     {
+        var start = ResumePolicy.StartFor(store.Get(key));
+        AfterLateRead?.Invoke();
         lock (_gate)
         {
             _key = key;
             if (_lateUsed || _userSeeked || _opened is not { } opened) return null;
             if (clock.GetUtcNow() - opened > LateIdentityWindow) return null;
             _lateUsed = true;
+            return start;
         }
-        return ResumePolicy.StartFor(store.Get(key));
     }
+
+    /// <summary>Test seam: runs in <see cref="OnLateIdentity"/> after the stored point is read, before the key is published.</summary>
+    internal Action? AfterLateRead { get; set; }
 
     public void OnResumed()
     {

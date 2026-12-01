@@ -111,6 +111,21 @@ public class ResumeTrackerTests : IDisposable
     }
 
     [Fact]
+    public void Late_identity_reads_the_stored_point_before_saves_can_use_the_key()
+    {
+        _store.Save(_key, new TimeSpan(0, 42, 10), new TimeSpan(1, 50, 41));
+        using var t = Tracker();
+        t.OnOpened();
+        t.OnPlaying(); // playing from 0, the identity still unknown
+        _playback = (S(25), new TimeSpan(1, 50, 41));
+        // A save (a timer tick or a pause) lands between the read and the key: it finds no key yet and writes nothing.
+        t.AfterLateRead = t.SaveNow;
+        _clock.Advance(S(25));
+        Assert.Equal(new TimeSpan(0, 42, 10), t.OnLateIdentity(_key));
+        Assert.Equal(new TimeSpan(0, 42, 10), _store.Get(_key)?.Position);
+    }
+
+    [Fact]
     public void Late_identity_after_30_s_does_not_jump()
     {
         _store.Save(_key, new TimeSpan(0, 42, 10), new TimeSpan(1, 50, 41));

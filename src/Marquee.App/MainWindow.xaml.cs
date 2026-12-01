@@ -83,6 +83,7 @@ public sealed partial class MainWindow : Window
     bool _resumeLandPending, _isPlaying;
     // Completed at the item's first MediaOpened: the late identity's 30 s count from it (ResumeTracker.OnOpened).
     readonly TaskCompletionSource _firstOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    int _openedOnce; // 1 once the first MediaOpened has told the tracker (Interlocked)
     // Counts the user's seeks (UI thread; read by the late-identity worker): one between the tracker's late answer and the
     // jump on the UI thread drops the jump.
     int _userSeeks;
@@ -1360,6 +1361,7 @@ public sealed partial class MainWindow : Window
     /// <summary>The late identity's jump (UI thread): only if the item is still the window's and nothing else started.</summary>
     void ApplyLateResume(MediaPipeline pipeline, TimeSpan start, int userSeeks)
     {
+        if (_closed) return;
         if (Volatile.Read(ref _userSeeks) != userSeeks)
         {
             AppLog.Info("resume: the late jump is dropped (a seek came first)");
@@ -1651,8 +1653,13 @@ public sealed partial class MainWindow : Window
             AppLog.Info($"MediaOpened natural={ps.NaturalVideoWidth}x{ps.NaturalVideoHeight} duration={ps.NaturalDuration} canSeek={ps.CanSeek}");
             var pipeline = _pipeline;
             pipeline?.PresentSubtitleTracks();
-            // The item's first opening: a late identity's 30 s count from here.
-            if (_firstOpened.TrySetResult()) _resume?.OnOpened();
+            // The item's first opening: a late identity's 30 s count from here. The tracker records it before the late-identity
+            // worker (which awaits _firstOpened) can run, or its answer would come before the opening and be lost.
+            if (Interlocked.Exchange(ref _openedOnce, 1) == 0)
+            {
+                _resume?.OnOpened();
+                _firstOpened.TrySetResult();
+            }
             // A Retry's or a resumed open's item: its start and Play, on the UI thread (it opened paused).
             if (_pendingStart is { } pending && ReferenceEquals(pending.Pipeline, pipeline))
                 DispatcherQueue.TryEnqueue(() => PlayPending(pending));
