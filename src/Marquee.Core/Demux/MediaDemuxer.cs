@@ -124,9 +124,16 @@ public sealed unsafe class MediaDemuxer : IDisposable
     /// assumes the source is at offset 0.
     /// </para>
     /// </summary>
-    public static MediaDemuxer Open(IByteSource source)
+    public static MediaDemuxer Open(IByteSource source) => Open(source, FormatWhitelist);
+
+    /// <summary>
+    /// <see cref="Open(IByteSource)"/> with another demuxer whitelist (FFmpeg's comma-separated input format names), e.g. the
+    /// subtitle-file reader's text formats. Only formats in it can open the source; the other safeguards are the same.
+    /// </summary>
+    internal static MediaDemuxer Open(IByteSource source, string formatWhitelist)
     {
         ArgumentNullException.ThrowIfNull(source);
+        ArgumentException.ThrowIfNullOrWhiteSpace(formatWhitelist);
         FFmpegRuntime.Initialize();
 
         var bridge = new AvioBridge(source);
@@ -146,7 +153,7 @@ public sealed unsafe class MediaDemuxer : IDisposable
             // avformat_free_context frees the whitelist strings.
             format->io_open = DenyIoOpen;
             format->protocol_whitelist = ffmpeg.av_strdup(NoProtocols);
-            format->format_whitelist = ffmpeg.av_strdup(FormatWhitelist);
+            format->format_whitelist = ffmpeg.av_strdup(formatWhitelist);
             if (format->protocol_whitelist == null || format->format_whitelist == null)
                 throw new OutOfMemoryException("av_strdup failed");
 

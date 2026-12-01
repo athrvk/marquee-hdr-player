@@ -585,25 +585,4 @@ public class MediaDemuxerTests
             inner.Dispose();
         }
     }
-
-    private sealed class MemoryByteSource(byte[] data) : IByteSource
-    {
-        private long _position;
-
-        public long Length => data.Length;
-        public bool CanSeek => true;
-        public long Position => _position;
-
-        public int Read(Span<byte> buffer)
-        {
-            int n = (int)Math.Min(buffer.Length, data.Length - _position);
-            data.AsSpan((int)_position, n).CopyTo(buffer);
-            _position += n;
-            return n;
-        }
-
-        public long Seek(long offset) => _position = Math.Clamp(offset, 0, data.Length);
-
-        public void Dispose() { }
-    }
 }
