@@ -14,7 +14,7 @@ properly, and it must **never freeze** on a stalled network.
 | `docs/design/playback-design.md` | **The design. It is the binding authority**, and it outranks plans |
 | `docs/design/` | Milestone designs that refine it (`m3-tracks-subtitles.md`, `m4-ui-states.md`, `m5-launch-identity.md`, with their owner rulings) and the M3 audio-switch spike notes (`m3-audio-switch-spike.md`) |
 | `docs/dolby-vision-and-atmos.md` | **The normative Dolby Vision and Atmos recipe** (codec string, RPU NAL type, Atmos routing). Follow it exactly |
-| `docs/acceptance/` | Owner check results per milestone (`m1-overlay-check.md`, `m2.md` … `m4.md`): DV, Atmos, overlays, auto-HDR, seek, stall |
+| `docs/acceptance/` | Owner check results per milestone (`m1-overlay-check.md`, `m2.md` … `m5.md`): DV, Atmos, overlays, auto-HDR, seek, stall |
 | `docs/research/` | The Atmos-on-Windows research report and the notes behind it (`notes/`) |
 | `docs/open-items.md` | Deferred items and known gaps from every milestone |
 | `src/Marquee.Core/` | The engine: `IO` (resilient HTTP, read-ahead), `Demux` (FFmpeg + AVIO), `Video` (DV recipe), `Audio` (routing, PCM fallback), `Playback` (pump, `MarqueeSource`, status, skip), `Tracks` (ranking, selection), `Subtitles`, `Screen` (screen and card models), `Display` (auto-HDR), `Native` (FFmpeg runtime), `AppData` (`AppPaths`, every path in one place; first-run state), `Identity` (title chain, release-name parsing, Cinemeta), `Resume` (store, policy, tracker), `Launch` (per-user `.m3u` registration behind `IRegistryWriter`, redirected arguments) |

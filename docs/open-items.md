@@ -8,8 +8,8 @@ item; the code names point into `src/` and `tests/`.
 M5 landed: titles on the cards, resume with Home to undo, per-user registration with the first-run card, single instance, and the
 release pipeline. Left over:
 
-- Owner acceptance of the first real release: a clean-account install (installer and zip), the setup card to its tick, Stremio's
-  Play opening Marquee, a second episode replacing the first, `--unregister` leaving no entries and HDR off (`docs/acceptance/`).
+- Not covered by the M5 acceptance (`docs/acceptance/m5.md`): two DV items handed over within about 2 s, uninstall while
+  playing (Marquee closes, HDR off, no entries left), and a clean-account install.
 - Single instance: elevated launch is untested. Windows can refuse to hand a launch from a normal-rights process to an elevated
   Marquee (or the other way round); check what the user sees.
 - Releases are unsigned (SmartScreen and Smart App Control warn). Options when the owner is ready: Certum's open-source certificate
@@ -17,9 +17,6 @@ release pipeline. Left over:
 - winget, once the first release is published (`wingetcreate new`, by the owner); the Microsoft Store and auto-update are later.
 - Local-file associations (`.mkv`, `.mp4`): one row each in `RegistrationEntries`.
 - TMDB is the fallback title source if Cinemeta (Stremio's undocumented metadata add-on, with no stated terms or rate limits) ever changes or throttles. TMDB is a documented API, but it needs an API key (one shipped in an open-source binary, or per-user keys) and an attribution line. Owner decision 2026-12-01: keep Cinemeta for M5.
-- Owner check for the held Play: on a cold stream that stalls, pause, then Play: the paused card goes and "Buffering…" shows after
-  1 s; a second press pauses; playback starts by itself when data arrives; at the 90 s give-up the error card shows. Repeat with
-  the keyboard's media play/pause key.
 - Media keys during a held Play: Windows reports a held Play as Paused, so the play/pause key arrives as Play, which Marquee treats
   as a toggle (it pauses the held Play). A dedicated Play key and the media flyout's Play button do the same. The full fix is to drive
   `SystemMediaTransportControls` from the play intent (CommandManager off, status Playing while a Play is held). The flyout's
@@ -30,6 +27,14 @@ release pipeline. Left over:
   handler, after the streams ended. There a Paused save or a timer tick before the freeze can already have stored Media
   Foundation's jump to the duration (the resume policy then refuses the point, so the next launch starts from 0), and the
   bar's times can read about 0 after its teardown seek.
+- Always-on rolling log: Stremio launches Marquee without `--log`, so a field report has no log. Keep the last few sessions,
+  size-capped, with stream URLs redacted.
+- Installer: the checkbox on the Inno Setup wizard's tasks page sits out of line with its label (owner screenshot).
+- Release workflow: pin the Inno Setup version on the runner (the version check only warns), and move `actions/checkout` and
+  `actions/setup-dotnet` off Node 20.
+- Two tests failed once each under heavy load, which breaks the spirit of the no-timing rule: `PacketPumpTests.End_of_media_parks_the_pump_and_a_later_seek_plays_on`
+  and `SeekTests.Commands_held_behind_a_stalled_start_apply_the_last_one_when_it_lands(pauseAgain: true)` (hung). Find the
+  real-time dependency in each.
 - Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
 
 ## Engine
