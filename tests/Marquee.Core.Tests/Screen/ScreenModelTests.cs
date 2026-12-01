@@ -331,6 +331,17 @@ public class ScreenModelTests
         Assert.Null(m.State.Notice);
     }
 
+    [Fact]
+    public void A_notice_with_its_own_life_stays_exactly_that_long()
+    {
+        var (m, c, _) = Create();
+        m.ShowNotice("Resumed", S(3));
+        c.Advance(S(2.9));
+        Assert.Equal("Resumed", m.State.Notice);
+        c.Advance(S(0.1));
+        Assert.Null(m.State.Notice);
+    }
+
     // ---- errors ----
 
     [Fact]

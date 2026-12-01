@@ -133,10 +133,12 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     public void SetPanelOpen(bool open) => Update(() => _panelOpen = open);
 
-    public void ShowNotice(string text) => Update(() =>
+    public void ShowNotice(string text) => ShowNotice(text, NoticeLife);
+
+    public void ShowNotice(string text, TimeSpan life) => Update(() =>
     {
         _notice = text;
-        Restart(ref _noticeTimer, ref _noticeEpoch, NoticeLife, OnNoticeElapsed);
+        Restart(ref _noticeTimer, ref _noticeEpoch, life, OnNoticeElapsed);
     });
 
     /// <summary>A single click. A double-click may still undo a toggle (see <see cref="DoubleTap"/>).</summary>

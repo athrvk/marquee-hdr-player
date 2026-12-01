@@ -9,6 +9,11 @@ public static class Notices
     public const string NoSubtitles = "No subtitles";
     public const string Muted = "Muted";
 
+    public static readonly TimeSpan ResumedLife = TimeSpan.FromSeconds(3);
+
+    public static string Resumed(TimeSpan position, TimeSpan duration) =>
+        $"Resumed from {CardModel.Elapsed(position, duration)} · Home to start over";
+
     public static string Audio(AudioTrack track, bool onlyTrack) =>
         "Audio · " + track.Label + (onlyTrack ? " (only track)" : "");
 

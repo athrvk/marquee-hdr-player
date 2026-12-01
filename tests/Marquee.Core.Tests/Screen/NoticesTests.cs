@@ -29,6 +29,14 @@ public class NoticesTests
         Assert.Equal("Muted", Notices.Muted);
     }
 
+    [Fact]
+    public void Resumed_names_the_position_in_the_totals_format()
+    {
+        Assert.Equal("Resumed from 0:42:10 · Home to start over", Notices.Resumed(new(0, 42, 10), new(1, 50, 41)));
+        Assert.Equal("Resumed from 12:05 · Home to start over", Notices.Resumed(new(0, 12, 5), new(0, 45, 0)));
+        Assert.Equal(TimeSpan.FromSeconds(3), Notices.ResumedLife);
+    }
+
     [Theory]
     [InlineData(0.6, "Volume 60%")]
     [InlineData(0.025, "Volume 3%")]
