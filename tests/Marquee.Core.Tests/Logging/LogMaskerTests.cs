@@ -61,6 +61,38 @@ public class LogMaskerTests
     }
 
     [Fact]
+    public void An_unquoted_path_with_spaces_keeps_only_its_file_name()
+    {
+        Assert.Equal("opening …\\file.mkv at 0 s",
+            LogMasker.Mask("opening " + FakeDrivePath("My Media\\Show\\file.mkv") + " at 0 s", Profile));
+        Assert.Equal("opening …\\x.mkv",
+            LogMasker.Mask("opening " + FakeDrivePath("Jane Doe\\Videos\\x.mkv"), Profile));
+    }
+
+    [Fact]
+    public void A_path_that_only_starts_like_the_profile_is_not_a_tilde()
+    {
+        var other = Profile + "x\\Videos\\y.mkv";
+        Assert.Equal("opening …\\y.mkv", LogMasker.Mask("opening " + other, Profile));
+    }
+
+    [Fact]
+    public void A_url_ending_in_punctuation_still_loses_its_id()
+    {
+        var id = new string('a', 40);
+        Assert.Equal("see http://127.0.0.1:11470/<id>, then", LogMasker.Mask($"see http://127.0.0.1:11470/{id}, then", Profile));
+        Assert.Equal("(http://127.0.0.1:11470/<id>/0)", LogMasker.Mask($"(http://127.0.0.1:11470/{id}/0)", Profile));
+        Assert.Equal("http://127.0.0.1:11470/<id>.", LogMasker.Mask($"http://127.0.0.1:11470/{id}.", Profile));
+    }
+
+    [Fact]
+    public void An_id_inside_a_segment_is_masked()
+    {
+        var id = new string('c', 40);
+        Assert.Equal("http://127.0.0.1:11470/<id>.json", LogMasker.Mask($"http://127.0.0.1:11470/{id}.json", Profile));
+    }
+
+    [Fact]
     public void A_display_path_keeps_its_first_segment()
     {
         Assert.Equal("monitor DISPLAY#TSTx#…", LogMasker.Mask("monitor DISPLAY#TSTx#4&1a2b&0&UID1#{guid}", Profile));

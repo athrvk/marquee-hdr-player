@@ -13,15 +13,18 @@ public static partial class LogMasker
     [GeneratedRegex(@"https?://[^\s'""<>]+", RegexOptions.IgnoreCase)]
     private static partial Regex UrlRegex();
 
-    [GeneratedRegex(@"^(?:[0-9a-fA-F]{16,}|[A-Za-z0-9_-]{24,})$")]
+    // A run of >= 16 hex or >= 24 base64url characters, bounded by anything outside [A-Za-z0-9_-] (so "<hash>.json" is masked).
+    [GeneratedRegex(@"(?<![A-Za-z0-9_-])(?:[0-9a-fA-F]{16,}|[A-Za-z0-9_-]{24,})(?![A-Za-z0-9_-])")]
     private static partial Regex IdSegmentRegex();
 
     [GeneratedRegex(@"DISPLAY#([^#\s'""]+)#[^\s'""]*")]
     private static partial Regex DisplayRegex();
 
     // Rooted local path: drive-rooted (<letter>:\...) or UNC (\\server\...). If the path follows a quote character it
-    // runs to the matching quote (or end of line); otherwise it runs to the next whitespace, minus trailing punctuation.
-    [GeneratedRegex(@"(?<=(?<q>['""]))(?<quoted>(?:[A-Za-z]:\\|\\\\)[^\r\n]*?)(?=\k<q>)|(?<![\w\\])(?<bare>(?:[A-Za-z]:\\|\\\\)\S*)")]
+    // runs to the matching quote (or end of line). An unquoted path (it may contain spaces) runs greedily to the LAST
+    // backslash on the line without crossing a quote, then its file name runs to the next whitespace, minus trailing
+    // punctuation. Text between two unquoted paths on one line is over-masked, which errs on the safe side.
+    [GeneratedRegex(@"(?<=(?<q>['""]))(?<quoted>(?:[A-Za-z]:\\|\\\\)[^\r\n]*?)(?=\k<q>)|(?<![\w\\])(?<bare>(?:[A-Za-z]:\\|\\\\)(?:[^\r\n'""]*\\)?\S*)")]
     private static partial Regex LocalPathRegex();
 
     public static string Mask(string line, string? userProfile)
@@ -37,12 +40,14 @@ public static partial class LogMasker
 
     private static string MaskUrl(string url)
     {
-        var tail = "";
+        var trimmed = url.TrimEnd('.', ',', ';', ':', ')', ']', '!');
+        var tail = url[trimmed.Length..];
+        url = trimmed;
         var q = url.IndexOf('?');
         if (q >= 0)
         {
             url = url[..q];
-            tail = "?" + Ellipsis;
+            tail = "?" + Ellipsis + tail;
         }
 
         var schemeEnd = url.IndexOf("://", StringComparison.Ordinal) + 3;
@@ -51,7 +56,7 @@ public static partial class LogMasker
 
         var segments = url[(pathStart + 1)..].Split('/');
         for (int i = 0; i < segments.Length; i++)
-            if (IdSegmentRegex().IsMatch(segments[i])) segments[i] = "<id>";
+            segments[i] = IdSegmentRegex().Replace(segments[i], "<id>");
         return url[..(pathStart + 1)] + string.Join('/', segments) + tail;
     }
 
