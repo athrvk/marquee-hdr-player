@@ -1263,7 +1263,8 @@ public sealed partial class MainWindow : Window
     {
         var launch = _launch!;
         int ticket = _tickets.Begin();
-        AppLog.Info($"opening (overlayCheck={launch.OverlayCheck} volumeCheck={launch.VolumeCheck})");
+        // The source as given, quoted so a path with spaces is masked whole (a query, ids, the profile folder, other folders).
+        AppLog.Info($"opening \"{launch.Source}\" (overlayCheck={launch.OverlayCheck} volumeCheck={launch.VolumeCheck})");
         _opening = true;
         try { await OpenAsync(launch, ticket, TimeSpan.Zero, carry: null); }
         finally
@@ -1776,8 +1777,10 @@ public sealed partial class MainWindow : Window
         // Every handler first checks that its pipeline is still the window's: an event raised just before a Retry swapped
         // the pipeline must not reach the new one's status, skips or router.
         bool Current() => IsCurrent(pipeline);
+        // The Core's lines, split into normal and detailed (per sample request, repeated stalls) per pipeline.
+        var coreLines = new AppLog.CoreLines();
         pipeline.Subscribe(new SourceHandlers(
-            Log: msg => AppLog.Info($"core: {msg}"),
+            Log: coreLines.Log,
             SourceStateChanged: state =>
             {
                 if (!Current()) return;

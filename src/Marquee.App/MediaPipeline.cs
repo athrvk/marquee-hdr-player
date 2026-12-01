@@ -262,7 +262,7 @@ sealed class MediaPipeline : IDisposable
     {
         if (CueRouter.ClampToOrigin(raw) is not { } cue)
         {
-            LogLater($"subtitle cue dropped: stream {raw.StreamIndex} ended before the start ({raw.Start.TotalSeconds:0.###} s +{raw.Duration.TotalSeconds:0.###} s)");
+            DetailLater($"subtitle cue dropped: stream {raw.StreamIndex} ended before the start ({raw.Start.TotalSeconds:0.###} s +{raw.Duration.TotalSeconds:0.###} s)");
             return;
         }
         if (!tracks.TryGetValue(cue.StreamIndex, out var track)) return;
@@ -272,7 +272,7 @@ sealed class MediaPipeline : IDisposable
             var timed = new TimedTextCue { Id = id, StartTime = cue.Start, Duration = cue.Duration };
             foreach (var line in cue.Text.Split('\n')) timed.Lines.Add(new TimedTextLine { Text = line });
             track.AddCue(timed);
-            LogLater($"subtitle cue added: {id} ({cue.Start.TotalSeconds:0.###} s +{cue.Duration.TotalSeconds:0.###} s)");
+            DetailLater($"subtitle cue added: {id} ({cue.Start.TotalSeconds:0.###} s +{cue.Duration.TotalSeconds:0.###} s)");
         }
         catch (Exception ex)
         {
@@ -289,7 +289,7 @@ sealed class MediaPipeline : IDisposable
         {
             if (!_isCurrent(this)) return;
             Router.Enter(stream, id, text, replacedByNext: id.EndsWith(OpenEndedMark, StringComparison.Ordinal));
-            AppLog.Info($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
+            AppLog.Detail($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
         });
     }
 
@@ -300,7 +300,7 @@ sealed class MediaPipeline : IDisposable
         {
             if (!_isCurrent(this)) return;
             Router.Exit(stream, id);
-            AppLog.Info($"subtitle cue exited: {id}");
+            AppLog.Detail($"subtitle cue exited: {id}");
         });
     }
 
@@ -309,6 +309,15 @@ sealed class MediaPipeline : IDisposable
     {
         var at = DateTime.Now;
         try { _ui.TryEnqueue(() => AppLog.Info($"{message} (at {at:HH:mm:ss.fff})")); }
+        catch { /* diagnostics only */ }
+    }
+
+    /// <summary>A per-cue line, as <see cref="LogLater"/> but detailed (<c>--log</c> only): nothing is queued without it.</summary>
+    void DetailLater(string message)
+    {
+        if (!AppLog.Detailed) return;
+        var at = DateTime.Now;
+        try { _ui.TryEnqueue(() => AppLog.Detail($"{message} (at {at:HH:mm:ss.fff})")); }
         catch { /* diagnostics only */ }
     }
 

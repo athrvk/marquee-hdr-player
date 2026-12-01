@@ -4,6 +4,7 @@ using Marquee.Core.AppData;
 using Marquee.Core.Display;
 using Marquee.Core.Identity;
 using Marquee.Core.Launch;
+using Marquee.Core.Logging;
 using Marquee.Core.Resume;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -24,9 +25,12 @@ static class Program
     static readonly string InstanceKey = "Marquee-Dev";
     /// <summary>Debug builds never write the per-user registration on launch.</summary>
     static readonly bool AutoRegister = false;
+    /// <summary>Session logs are <c>marquee-dev_…</c>, rotated apart from the installed player's.</summary>
+    static readonly bool Dev = true;
 #else
     static readonly string InstanceKey = "Marquee";
     static readonly bool AutoRegister = true;
+    static readonly bool Dev = false;
 #endif
 
     /// <summary>How long a later launch waits for the running Marquee to take its activation before giving up.</summary>
@@ -53,7 +57,7 @@ static class Program
         }
         var flags = launch is not null ? Flags.From(launch) : Flags.Scan(args);
 
-        AppLog.Init(paths.Logs, flags.Log);
+        // Kept in memory until this process knows it plays (then written first), or dropped (see AppLog).
         var version = AssemblyVersion();
         AppLog.Info($"marquee {version}, args: {args.Length} argument(s)");
         if (error is not null) AppLog.Error($"launch args: {error}");
@@ -72,8 +76,14 @@ static class Program
             // Read on first use (on a worker, when an item opens), never at startup.
             new ResumeStore(paths.ResumeStore, TimeProvider.System, AppLog.Info));
 
-        // Run and exit: no XAML, no window, never redirected.
-        if (flags.Register || flags.Unregister) return RunRegistrationMode(flags, services, exePath);
+        // Run and exit: no XAML, no window, never redirected. No log file unless --log.
+        if (flags.Register || flags.Unregister)
+        {
+            if (flags.Log) AppLog.Init(paths.Logs, detailed: true, Dev);
+            else AppLog.Discard();
+            try { return RunRegistrationMode(flags, services, exePath); }
+            finally { AppLog.Close(); }
+        }
 
         if (flags.CheckMode)
         {
@@ -82,16 +92,30 @@ static class Program
         else
         {
             if (AutoRegister) EnsureRegistered(services.Registration, exePath);
-            if (TryRedirect() is { } exitCode) return exitCode;
+            if (TryRedirect(paths, flags) is { } exitCode)
+            {
+                AppLog.Close();
+                return exitCode;
+            }
         }
 
-        Application.Start(p =>
+        // This process plays: it keeps the newest session files and writes its own (detailed with --log).
+        LogRotation.Prune(paths.Logs, Dev, log: AppLog.Warn);
+        AppLog.Init(paths.Logs, detailed: flags.Log, Dev);
+        try
         {
-            // Every await in the window resumes on the UI thread.
-            var context = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
-            SynchronizationContext.SetSynchronizationContext(context);
-            _ = new App(launch, error, services);
-        });
+            Application.Start(p =>
+            {
+                // Every await in the window resumes on the UI thread.
+                var context = new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread());
+                SynchronizationContext.SetSynchronizationContext(context);
+                _ = new App(launch, error, services);
+            });
+        }
+        finally
+        {
+            AppLog.Close(); // after the window's teardown lines
+        }
         return 0;
     }
 
@@ -150,9 +174,10 @@ static class Program
 
     /// <summary>
     /// Single instance: null when this process owns the key (it runs the app); otherwise the exit code after handing
-    /// this launch's activation to the running Marquee. A failure to take the key runs this launch on its own.
+    /// this launch's activation to the running Marquee. A failure to take the key runs this launch on its own. A launch
+    /// that redirects writes no log (the running Marquee logs the activation) unless <c>--log</c>, which gives it its own file.
     /// </summary>
-    static int? TryRedirect()
+    static int? TryRedirect(AppPaths paths, Flags flags)
     {
         AppInstance owner;
         try
@@ -170,6 +195,8 @@ static class Program
             AppLog.Error($"single instance: the key could not be taken, running on its own: {ex.GetType().Name}: {ex.Message}");
             return null;
         }
+        if (flags.Log) AppLog.Init(paths.Logs, detailed: true, Dev);
+        else AppLog.Discard();
         return Redirect(owner);
     }
 
