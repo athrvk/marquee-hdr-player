@@ -85,7 +85,8 @@ jobs:
 
       - name: Sign (empty for now)
         shell: pwsh
-        run: Write-Host 'Unsigned: signing is not set up yet (owner ruling 3)'
+        run: |
+          Write-Host 'Unsigned: signing is not set up yet (owner ruling 3)'
 
       - name: SHA256SUMS
         shell: pwsh
