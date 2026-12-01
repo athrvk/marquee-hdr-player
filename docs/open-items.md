@@ -10,6 +10,7 @@ item; the code names point into `src/` and `tests/`.
 - Register Marquee as an `.m3u` app, with a first-run card that explains the two one-time setup steps.
 - Single instance: a new launch replaces what's playing, and disposes the old `MediaSource` when it replaces the item.
 - A one-time hint when Dolby's "Dolby Digital Plus decoder for PC OEMs" package is missing.
+- TMDB is the fallback title source if Cinemeta (Stremio's undocumented metadata add-on, with no stated terms or rate limits) ever changes or throttles. TMDB is a documented API, but it needs an API key (one shipped in an open-source binary, or per-user keys) and an attribution line. Owner decision 2026-12-01: keep Cinemeta for M5.
 - Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
 
 ## Engine
