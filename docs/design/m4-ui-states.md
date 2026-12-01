@@ -165,6 +165,9 @@ a click outside it, as in M3.
   - With `SkipCoalescer`: a scrub is an absolute target. It replaces any queued skip, and during an audio switch it queues like ←/→.
 - While a seek is pending, the line shows the target position; the "Buffering…" line follows its usual 1 s starvation rule.
 - Paused beats buffering, as today (AGENTS.md: buffering shows only "while not paused").
+- **A held Play is not a pause** (M5 acceptance fix, 2026-12-01). Media Foundation holds a Play while a start waits on the network
+  and keeps reporting Paused. After Play the paused card goes and the buffering line follows its 1 s rule; a second press pauses;
+  the start landing plays by itself. See `PlayIntent` and architecture.md "The 1 s buffering rule".
 
 ### Paused (intermission card)
 - The 45% dim layer plus the card at top-left, as approved in the M1 overlay check, now reading "PAUSED" and the chips. The times live

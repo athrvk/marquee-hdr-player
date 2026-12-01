@@ -1,3 +1,4 @@
+using Marquee.Core.Playback;
 using Marquee.Core.Screen;
 using Microsoft.Extensions.Time.Testing;
 
@@ -256,6 +257,109 @@ public class ScreenModelTests
         Assert.False(m.State.BufferingLine);
         m.ClearError();
         m.SetBufferingLine(false);
+        Assert.False(m.State.BufferingLine);
+    }
+
+    // ---- a play the player holds (its start is waiting on the network) ----
+
+    [Fact]
+    public void The_toggle_pauses_a_running_player_and_plays_a_paused_one()
+    {
+        var (m, _, _) = Create();
+        Assert.Equal(PlayToggle.Pause, m.TogglePlay(playerRunning: true));
+        m.SetPaused(true);
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false));
+    }
+
+    [Fact]
+    public void A_play_the_player_holds_drops_the_paused_card_and_lets_the_buffering_line_show()
+    {
+        // The owner's stall: Media Foundation keeps reporting Paused after Play while a start of its own waits on the
+        // stalled network. The screen follows the user's Play: no paused card, no dim, and the buffering line may show.
+        var (m, _, _) = Create();
+        m.TogglePlay(playerRunning: true);
+        m.SetPaused(true);
+        m.SetBufferingLine(true); // starved, but paused: PlaybackStatus keeps it off; here the model's own rule is tested
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.False(m.State.BufferingLine);
+
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false));
+        Assert.Equal(Card.None, m.State.Card); // the player still reports Paused
+        Assert.False(m.State.Dim);
+        Assert.True(m.State.BufferingLine);
+    }
+
+    [Fact]
+    public void A_second_toggle_while_the_play_is_held_pauses_again()
+    {
+        var (m, _, _) = Create();
+        m.TogglePlay(playerRunning: true);
+        m.SetPaused(true);
+        m.TogglePlay(playerRunning: false); // held: the player still reports Paused
+        Assert.Equal(PlayToggle.Pause, m.TogglePlay(playerRunning: false));
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false));
+        Assert.Equal(Card.None, m.State.Card);
+    }
+
+    [Fact]
+    public void A_held_play_shows_no_card_through_the_landing_and_ends_at_playing()
+    {
+        // When the start lands, Media Foundation reports Buffering, Paused, then Playing: the passing Paused is no pause.
+        var (m, _, seen) = Create();
+        m.TogglePlay(playerRunning: true);
+        m.SetPaused(true);
+        m.TogglePlay(playerRunning: false);
+        seen.Clear();
+        m.SetPaused(false);
+        m.SetPaused(true);
+        m.SetPaused(false);
+        m.OnPlaying();
+        Assert.DoesNotContain(seen, s => s.Card != Card.None || s.Dim);
+        m.SetPaused(true); // a later Paused (Windows' media keys, say) is a pause again
+        Assert.Equal(Card.Paused, m.State.Card);
+    }
+
+    [Fact]
+    public void A_play_the_app_asks_for_counts_like_the_users()
+    {
+        // A Retry's or a resumed open's start: the app's own Play after a seek, held while the seek waits on the network.
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        Assert.Equal(Card.Paused, m.State.Card);
+        m.PlayRequested();
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.Equal(PlayToggle.Pause, m.TogglePlay(playerRunning: false));
+    }
+
+    [Fact]
+    public void Reopening_and_the_end_drop_a_held_play()
+    {
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        m.PlayRequested();
+        m.OnEnded();
+        Assert.Equal(Card.Finished, m.State.Card);
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false)); // the held play went with the end
+        m.Reopening();
+        m.OnPlaying();
+        m.SetPaused(true);
+        Assert.Equal(Card.Paused, m.State.Card);
+        m.PlayRequested();
+        m.Reopening(); // a Retry: the new item's opening rule, with no held play from the old one
+        Assert.Equal(PlayToggle.Play, m.TogglePlay(playerRunning: false));
+    }
+
+    [Fact]
+    public void The_error_card_wins_over_a_held_play()
+    {
+        var (m, _, _) = Create();
+        m.SetPaused(true);
+        m.TogglePlay(playerRunning: false);
+        m.SetBufferingLine(true);
+        m.OnSourceError("Stream stopped responding");
+        Assert.Equal(Card.Error, m.State.Card);
         Assert.False(m.State.BufferingLine);
     }
 

@@ -353,6 +353,42 @@ public class SeekTests
     }
 
     [FfmpegFact]
+    public async Task A_play_held_behind_a_stalled_start_is_applied_when_the_start_lands()
+    {
+        // The M5 acceptance stall: a start (Media Foundation's own re-seek) sat behind a stalled stream, the user paused,
+        // then pressed Play, and the player kept reporting Paused. The Play is held, not dropped: once the start lands,
+        // playback runs with no second Play. So the app re-issues nothing (a re-issue would also override a pause pressed
+        // meanwhile); the screen follows the user's Play while the player holds it (PlayIntent). Causal: the stall holds
+        // until the test releases it, and Play is called exactly once after the pause.
+        foreach (var env in new[] { await PlaybackEnvironment.DetectAsync(), new PlaybackEnvironment(false, false) })
+        {
+            var file = new StallableSource(SyntheticClips.HevcEac3LongMkv());
+            using var source = GuardedOpen.Open(file, env);
+            using var session = new Session(source);
+            await session.PlayAsync();
+            await session.PlayingOnAsync($"playback under way ({env})");
+
+            file.Stall();
+            int interrupts = file.Interrupts;
+            session.PlaybackSession.Position = TimeSpan.FromSeconds(20);
+            await session.UntilAsync(() => file.HoldsTheSeek(interrupts), $"the start held at the stalled source ({env})");
+            await session.PauseAsync();
+            int landings = session.Landings.Count;
+            session.Play(); // held: its start can't land while the stall holds
+            Assert.Equal(landings, session.Landings.Count);
+
+            file.Release();
+            await session.UntilAsync(() => session.Landings.Count > landings, $"the held start landing ({env})");
+            int frames = session.Frames;
+            await session.UntilAsync(
+                () => session.PlaybackSession.PlaybackState == MediaPlaybackState.Playing && session.Frames >= frames + 10,
+                $"playback running after the landing, with no second Play ({env})");
+            Assert.True(session.Position >= TimeSpan.FromSeconds(20) - Gop, $"({env}) {session}");
+            Assert.True(session.Failure is null, $"({env}) {session}");
+        }
+    }
+
+    [FfmpegFact]
     public async Task Audio_only_seek_lands_within_1s()
     {
         // Both routes: compressed to Windows (when the Dolby decoder is present) and decoded to PCM by FFmpeg.

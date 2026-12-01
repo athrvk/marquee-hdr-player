@@ -259,6 +259,28 @@ The "Buffering…" line (`PlaybackStatus`) shows after **1 s of real starvation*
 waiting on the pump (or Media Foundation reporting buffering), while not paused. **Network retries alone never show it**: the
 read-ahead keeps the picture going through an outage. A failed source ends starvation and shows the error card instead.
 
+**A held Play is not a pause** (`PlayIntent`, kept by both `PlaybackStatus` and `ScreenModel`). Media Foundation holds a Play while
+a start is open (a seek's Starting deferral waiting on the network; Media Foundation re-seeks on its own, too) and keeps reporting
+Paused. It applies the last Play or Pause once the start lands (Buffering, Paused, then Playing). So a Play asked for, by the
+user's toggle or the app's own start (first open, Retry, resume, Watch again), counts as playing until the player reports Playing:
+no paused card, the 1 s rule counts, and the next toggle pauses. The app never re-issues Play.
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant S as Screen (PlayIntent)
+  participant MF as Media Foundation
+  participant M as MarqueeSource
+  MF->>M: Starting(position): a re-seek; the pump waits on the stalled network
+  U->>MF: Pause
+  MF-->>S: Paused → paused card
+  U->>S: Play (pending)
+  S-->>U: no card; "Buffering…" after 1 s
+  U->>MF: Play (held: the start is open)
+  M-->>MF: data arrives, the start lands
+  MF-->>S: Buffering, Paused, Playing (the pending Play ends here)
+```
+
 All of these clocks (stall timeout, backoff, give-up, the 1 s rule) take an injected `TimeProvider`.
 
 ## 6. Seeking

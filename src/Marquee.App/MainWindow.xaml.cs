@@ -552,31 +552,49 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Pause while Playing, Buffering or Opening, otherwise play (Paused, None, after the end). It is the same <c>Play()</c>
-    /// Windows' media controls end in, so a paused audio pick applies on it. A no-op before the media has opened.
+    /// Pause while Playing, Buffering or Opening, or while a Play is still held (the player reports Paused until a start
+    /// waiting on the network lands: <see cref="PlayIntent"/>); otherwise play (Paused, None, after the end). The model
+    /// decides and records the choice first, so the screen follows the user's Play (the buffering line, no paused card)
+    /// even while the player still reports Paused. It is the same <c>Play()</c> Windows' media controls end in, so a
+    /// paused audio pick applies on it. A no-op before the media has opened.
     /// </summary>
     void TogglePlay(string why)
     {
         if (!PlaybackReady) return;
         try
         {
-            switch (_player.PlaybackSession.PlaybackState)
+            var state = _player.PlaybackSession.PlaybackState;
+            bool running = state is MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening;
+            // First: a pause during the opening shows the paused card too, and a Play counts before the player reports it.
+            if (_screen.TogglePlay(running) == PlayToggle.Pause)
             {
-                case MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening:
-                    AppLog.Info($"{why} -> pause");
-                    _screen.UserPaused(); // first: a pause during the opening shows the paused card too
-                    _player.Pause();
-                    break;
-                default:
-                    AppLog.Info($"{why} -> play");
-                    _player.Play();
-                    break;
+                _status.OnPauseRequested();
+                AppLog.Info($"{why} -> pause{(running ? "" : $" (the player reports {state}: its start had not landed, the play was held)")}");
+                _player.Pause();
+            }
+            else
+            {
+                _status.OnPlayRequested();
+                AppLog.Info($"{why} -> play");
+                _player.Play();
             }
         }
         catch (Exception ex)
         {
             AppLog.Warn($"{why}: pause/play failed: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// The app's own Play (the first open, a Retry's or a resumed open's start, Watch again): recorded first, so while the
+    /// player holds it behind a start waiting on the network, the screen shows the wait rather than a paused card or
+    /// nothing, and a toggle pauses.
+    /// </summary>
+    void RequestPlay()
+    {
+        _screen.PlayRequested();
+        _status.OnPlayRequested();
+        _player.Play();
     }
 
     /// <summary>
@@ -682,7 +700,7 @@ public sealed partial class MainWindow : Window
         AppLog.Info($"watch again ({why})");
         UserSeek();
         SeekTo(TimeSpan.Zero, "watch again");
-        try { _player.Play(); }
+        try { RequestPlay(); }
         catch (Exception ex) { AppLog.Warn($"watch again: play failed: {ex.Message}"); }
     }
 
@@ -1317,7 +1335,7 @@ public sealed partial class MainWindow : Window
             // From 0, with no start seek: nothing to wait for. (A Retry after a failed first open is this open; its start must
             // not stay pending, or a later failure would record it instead of where playback was.)
             _retryPoint.StartLanded();
-            _player.Play();
+            RequestPlay();
             if (launch.OverlayCheck)
             {
                 _overlayCheck = new OverlayCheck(this, Root, _player, DispatcherQueue, _subtitleOverlay);
@@ -1446,7 +1464,7 @@ public sealed partial class MainWindow : Window
                 ResumeLanded(); // nor for the tracker: playback is where it says
                 AppLog.Info($"{what}: opened, starting from the beginning{(pending.Start > TimeSpan.Zero ? " (the source can't seek)" : "")}");
             }
-            _player.Play();
+            RequestPlay();
         }
         catch (Exception ex)
         {
@@ -1924,9 +1942,11 @@ public sealed partial class MainWindow : Window
         session.PlaybackStateChanged += (s, _) =>
         {
             AppLog.Info($"state={s.PlaybackState} pos={s.Position:hh\\:mm\\:ss\\.f}");
+            // Both tell a held Play (the player reports Paused until a start waiting on the network lands; Playing ends
+            // it) from a pause. The model also tells the opening's own Paused (before the first Playing) from the user's.
             _status.OnPaused(s.PlaybackState == MediaPlaybackState.Paused);
-            // The model tells the opening's own Paused (before the first Playing) from the user's pause (UserPaused).
             _screen.SetPaused(s.PlaybackState == MediaPlaybackState.Paused);
+            if (s.PlaybackState == MediaPlaybackState.Playing) _status.OnPlaying();
             // Resume (on this Media Foundation thread, never the UI's): Playing starts the 30 s saves, once a resume seek has
             // landed; a pause saves now (nothing before playback has started: the tracker ignores it).
             ResumePlayingChanged(s.PlaybackState == MediaPlaybackState.Playing);

@@ -1,3 +1,5 @@
+using Marquee.Core.Playback;
+
 namespace Marquee.Core.Screen;
 
 public enum Card { None, Paused, Finished, Error }
@@ -39,7 +41,8 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     public const string ReconnectingLine = "Reconnecting…";
 
     private readonly object _gate = new();
-    private bool _paused, _started, _userPaused, _buffering, _ended;
+    private bool _started, _userPaused, _buffering, _ended;
+    private PlayIntent _intent; // paused: the player reports Paused and no Play is pending
     private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying, _ready, _setupCard;
     private string? _notice, _error, _pendingPlayerError;
     private ITimer? _idleTimer, _noticeTimer, _errorTimer;
@@ -51,26 +54,64 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     /// <summary>
     /// The player reports Paused (true) or any other state (false). Opening passes through Paused before the first Playing:
-    /// until <see cref="OnPlaying"/> or <see cref="UserPaused"/>, that is not shown as a pause.
+    /// until <see cref="OnPlaying"/> or <see cref="UserPaused"/>, that is not shown as a pause. Nor is it while a Play is
+    /// pending (<see cref="PlayIntent"/>): the player holds a Play behind a start waiting on the network.
     /// </summary>
-    public void SetPaused(bool paused) => Update(() => _paused = paused);
+    public void SetPaused(bool paused) => Update(() => _intent.OnPlayerPaused(paused));
 
     public void SetBufferingLine(bool show) => Update(() => _buffering = show);
 
-    public void OnEnded() => Update(() => _ended = true);
+    /// <summary>The media ended: the Finished card, and a pending Play goes with the item.</summary>
+    public void OnEnded() => Update(() =>
+    {
+        _ended = true;
+        _intent.Clear();
+    });
 
-    /// <summary>Playback is Playing: the opening is over (a Paused from now on is a pause), and Watch again's card clears.</summary>
+    /// <summary>
+    /// Playback is Playing: the opening is over (a Paused from now on is a pause), Watch again's card clears, and a pending
+    /// Play is done.
+    /// </summary>
     public void OnPlaying() => Update(() =>
     {
         _ended = false;
         _started = true;
+        _intent.OnPlaying();
     });
 
     /// <summary>
     /// The user asked for a pause (Space or a click). Before the first Playing it makes the Paused state count, so a pause
-    /// during a slow opening shows the paused card instead of a screen that looks frozen. Call it before pausing the player.
+    /// during a slow opening shows the paused card instead of a screen that looks frozen. A pending Play is dropped. Call
+    /// it before pausing the player.
     /// </summary>
-    public void UserPaused() => Update(() => _userPaused = true);
+    public void UserPaused() => Update(() =>
+    {
+        _userPaused = true;
+        _intent.PauseRequested();
+    });
+
+    /// <summary>
+    /// The app asked the player to play on its own (the first open, a Retry's or a resumed open's start, Watch again).
+    /// Until the player reports Playing, its Paused is no pause: Media Foundation holds the Play while the start waits on
+    /// the network, and the screen shows the wait (the buffering line), not a paused card. Call it before playing.
+    /// </summary>
+    public void PlayRequested() => Update(() => _intent.PlayRequested());
+
+    /// <summary>
+    /// Space or a click: Pause when the player runs (<paramref name="playerRunning"/>: Playing, Buffering or Opening) or a
+    /// Play is pending, so a second press while the player still holds the first Play pauses again; else Play. The choice
+    /// is recorded (<see cref="UserPaused"/> or <see cref="PlayRequested"/>); the caller then pauses or plays the player.
+    /// </summary>
+    public PlayToggle TogglePlay(bool playerRunning)
+    {
+        PlayToggle toggle = default;
+        Update(() =>
+        {
+            toggle = _intent.Toggle(playerRunning);
+            if (toggle == PlayToggle.Pause) _userPaused = true;
+        });
+        return toggle;
+    }
 
     /// <summary>
     /// The source failed for good: shown at once, and replaces a pending player error. It also ends a Retry's reconnecting
@@ -120,13 +161,15 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     /// <summary>
     /// A new item is opening on the player (Retry): its opening passes through Paused before the first Playing again, which
-    /// is no pause, so the opening rule starts afresh (as for the first item). The Finished state goes too.
+    /// is no pause, so the opening rule starts afresh (as for the first item). The Finished state and a pending Play (the
+    /// old item's) go too.
     /// </summary>
     public void Reopening() => Update(() =>
     {
         _started = false;
         _userPaused = false;
         _ended = false;
+        _intent.Clear();
     });
 
     public void PointerMoved() => Update(() =>
@@ -203,8 +246,9 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     private ScreenState Compute()
     {
-        // Opening passes through Paused before the first Playing: that is a pause only when the user asked for one.
-        bool paused = _paused && (_started || _userPaused);
+        // Opening passes through Paused before the first Playing: that is a pause only when the user asked for one. A
+        // Paused while a Play is pending is the player holding that Play (PlayIntent), no pause either.
+        bool paused = _intent.Paused && (_started || _userPaused);
         Card card = _error is not null || _retrying ? Card.Error
             : _ended ? Card.Finished
             : paused ? Card.Paused

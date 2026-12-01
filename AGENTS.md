@@ -69,6 +69,9 @@ dotnet test tests/Marquee.Core.Tests -c Debug
 - **Starvation and buffering line:**
   - The "Buffering…" line shows after **1 s of real starvation**: a sample request or a seek's Starting deferral waiting on the pump,
     while not paused.
+  - Paused means the player reports Paused **and no Play is pending** (`PlayIntent`). Media Foundation holds a Play behind an open
+    Starting deferral and keeps reporting Paused until the start lands, so after Play the screen shows the wait, never the
+    paused card. Never re-issue Play: Media Foundation applies the last Play or Pause when the start lands.
   - Network retries alone never show it.
 - **Dolby Vision:** tags only when Dolby Vision Extensions is installed. 8.1 → `dvhe.08` + RPU 62; 5 → `dvhe.05`; 7 → no tags, drop NAL
   62/63. DV needs **Windows HDR on**, so auto-HDR switches it on for HDR/DV content and restores it afterwards, crash-safe.
