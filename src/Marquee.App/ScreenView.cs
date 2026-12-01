@@ -32,6 +32,8 @@ namespace Marquee.App;
 sealed class ScreenView
 {
     static readonly TimeSpan TimesInterval = TimeSpan.FromMilliseconds(250);
+    // The media flyout's timeline (M6) rides the same tick: one TimelineTick every 20 ticks (5 s).
+    const int TimelineTicks = 20;
 
     readonly ScreenModel _model;
     readonly CursorGrid _root;
@@ -49,6 +51,8 @@ sealed class ScreenView
     readonly NoticeLine? _notice;
     readonly BottomBar? _bar;
     readonly DispatcherQueueTimer _tick;
+    int _ticks;
+    bool _barShown;
     int _renderQueued;
     bool _closed;
     bool _showTotal;
@@ -122,7 +126,9 @@ sealed class ScreenView
         _tick = queue.CreateTimer();
         _tick.Interval = TimesInterval;
         _tick.IsRepeating = true;
-        _tick.Tick += (_, _) => UpdateTimes();
+        _tick.Tick += (_, _) => OnTick();
+        // Live, the tick runs for the window's life (M6): the bar's times while it shows, the flyout's timeline always.
+        if (live) _tick.Start();
 
         root.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnPointerMoved), handledEventsToo: true);
         model.Changed += QueueRender;
@@ -147,6 +153,12 @@ sealed class ScreenView
 
     /// <summary>A scrub on the bar's line (a click, or a drag's release): the position to seek to. Never for an unknown duration.</summary>
     public event Action<TimeSpan>? ScrubCommitted;
+
+    /// <summary>
+    /// Every 5 s on the bar's tick, shown or not (live only; UI thread): the window updates the media flyout's timeline
+    /// (design M6 "Media keys and the media flyout"), with no timer of its own.
+    /// </summary>
+    public event Action? TimelineTick;
 
     /// <summary>A new error line reached the screen (also when not live), on the UI thread.</summary>
     public event Action<string>? ErrorShown;
@@ -211,12 +223,9 @@ sealed class ScreenView
 
         _bar!.Show(state.BarVisible);
         Subtitles.SetBottomOffset(state.BarVisible ? BottomBar.ControlsHeight : 0);
-        if (state.BarVisible)
-        {
-            if (previous is not { BarVisible: true }) UpdateTimes();
-            _tick.Start();
-        }
-        else _tick.Stop();
+        // The tick keeps running (the flyout's timeline): it updates the bar's times only while the bar shows.
+        _barShown = state.BarVisible;
+        if (state.BarVisible && previous is not { BarVisible: true }) UpdateTimes();
 
         // The notice is not a card: with the first-run card up it shows below it (and below the buffering line there).
         var notice = (Notice: state.Notice, Spot: NoticePlacement.For(state));
@@ -344,6 +353,14 @@ sealed class ScreenView
     {
         if (_closed || KnownDuration() is not { } duration) return;
         ScrubCommitted?.Invoke(At(fraction, duration));
+    }
+
+    /// <summary>The tick (every 250 ms while live): the bar's times while it shows, and every 20th tick <see cref="TimelineTick"/>.</summary>
+    void OnTick()
+    {
+        if (_closed) return;
+        if (_barShown) UpdateTimes();
+        if (++_ticks % TimelineTicks == 0) TimelineTick?.Invoke();
     }
 
     /// <summary>The bar's times and line, from the window's position (a pending seek's target) and duration.</summary>

@@ -1,3 +1,4 @@
+using Marquee.Core.Identity;
 using Marquee.Core.Playback;
 using Marquee.Core.Screen;
 
@@ -70,5 +71,57 @@ public class MediaControlsModelTests
         var state = MediaControlsModel.From(hasItem: true, Card.None, paused: false, nextAvailable: false);
 
         Assert.Equal(MediaStatus.Playing, state.Status);
+    }
+}
+
+public class MediaControlsDisplayTests
+{
+    [Fact]
+    public void Nothing_identified_shows_Marquee_alone()
+    {
+        Assert.Equal(new MediaDisplay("Marquee", null), MediaControlsModel.Display(null));
+        Assert.Equal(new MediaDisplay("Marquee", null),
+            MediaControlsModel.Display(new TitleInfo("  ", 2021, null, [], null, null)));
+    }
+
+    [Fact]
+    public void A_series_shows_the_show_and_the_season_episode_and_episode_name()
+    {
+        var t = new TitleInfo("Northbound", 2019, 1, [3], "The Pass", null);
+
+        Assert.Equal(new MediaDisplay("Northbound", "S1 · E3 · The Pass"), MediaControlsModel.Display(t));
+    }
+
+    [Fact]
+    public void A_series_without_an_episode_name_shows_the_season_and_episode()
+    {
+        var t = new TitleInfo("Northbound", null, 1, [3], null, null);
+
+        Assert.Equal(new MediaDisplay("Northbound", "S1 · E3"), MediaControlsModel.Display(t));
+    }
+
+    [Fact]
+    public void A_multi_episode_file_shows_the_range()
+    {
+        var t = new TitleInfo("Northbound", null, 2, [5, 6], "", null);
+
+        Assert.Equal(new MediaDisplay("Northbound", "S2 · E5–6"), MediaControlsModel.Display(t));
+    }
+
+    [Fact]
+    public void A_season_with_no_episode_number_shows_a_question_mark()
+    {
+        var t = new TitleInfo("Northbound", null, 2, [], null, null);
+
+        Assert.Equal(new MediaDisplay("Northbound", "S2 · E?"), MediaControlsModel.Display(t));
+    }
+
+    [Fact]
+    public void A_film_shows_the_film_and_its_year()
+    {
+        Assert.Equal(new MediaDisplay("Glass Orchard", "2021"),
+            MediaControlsModel.Display(new TitleInfo("Glass Orchard", 2021, null, [], null, null)));
+        Assert.Equal(new MediaDisplay("Glass Orchard", null),
+            MediaControlsModel.Display(new TitleInfo("Glass Orchard", null, null, [], null, null)));
     }
 }

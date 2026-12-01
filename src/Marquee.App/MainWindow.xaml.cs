@@ -113,6 +113,11 @@ public sealed partial class MainWindow : Window
     CinemetaMatch? _match;
     // Windows' file picker is open (UI thread): a second Ctrl+O or Open file waits for it.
     bool _pickerOpen;
+    // M6 (design "Media keys and the media flyout"): Windows' media keys and flyout, driven from the play intent (none in
+    // the overlay check, which drives the player itself). A refresh from the screen model's Changed (any thread) is queued
+    // once to the UI thread.
+    readonly MediaControls? _media;
+    int _mediaRefreshQueued;
     // The drag over the window holds a file Marquee opens (worked out at DragEnter; read by every DragOver; UI thread).
     bool _dragAccepted;
 
@@ -128,6 +133,15 @@ public sealed partial class MainWindow : Window
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         Title = "Marquee";
         SetWindowIcon();
+        // The player's own media commands off before the window takes the system media controls (M6): Marquee drives
+        // them from the play intent, so a held Play shows as Playing and the play/pause key pauses it.
+        _player.CommandManager.IsEnabled = false;
+        if (launch is not { OverlayCheck: true })
+        {
+            _media = new MediaControls(_hwnd, DispatcherQueue);
+            _media.PlayPause += OnMediaKey;
+            _media.Next += () => PlayNext("media key next");
+        }
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1600, 900));
         Player.SetMediaPlayer(_player);
         // The screen's views come first (the card's dim goes directly above the picture), then the panel above them all. In
@@ -193,6 +207,11 @@ public sealed partial class MainWindow : Window
         // Changed can be raised under the source's starvation lock (on a Media Foundation thread): the file write is queued
         // to the UI thread, with the time it happened.
         _status.Changed += () => LogLater($"buffering line: {(_status.ShowBuffering ? "shown" : "hidden")}");
+        if (_media is not null)
+        {
+            _screen.Changed += QueueMediaRefresh;
+            _view.TimelineTick += UpdateMediaTimeline;
+        }
         Closed += OnClosed;
         AppWindow.Changed += OnAppWindowChanged;
         ToggleFullscreen();
@@ -344,6 +363,7 @@ public sealed partial class MainWindow : Window
             _launch = args;
             Title = "Marquee";
             _view.Refresh();
+            RefreshMediaControls(); // the old item's title and Next go
 
             // 4. The old pipeline is disposed on a worker (disposing waits briefly for the pump thread).
             if (old is not null)
@@ -869,14 +889,15 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Windows' media keys and media overlay (UI thread; the player's own action is suppressed). Nothing on the error card
-    /// (its Retry is a button) or before the media has opened.
+    /// Windows' media keys and media flyout (<see cref="MediaControls"/>, UI thread). The controls report the play intent
+    /// (Playing while a Play is held behind a start waiting on the network), so the play/pause key sends Pause there; Play
+    /// and Pause are each idempotent and never re-issue a Play (Media Foundation applies the last Play or Pause when a held
+    /// start lands). Nothing on the error card (its Retry is a button) or before the media has opened.
     /// <list type="bullet">
-    /// <item>Pause: <see cref="RequestPause"/>.</item>
-    /// <item>Play on the Finished card: its primary (<see cref="FinishedPlay"/>: Play next when offered, else Watch again).
-    /// Play while the player runs: nothing (it plays already).</item>
-    /// <item>Play otherwise: the toggle (<see cref="TogglePlay"/>). Windows sends Play for the play/pause key whenever the
-    /// player reports Paused, also while it holds a Play, so there the key pauses, as Space does.</item>
+    /// <item>Pause: <see cref="RequestPause"/>, unless the paused card shows already (or the Finished card: nothing plays).</item>
+    /// <item>Play on the Finished card: its primary (<see cref="FinishedPlay"/>: Play next when offered, else Watch again).</item>
+    /// <item>Play while the paused card shows: <see cref="RequestPlay"/>. Otherwise it plays already (or a Play is held):
+    /// nothing.</item>
     /// </list>
     /// </summary>
     void OnMediaKey(bool play)
@@ -888,18 +909,57 @@ public sealed partial class MainWindow : Window
         {
             if (!play)
             {
+                if (card is Card.Paused or Card.Finished)
+                {
+                    AppLog.Info($"media key pause: nothing to do (the {card} card shows)");
+                    return;
+                }
                 AppLog.Info("media key -> pause");
                 RequestPause();
             }
             else if (card == Card.Finished) FinishedPlay("media key");
-            else if (_player.PlaybackSession.PlaybackState is not
-                     (MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening))
-                TogglePlay("media key play");
+            else if (card == Card.Paused)
+            {
+                AppLog.Info("media key -> play");
+                RequestPlay();
+            }
+            else AppLog.Info("media key play: nothing to do (playing, or a Play is held)");
         }
         catch (Exception ex)
         {
             AppLog.Warn($"media key: pause/play failed: {ex.Message}");
         }
+    }
+
+    /// <summary>A screen change (any thread, often): one refresh of the media controls queued to the UI thread.</summary>
+    void QueueMediaRefresh()
+    {
+        if (_closed || Interlocked.Exchange(ref _mediaRefreshQueued, 1) == 1) return;
+        if (!_ui.TryEnqueue(RefreshMediaControls)) Interlocked.Exchange(ref _mediaRefreshQueued, 0);
+    }
+
+    /// <summary>
+    /// The media controls follow the screen (UI thread): the status and buttons from the intent-aware card
+    /// (<see cref="MediaControlsModel.From"/>; Next while the Finished card offers Play next), the title (the cards'
+    /// title, else "Marquee") and the timeline. <see cref="MediaControls"/> drops repeats.
+    /// </summary>
+    void RefreshMediaControls()
+    {
+        Interlocked.Exchange(ref _mediaRefreshQueued, 0);
+        if (_closed || _media is null) return;
+        var state = _screen.State;
+        _media.Update(MediaControlsModel.From(
+            hasItem: _launch?.Source is not null, state.Card, paused: state.Card == Card.Paused, nextAvailable: _next is not null));
+        var display = MediaControlsModel.Display(_title);
+        _media.SetTitle(display.Title, display.Subtitle);
+        UpdateMediaTimeline(); // a pause freezes the position: the flyout gets where it stopped
+    }
+
+    /// <summary>The flyout's timeline from the bar's times (UI thread): on the bar's tick, after seeks and on screen changes.</summary>
+    void UpdateMediaTimeline()
+    {
+        if (_closed || _media is null || ShownTimes() is not { } times) return;
+        _media.SetTimeline(times.Position, times.Duration);
     }
 
     /// <summary>
@@ -1052,7 +1112,11 @@ public sealed partial class MainWindow : Window
         if (_closed || !ReferenceEquals(_nextScan, scan)) return;
         _next = found;
         AppLog.Info(found is null ? "next episode: none in the folder" : $"next episode: S{found.Season} · E{found.Episode} in the folder");
-        if (found is not null) _view.Refresh();
+        if (found is not null)
+        {
+            _view.Refresh();
+            RefreshMediaControls(); // Next is enabled while the Finished card offers it
+        }
     }
 
     /// <summary>Watch again (the Finished card): a seek to 0 on the same source, then Play. The card stays until Playing.</summary>
@@ -1212,6 +1276,7 @@ public sealed partial class MainWindow : Window
             bool showing = router.Text is not null;
             router.ClearCurrent();
             AppLog.Info($"subtitles: current cues cleared, the seek landed at {Fmt(actual)}{(showing ? " (a line was showing)" : "")}");
+            UpdateMediaTimeline(); // the flyout's position after a seek
         });
         // A queued target equal to the landed one (a retargeted seek that landed before OnRetargeted) is not set again.
         if (_skips.OnLanded(target) is { } next) SetQueuedSkip(next, $"the previous one landed at {Fmt(actual)}");
@@ -2096,6 +2161,7 @@ public sealed partial class MainWindow : Window
                     _match = found.Match; // the series' episode names: the Finished card's "Up next" name
                     AppLog.Info($"title: on the cards{ScreenView.DescribeTitle(found.Info)}");
                     _view.Refresh(); // a paused or Finished card showing now is redrawn with it
+                    RefreshMediaControls(); // the flyout's title
                 });
             }
             catch (Exception ex)
@@ -2277,19 +2343,7 @@ public sealed partial class MainWindow : Window
 
     void HookPlayer()
     {
-        // Windows' media keys and media overlay: handled here (the player takes no action of its own), through the same
-        // intent paths as Space and a click, so a held Play or a pause is never missed by the screen.
-        var commands = _player.CommandManager;
-        commands.PlayReceived += (_, e) =>
-        {
-            e.Handled = true;
-            _ui.TryEnqueue(() => OnMediaKey(play: true));
-        };
-        commands.PauseReceived += (_, e) =>
-        {
-            e.Handled = true;
-            _ui.TryEnqueue(() => OnMediaKey(play: false));
-        };
+        // Windows' media keys and media flyout are MediaControls' (the player's command manager is off): see the constructor.
         // Don't read BufferingProgress/DownloadProgress: they can throw E_NOINTERFACE.
         _player.MediaOpened += (s, _) =>
         {
@@ -2450,6 +2504,14 @@ public sealed partial class MainWindow : Window
         });
         Teardown("status overlay close", _statusOverlay.Close);
         Teardown("subtitles close", _subtitleOverlay.Close);
+        // The flyout clears and the media keys stop reaching Marquee; before the screen goes (its Changed refreshes them).
+        Teardown("media controls dispose", () =>
+        {
+            if (_media is null) return;
+            _screen.Changed -= QueueMediaRefresh;
+            _view.TimelineTick -= UpdateMediaTimeline;
+            _media.Dispose();
+        });
         // Before the player goes: the view's time tick reads the playback session.
         Teardown("screen close", () =>
         {
