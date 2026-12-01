@@ -304,4 +304,62 @@ public class TrackRankingTests
         Assert.True(t.IsFile);
         Assert.True(t.IsForced && t.IsSdh);
         Assert.False(t.IsDefault);
-    }}
+    }
+
+    [Fact]
+    public void An_embedded_default_track_beats_a_file() =>
+        Assert.Equal(1, PickWithFiles("rus", [Sub(1, "eng", isDefault: true)], File(0, "eng"))?.StreamIndex);
+
+    [Fact]
+    public void Own_language_audio_prefers_an_embedded_forced_track_to_a_forced_file() =>
+        Assert.Equal(1, PickWithFiles("eng", [Sub(1, "eng", forced: true)], File(0, "eng", forced: true))?.StreamIndex);
+
+    [Fact]
+    public void Own_language_audio_and_an_untagged_file_stays_off() =>
+        Assert.Null(PickWithFiles("eng", [], File(0, null)));
+
+    [Fact]
+    public void Own_language_audio_and_an_untagged_forced_file_picks_it() =>
+        Assert.Equal(1000, PickWithFiles("eng", [], File(0, null, forced: true))?.StreamIndex);
+
+    // Ruling 4's untagged clause applies only to a file with no language-like tag at all.
+
+    private static SubtitleTrack FileNamed(string name)
+    {
+        var video = Path.Combine(Path.GetTempPath(), "Northbound.S01E03.mkv");
+        var file = Assert.Single(Marquee.Core.Subtitles.SidecarFiles.Find(video, [(name, 10L)]));
+        return TrackCatalog.FileTrack(file, 0);
+    }
+
+    [Theory]
+    [InlineData("Northbound.S01E03.pt-BR.forced.srt")]
+    [InlineData("Northbound.S01E03.zh-Hans.forced.srt")]
+    [InlineData("Northbound.S01E03.pob.forced.srt")]
+    [InlineData("Northbound.S01E03.xq.forced.srt")]
+    [InlineData("Northbound.S01E03.qq-ZZ.forced.srt")]
+    public void Own_language_audio_leaves_a_forced_file_in_another_or_unknown_language_off(string name) =>
+        Assert.Null(PickWithFiles("eng", [], FileNamed(name)));
+
+    [Theory]
+    [InlineData("Northbound.S01E03.pt-BR.srt")]
+    [InlineData("Northbound.S01E03.xq.srt")]
+    [InlineData("Northbound.S01E03.qq-ZZ.srt")]
+    public void Foreign_audio_leaves_a_file_in_another_or_unknown_language_off(string name) =>
+        Assert.Null(PickWithFiles("rus", [], FileNamed(name)));
+
+    [Theory]
+    [InlineData("Northbound.S01E03.en-US.srt")]
+    [InlineData("Northbound.S01E03.srt")]
+    [InlineData("Northbound.S01E03.Director.srt")]
+    public void Foreign_audio_turns_on_an_English_or_untagged_file(string name) =>
+        Assert.Equal(1000, PickWithFiles("rus", [], FileNamed(name))?.StreamIndex);
+
+    [Fact]
+    public void FileTrack_carries_the_language_tag_flag()
+    {
+        Assert.True(FileNamed("Northbound.S01E03.xq.srt").HasLanguageTag);
+        Assert.False(FileNamed("Northbound.S01E03.srt").HasLanguageTag);
+        Assert.True(File(0, "eng").HasLanguageTag); // a known language counts even when the record's flag was left out
+    }
+}
+

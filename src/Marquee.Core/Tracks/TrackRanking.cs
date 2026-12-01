@@ -29,8 +29,9 @@ public static class TrackRanking
     /// </summary>
     public static SubtitleTrack? PickSubtitle(AudioTrack? chosenAudio, IReadOnlyList<SubtitleTrack> subs, string userLanguage)
     {
-        // An untagged subtitle file counts as the user's language (ruling 4); an untagged embedded track stays neutral.
-        var mine = subs.Where(s => LanguageTag.Same(s.Language, userLanguage) || (s.IsFile && LanguageTag.Primary(s.Language) is null)).ToList();
+        // An untagged subtitle file counts as the user's language (ruling 4); an untagged embedded track stays neutral, and so
+        // does a file tagged with a language that isn't recognised ("Film.qq-ZZ.srt" is tagged, not untagged).
+        var mine = subs.Where(s => LanguageTag.Same(s.Language, userLanguage) || s.IsUntaggedFile).ToList();
         var audioIsOwn = chosenAudio is null
             || LanguageTag.Primary(chosenAudio.Language) is null
             || LanguageTag.Same(chosenAudio.Language, userLanguage);

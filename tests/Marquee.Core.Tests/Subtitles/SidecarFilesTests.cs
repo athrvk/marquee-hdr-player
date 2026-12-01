@@ -63,6 +63,59 @@ public class SidecarFilesTests
         Assert.Equal("Subtitles (SDH) · file", f.Label);
     }
 
+    [Theory]
+    [InlineData("Northbound.S01E03.pt-BR.srt", "pt", "Portuguese")]
+    [InlineData("Northbound.S01E03.pt_BR.srt", "pt", "Portuguese")]
+    [InlineData("Northbound.S01E03.zh-Hans.srt", "zh", "Chinese")]
+    [InlineData("Northbound.S01E03.es-419.srt", "es", "Spanish")]
+    [InlineData("Northbound.S01E03.en-US.srt", "en", "English")]
+    [InlineData("Northbound.S01E03.pob.srt", "pt", "Portuguese")]
+    [InlineData("Northbound.S01E03.chs.srt", "zh", "Chinese")]
+    [InlineData("Northbound.S01E03.cht.srt", "zh", "Chinese")]
+    public void Region_and_script_tags_name_their_language(string name, string primary, string labelStart)
+    {
+        var f = Assert.Single(InEnglish(() => Find(name)));
+        Assert.Equal(primary, Marquee.Core.Tracks.LanguageTag.Primary(f.Language));
+        Assert.True(f.HasLanguageTag);
+        Assert.StartsWith(labelStart, f.Label);
+        Assert.EndsWith(" · file", f.Label);
+    }
+
+    [Fact]
+    public void A_region_tag_keeps_the_forced_flag()
+    {
+        var f = Assert.Single(InEnglish(() => Find("Northbound.S01E03.pt-BR.forced.srt")));
+        Assert.Equal("pt", Marquee.Core.Tracks.LanguageTag.Primary(f.Language));
+        Assert.True(f.IsForced);
+        Assert.EndsWith("(Forced) · file", f.Label);
+    }
+
+    [Theory]
+    [InlineData("Northbound.S01E03.xq.srt", "xq")]
+    [InlineData("Northbound.S01E03.qq-ZZ.srt", "qq-ZZ")]
+    [InlineData("Northbound.S01E03.qqq.forced.srt", "qqq")]
+    public void An_unrecognised_language_like_tag_is_a_tag_not_untagged(string name, string tag)
+    {
+        var f = Assert.Single(InEnglish(() => Find(name)));
+        Assert.Null(f.Language);
+        Assert.True(f.HasLanguageTag);
+        Assert.Contains(" · " + tag, f.Label);
+    }
+
+    [Theory]
+    [InlineData("Northbound.S01E03.srt", false)]
+    [InlineData("Northbound.S01E03.Director.srt", false)]
+    [InlineData("Northbound.S01E03.forced.srt", false)]
+    [InlineData("Northbound.S01E03.cc.srt", false)]
+    [InlineData("Northbound.S01E03.hi.srt", true)]
+    [InlineData("Northbound.S01E03.English.srt", true)]
+    [InlineData("Northbound.S01E03.eng.srt", true)]
+    public void Only_language_like_tags_count_as_a_language_tag(string name, bool tagged)
+    {
+        var f = Assert.Single(InEnglish(() => Find(name)));
+        Assert.Equal(tagged, f.HasLanguageTag);
+    }
+
     [Fact]
     public void Files_over_5_MB_are_skipped_and_logged()
     {
