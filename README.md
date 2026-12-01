@@ -60,8 +60,8 @@ Download from the project's [GitHub Releases](https://github.com/athrvk/marquee-
 Start Marquee once. With nothing to play it shows a ready screen and a **setup card**. Marquee registers itself for `.m3u` and
 `.m3u8` files, for your user only, but Windows doesn't let any app make itself the default, so two steps are yours:
 
-1. In Stremio, choose Settings, Player, External player, **M3U Playlist**. Stremio then writes a small `.m3u` file and opens it with
-   whatever app Windows uses for `.m3u`.
+1. In Stremio 5, open Settings, Player, and under Advanced set **Play in external player** to **M3U playlist**. Stremio then
+   writes a small `.m3u` file and opens it with whatever app Windows uses for `.m3u`.
 2. In Windows, make Marquee that app. The card's **Open Default apps** button opens Marquee's own page in Settings; pick Marquee
    for `.m3u` there. The card shows a tick when it's done, and stops appearing once Marquee is the default. If you only dismiss it, it can return after an update.
 
