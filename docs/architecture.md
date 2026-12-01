@@ -470,7 +470,7 @@ sequenceDiagram
 - **Registration** (`Registration`, `RegistrationEntries` in `Core/Launch`): per user only (HKCU). The `.m3u` / `.m3u8` ProgId, Open
   with entries, Capabilities, a Default apps entry, an App Paths entry and an Applications entry. The rows are data behind
   `IRegistryWriter`, so tests use a fake registry. A **Release** launch writes them only when they are missing or point at an exe
-  that no longer exists; it never takes over a valid registration, and never touches `UserChoice`. `--register` takes them over for
+  that no longer exists; it never takes over a valid registration, and never touches `UserChoice` or `UserChoiceLatest`. `--register` takes them over for
   this exe and exits; `--unregister` restores a pending HDR record first, then removes the entries only if they point at this exe.
   Debug builds and check modes never register.
 - **Single instance** (`SingleInstance` in the app): a custom `Main` asks `AppInstance` for the key `Marquee` (Release) or
@@ -481,7 +481,7 @@ sequenceDiagram
 - **The `--` contract:** `Marquee.exe -- <http(s) url>` always means "play this"; everything after `--` is the source. The exe
   name and this form don't change meaning, so a future native Stremio option can rely on them.
 - **No source:** the ready screen ("Play something in Stremio and it opens here") with a small "Setup" link. The **first-run
-  card** sits on top of it until Marquee is the user's `.m3u` default (read from `UserChoice`) or the card is dismissed (dismissal is per version, so it can return after an update until Marquee is the default). It holds
+  card** sits on top of it until Marquee is the user's `.m3u` default (read from `UserChoiceLatest`, then `UserChoice`) or the card is dismissed (dismissal is per version, so it can return after an update until Marquee is the default). It holds
   the two setup steps and the auto-HDR consent toggle; the choice is saved at once in `FirstRunStore`. Only one card shows at a
   time.
 - **App data:** `AppPaths` owns every path (logs, resume store, Cinemeta cache, HDR restore record, first-run state). Today

@@ -43,6 +43,9 @@ dotnet test tests/Marquee.Core.Tests -c Debug
     it when it is missing; Debug builds and check modes never do.
   - **Never run a Release build of `Marquee.exe`, or `--register` / `--unregister`, from an automated step on the owner's machine:**
     each rewrites the live Stremio hand-off. Unit tests use a fake registry.
+  - **Never run `--register` from a Debug build on a machine with an installed Marquee.** It takes the hand-off over for the dev
+    build, and the installed copy then sees another valid registration and never takes it back. To undo it, run `--register` from
+    the installed copy (or reinstall).
 
 ## Engine invariants (don't break these)
 

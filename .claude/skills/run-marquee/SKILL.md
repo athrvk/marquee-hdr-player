@@ -84,6 +84,9 @@ When checking a log entry from the owner's run, redact `DISPLAY#…` monitor pat
 - **`--register` / `--unregister`** write or remove the per-user `.m3u` registration and exit without a window.
 - **Never run a Release build, or `--register` / `--unregister`, unattended.** Each rewrites the owner's live Stremio hand-off.
   Debug builds don't auto-register, so Debug smoke runs are safe. Registration and Release behaviour are owner checks.
+- **Never run `--register` from a Debug build on a machine with an installed Marquee.** The dev build takes over the hand-off and
+  the installed copy, seeing another valid registration, never takes it back. `--register` from the installed copy (or a
+  reinstall) takes it back.
 - Resume points are saved per file in `%LOCALAPPDATA%\Marquee`, so a repeat run of the same clip can resume. Delete the resume file
   (or use a fresh clip) when you need to start from 0.
 

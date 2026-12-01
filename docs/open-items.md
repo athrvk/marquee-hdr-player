@@ -16,7 +16,6 @@ release pipeline. Left over:
   or SignPath; the workflow has an empty signing step waiting. See `docs/research/distribution.md`.
 - winget, once the first release is published (`wingetcreate new`, by the owner); the Microsoft Store and auto-update are later.
 - Local-file associations (`.mkv`, `.mp4`): one row each in `RegistrationEntries`.
-- The one-time hint when the Dolby decoder is missing is tracked under App.
 - TMDB is the fallback title source if Cinemeta (Stremio's undocumented metadata add-on, with no stated terms or rate limits) ever changes or throttles. TMDB is a documented API, but it needs an API key (one shipped in an open-source binary, or per-user keys) and an attribution line. Owner decision 2026-12-01: keep Cinemeta for M5.
 - Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
 
@@ -107,7 +106,7 @@ release pipeline. Left over:
 - Auto-HDR: kept restore entries never expire, so a monitor that never returns is logged at every launch.
 - Auto-HDR: every window move queries the full display configuration (compare HMONITOR first and debounce), and the HDR switch runs on the UI thread (about a 1 s freeze).
 - Auto-HDR: the "set enabled" log doesn't confirm that the display mode actually became HDR.
-- Hardening: wrap `AppLog.Init` in a try; the `LaunchArgs` catch should also cover `UnauthorizedAccessException` and `NotSupportedException`; `AppLog.Write` should catch more than `IOException`.
+- Hardening: the `LaunchArgs` catch should also cover `UnauthorizedAccessException` and `NotSupportedException`.
 - Logs: starvation and buffering-line lines can come out in reverse order; "buffering line: hidden" is also logged on error; "queued" is logged for null skips.
 - "Playback failed" can flash before the clean source error.
 - `DispatcherQueue` use is inconsistent (the cached `_ui` versus the property).

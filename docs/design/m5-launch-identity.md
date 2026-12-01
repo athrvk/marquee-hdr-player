@@ -129,7 +129,7 @@ Written under `HKCU` only, by `Registration` (Core, behind an `IRegistryWriter` 
 - **On every launch** (Release builds only, never in check modes or Debug builds): register only if Marquee's entries are
   **missing or point to an exe that no longer exists**; never take over a valid registration from another copy *(my call;
   builder check: a dev build or a second zip must not hijack Stremio's hand-off)*. After a write, call
-  `SHChangeNotify(SHCNE_ASSOCCHANGED)`. Never touches `.m3u`'s `UserChoice` or VLC's keys.
+  `SHChangeNotify(SHCNE_ASSOCCHANGED)`. Never touches `.m3u`'s `UserChoice` or `UserChoiceLatest`, or VLC's keys.
 - **`--register`:** takes over the entries for this exe whatever they point to, then exits (no window); the installer and a
   user who moved their zip use it. **`--unregister`:** first honours a pending HDR-restore record (restores the display), then
   removes the entries **only if they point to this exe**, then exits.
@@ -156,7 +156,8 @@ default), which lands here.
 ### First-run card
 
 A card in the M4 style (dim, top-left type, the shared hover style), shown at launch while **Marquee is not the user's `.m3u`
-default** (read the `.m3u` `UserChoice` ProgId) and the owner hasn't dismissed it for this version:
+default** (the `.m3u` ProgId: it reads `UserChoiceLatest` first (Windows 11 24H2+), then `UserChoice`, read only) and the
+owner hasn't dismissed it for this version:
 
 ```
  SET UP MARQUEE                                      (once)
