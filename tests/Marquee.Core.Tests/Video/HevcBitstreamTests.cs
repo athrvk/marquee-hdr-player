@@ -30,6 +30,43 @@ public class HevcBitstreamTests
     }
 
     [Fact]
+    public void The_hevc_prefix_keeps_only_parameter_sets()
+    {
+        // An hvcC with 4 arrays: VPS, a prefix SEI (between VPS and SPS, so a filter that only drops a trailing array
+        // fails), SPS, PPS. Only types 32, 33, 34 may reach the keyframe prefix.
+        static byte[] Nal(int type, params byte[] payload) => [(byte)(type << 1), 0x01, .. payload];
+        static byte[] Array(int type, params byte[][] nals)
+        {
+            var bytes = new List<byte> { (byte)(0x80 | type), 0, (byte)nals.Length };
+            foreach (var nal in nals) bytes.AddRange([(byte)(nal.Length >> 8), (byte)nal.Length, .. nal]);
+            return [.. bytes];
+        }
+        var header = new byte[23];
+        header[0] = 1;       // configurationVersion
+        header[21] = 0x03;   // lengthSizeMinusOne = 3
+        header[22] = 4;      // numOfArrays
+        byte[] hvcc =
+        [
+            .. header,
+            .. Array(32, Nal(32, 0xA1)),
+            .. Array(39, Nal(39, 0x05, 0x10, 0x20), Nal(39, 0x89, 0x01)),
+            .. Array(33, Nal(33, 0xB1, 0xB2)),
+            .. Array(34, Nal(34, 0xC1)),
+        ];
+
+        var (lengthSize, prefix) = HevcBitstream.ParseHvcC(hvcc);
+
+        Assert.Equal(4, lengthSize);
+        byte[] expected =
+        [
+            0, 0, 0, 1, .. Nal(32, 0xA1),
+            0, 0, 0, 1, .. Nal(33, 0xB1, 0xB2),
+            0, 0, 0, 1, .. Nal(34, 0xC1),
+        ];
+        Assert.Equal(expected, prefix);
+    }
+
+    [Fact]
     public void ToAnnexB_converts_and_preserves_payload()
     {
         byte[] nal1 = [0x26, 0x01, 0xAA, 0xBB, 0xCC];

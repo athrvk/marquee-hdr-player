@@ -49,6 +49,14 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
     /// instead of to a queue (<see cref="Capacity"/> and <see cref="Convert"/> are then unused). See the pump's class notes.
     /// </summary>
     public Action<DemuxPacket>? Sink { get; init; }
+
+    /// <summary>
+    /// The samples the stream's decoder still holds at the end of the media (PCM: the frames a decoder with a delay keeps
+    /// back), or null for a stream with nothing to drain. Called on the pump thread when the reader reaches the end, once
+    /// per run to the end and before the lane ends; never for an ended lane. The seek callback must reset the decoder, so
+    /// that the next end drains again. An <see cref="InvalidDataException"/> from it drains nothing (logged).
+    /// </summary>
+    public Func<IEnumerable<PumpSample>>? Drain { get; init; }
 }
 
 /// <summary>
@@ -529,6 +537,7 @@ internal sealed class PacketPump : IDisposable
                     {
                         if (_seek is null)
                         {
+                            if (DrainLanes(generation) == PushResult.Stopped) return;
                             Log("end of stream");
                             reason = EndReason.EndOfMedia;
                             return;
@@ -746,6 +755,8 @@ internal sealed class PacketPump : IDisposable
             var pushed = PushAll(held, generation);
             if (pushed != PushResult.Added) return pushed;
         }
+        var drained = DrainLanes(generation);
+        if (drained != PushResult.Added) return drained;
 
         List<TaskCompletionSource> waiters;
         lock (_gate)
@@ -762,6 +773,41 @@ internal sealed class PacketPump : IDisposable
         Log("end of stream"); // before the waiters see null
         foreach (var w in waiters) w.TrySetResult();
         RaiseEnded(EndReason.EndOfMedia, null);
+        return PushResult.Added;
+    }
+
+    /// <summary>
+    /// The end of the media: queues what each open lane's decoder still holds (see <see cref="PumpStream.Drain"/>), after
+    /// the start is known, through the seek gate like any other sample. Stale (nothing drained) when a seek came in first:
+    /// its callback resets the decoders, and the end after it drains again. Pump thread only.
+    /// </summary>
+    private PushResult DrainLanes(int generation)
+    {
+        foreach (var lane in _routes.Values)
+        {
+            if (lane.Stream.Drain is not { } drain) continue;
+            lock (_gate)
+            {
+                if (_stopping) return PushResult.Stopped;
+                if (generation != _generation || _pending is not null) return PushResult.Stale;
+                if (lane.Ended) continue; // its late packets are dropped too
+            }
+
+            List<PumpSample> samples;
+            try
+            {
+                samples = drain().ToList();
+            }
+            catch (InvalidDataException ex)
+            {
+                Log($"could not drain stream {lane.Stream.Index} at the end: {ex.Message}");
+                continue;
+            }
+            if (samples.Count == 0) continue;
+
+            var pushed = PushAll(_seekGate.AtEnd(lane.Stream, samples), generation);
+            if (pushed != PushResult.Added) return pushed;
+        }
         return PushResult.Added;
     }
 

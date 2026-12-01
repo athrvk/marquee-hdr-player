@@ -5,7 +5,16 @@ public static class HevcBitstream
 {
     private static readonly byte[] StartCode = [0, 0, 0, 1];
 
-    /// <summary>Parses an HEVCDecoderConfigurationRecord: NAL length size and VPS/SPS/PPS as Annex-B.</summary>
+    /// <summary>The HEVC NAL unit types of the parameter sets: VPS, SPS and PPS.</summary>
+    private static readonly HashSet<int> ParameterSetTypes = [32, 33, 34];
+
+    /// <summary>
+    /// Parses an HEVCDecoderConfigurationRecord: NAL length size and VPS/SPS/PPS as Annex-B. Only the parameter sets
+    /// (NAL types 32, 33, 34) are kept: hvcC may also carry SEI arrays (prefix and suffix SEI), which do not belong in
+    /// the sequence header or in front of every keyframe. Each NAL is judged by its own header, so a mislabelled array
+    /// can't smuggle one in. Dolby Vision is unaffected: its RPU (NAL 62) and enhancement layer (63) travel in-band in
+    /// every frame, and its configuration is in the dvcC/dvvC record, never in hvcC's arrays.
+    /// </summary>
     public static (int NalLengthSize, byte[] AnnexBSequenceHeader) ParseHvcC(byte[] hvcc)
     {
         if (hvcc.Length < 23) throw new InvalidDataException("hvcC is too short");
@@ -18,7 +27,7 @@ public static class HevcBitstream
             Need(hvcc, pos, 3);
             int count = (hvcc[pos + 1] << 8) | hvcc[pos + 2];
             pos += 3;
-            for (int n = 0; n < count; n++) pos = AppendNal(hvcc, pos, ms);
+            for (int n = 0; n < count; n++) pos = AppendNal(hvcc, pos, ms, ParameterSetTypes);
         }
         return (nalLengthSize, ms.ToArray());
     }
@@ -120,14 +129,21 @@ public static class HevcBitstream
         return -1;
     }
 
-    private static int AppendNal(byte[] data, int pos, MemoryStream ms)
+    /// <summary>
+    /// Appends a 16-bit length-prefixed NAL unit as Annex-B and returns the position after it. With
+    /// <paramref name="keepHevcTypes"/>, an HEVC NAL unit of any other type (or an empty one) is skipped.
+    /// </summary>
+    private static int AppendNal(byte[] data, int pos, MemoryStream ms, ISet<int>? keepHevcTypes = null)
     {
         Need(data, pos, 2);
         int len = (data[pos] << 8) | data[pos + 1];
         pos += 2;
         Need(data, pos, len);
-        ms.Write(StartCode);
-        ms.Write(data, pos, len);
+        if (keepHevcTypes is null || (len > 0 && keepHevcTypes.Contains((data[pos] >> 1) & 0x3F)))
+        {
+            ms.Write(StartCode);
+            ms.Write(data, pos, len);
+        }
         return pos + len;
     }
 

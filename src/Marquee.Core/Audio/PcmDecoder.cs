@@ -6,6 +6,9 @@ using Windows.Media.MediaProperties;
 
 namespace Marquee.Core.Audio;
 
+/// <summary>One decoded frame: interleaved 32-bit float PCM, its timestamp and its duration.</summary>
+public readonly record struct PcmFrame(byte[] Samples, TimeSpan Timestamp, TimeSpan Duration);
+
 /// <summary>
 /// Decodes any audio track FFmpeg understands to interleaved 32-bit float PCM at the source rate and
 /// channel layout, for tracks Windows cannot decode itself.
@@ -92,12 +95,12 @@ public sealed unsafe class PcmDecoder : IDisposable
 
     public AudioEncodingProperties OutputProperties { get; }
 
-    public IEnumerable<(byte[] Samples, TimeSpan Timestamp, TimeSpan Duration)> Decode(DemuxPacket packet)
+    public IEnumerable<PcmFrame> Decode(DemuxPacket packet)
     {
         ObjectDisposedException.ThrowIf(_context == null, this);
         ArgumentNullException.ThrowIfNull(packet);
         // Materialised eagerly: native state must not be touched lazily between caller iterations.
-        var results = new List<(byte[], TimeSpan, TimeSpan)>();
+        var results = new List<PcmFrame>();
 
         Check(ffmpeg.av_new_packet(_packet, packet.Data.Length), "allocate a packet");
         try
@@ -133,6 +136,39 @@ public sealed unsafe class PcmDecoder : IDisposable
         return results;
     }
 
+    /// <summary>
+    /// The end of the stream: sends the decoder a null packet and returns the frames it still held (often none; a
+    /// decoder with a delay holds the last ones back until told the stream is over). A second drain returns nothing.
+    /// The decoder then takes no more packets until <see cref="Flush"/> (a seek), after which it decodes, and drains at
+    /// the next end, as before.
+    /// </summary>
+    public IReadOnlyList<PcmFrame> Drain()
+    {
+        ObjectDisposedException.ThrowIf(_context == null, this);
+        var results = new List<PcmFrame>();
+
+        int sent = ffmpeg.avcodec_send_packet(_context, null);
+        if (sent == ffmpeg.AVERROR_EOF) return results; // drained already
+        Check(sent, "start draining");
+
+        while (true)
+        {
+            int ret = ffmpeg.avcodec_receive_frame(_context, _frame);
+            if (ret == ffmpeg.AVERROR_EOF) break;
+            Check(ret, "receive a held frame");
+            try
+            {
+                results.Add(Convert(_expected ?? TimeSpan.Zero));
+            }
+            finally
+            {
+                ffmpeg.av_frame_unref(_frame);
+            }
+        }
+
+        return results;
+    }
+
     /// <summary>Drops all buffered decoder and resampler state. Call after a seek.</summary>
     public void Flush()
     {
@@ -154,7 +190,7 @@ public sealed unsafe class PcmDecoder : IDisposable
         return codec != null ? codec : ffmpeg.avcodec_find_decoder_by_name(codecName);
     }
 
-    private (byte[], TimeSpan, TimeSpan) Convert(TimeSpan packetTimestamp)
+    private PcmFrame Convert(TimeSpan packetTimestamp)
     {
         int samples = _frame->nb_samples;
         if (_swr == null) CreateSwr();
@@ -175,7 +211,7 @@ public sealed unsafe class PcmDecoder : IDisposable
         var timestamp = ts != ffmpeg.AV_NOPTS_VALUE ? TimeSpan.FromTicks(ts) : _expected ?? packetTimestamp;
         var duration = TimeSpan.FromTicks(produced * TicksPerSecond / _sampleRate);
         _expected = timestamp + duration;
-        return (buffer, timestamp, duration);
+        return new PcmFrame(buffer, timestamp, duration);
     }
 
     private void CreateSwr()
