@@ -219,7 +219,8 @@ while Marquee is playing replaces the current item, after saving its resume posi
 - **Buffering state:** show it once playback has been starved for 1 s.
 - **Retryable:** stalls, connection refused or reset, and HTTP 5xx and 404 (Stremio's server can briefly return those while it
   re-attaches a stream). They're all retried with the same backoff, and they all count toward the 90 s limit. HTTP 416 and other 4xx
-  are fatal straight away.
+  are fatal straight away (M6 records one exception: a 416 past the end of a resource whose total is unknown means end of file; see
+  [m6-local-files.md](m6-local-files.md), "Decisions during the build").
 - **Error card:** after 90 s of failed retries, show an error card with Retry and Close.
 - Retries **never block the UI thread**, and FFmpeg's read callback is the only blocking point.
 

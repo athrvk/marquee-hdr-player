@@ -305,6 +305,32 @@ across two generated episode clips.
   `Ctrl+O` pauses before opening it;
 - a Stremio launch without `--log` leaves a masked log.
 
+## Decisions during the build
+
+Where the code differs from the text above, or the text was silent, this is what was built.
+
+- **416 past the end (a spec deviation).** [playback-design.md](playback-design.md) says HTTP 416 is fatal. A server that answers
+  `206 bytes a-b/*` never states the total length, so a short answer is not the end, and the end shows as an empty 206 or a 416 on the next range. Past the end of a
+  resource whose total is unknown, a 416 on a **continuation** request now means end of file. A 416 on the **first** request, or
+  within a known total, is still fatal. Other 4xx are unchanged. (`ResilientHttpSource`.)
+- **The drop notice shows on drag-enter, not on drop.** WinUI never delivers a drop the window refused, and the design wants the
+  copy cursor only for an acceptable file. So an unsupported drag shows "Marquee can't open that file" as it enters the window
+  (no copy cursor); an acceptable one shows the copy cursor and opens on drop. A drag answer is replaced only once it is worked out,
+  and the notice stays clear of the error and Finished cards.
+- **The first-run card on a playlist launch.** A launch of an `.m3u` whose entry is a local file still shows the first-run card
+  (`FromPlaylist`). Only a launch of a local file path itself skips it.
+- **Sidecar cue times are used as they are.** The timeline is 0-based, so subtitle file time 0 is the first frame. There is no
+  offset for a video whose container starts later.
+- **The timestamp-jump reference.** A lane's first packet after a seek is checked against `lane.LastTimestamp ?? the demux
+  position`, so a jump right after a seek is judged against where the seek landed. A jump of more than 10 minutes is not trusted
+  for the lane's position.
+- **The relaunch after a close uses `ArgumentList`.** A launch that arrives while Marquee is closing is kept, and the closing
+  instance starts a new Marquee with that source once it has released the instance key. The source goes in the process's
+  `ArgumentList`, so no source is skipped and none is re-quoted.
+
+- **Window moves and the HDR switch.** The auto-HDR switch runs off the UI thread, and a window move compares the monitor before it
+  queries the display configuration. There is no debounce: the display calls are serialized, so a burst of moves cannot overlap.
+
 ## Open questions for the owner
 
 None left (the subtitle-file question became ruling 4).

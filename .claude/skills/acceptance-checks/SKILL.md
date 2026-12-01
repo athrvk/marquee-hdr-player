@@ -44,7 +44,7 @@ they see and hear, and you record the result.
 | Retry while still down (M4) | Suspend Stremio's server until the error card comes (90 s), press Retry with the server **still suspended**, then try Space, Enter, a click on the dimmed Retry, and finally Close | The card stays up with "Reconnecting…" and a dimmed Retry that does nothing (no blank screen, never the "Buffering…" line); Space and Enter do nothing; when the reopen gives up, the error line returns with Retry live; Close closes the window at any point |
 | Cursor over the cards (M4) | Let the cursor go idle (2 s) on the Finished card, then on the error card | The cursor stays visible over both cards (their buttons are clickable); it still hides during playback |
 | Click with the panel open (M4) | Open the panel (`T`), click the picture outside it, while playing and while paused | The click only closes the panel: it doesn't pause or play |
-| Error without media (M4) | Launch with no source, or with an `.m3u` that has no http(s) entry | The error card has Close and no Retry |
+| Error without media (M4) | Launch with no source, or with an `.m3u` with nothing playable (no http(s) entry and no local file that exists) | The error card has Close and no Retry |
 
 ### M3 panel and subtitle steps
 

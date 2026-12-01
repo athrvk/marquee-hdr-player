@@ -26,10 +26,15 @@ Use an SDK-bearing `dotnet.exe` by its full path if the PATH one has no SDK. Exp
 
 ## 3. Launch and read the log
 
+The playing instance always writes a masked session log, so a run without `--log` still leaves one. `--log` adds the detailed lines (per cue,
+per sample, repeated stall lines). Files are `marquee-dev_yyyyMMdd_HHmmss_<pid>.log` for a Debug build (`marquee_…` for Release), newest 10 kept,
+10 MB each. The mask hides stream ids and query strings, turns the profile folder into `~`, hides other local folders (file names and titles stay)
+and keeps only the first segment of `DISPLAY#…`. Read a log before attaching it anywhere public.
+
 ```powershell
 $exe = "src\Marquee.App\bin\x64\Debug\net10.0-windows10.0.26100.0\win-x64\Marquee.exe"
 $p = Start-Process -FilePath $exe -ArgumentList "`"$clip`" --log" -PassThru
-$log = Get-ChildItem "$env:LOCALAPPDATA\Marquee\logs\*.log" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$log = Get-ChildItem "$env:LOCALAPPDATA\Marquee\logs\marquee-dev_*.log" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 Get-Content $log.FullName -Tail 40
 ```
 
@@ -49,6 +54,7 @@ What to look for in the log:
 | `scrub: seek to …`, `watch again: seek to …` | Scrubs on the bar's line and Watch again: set now, retargeted, or queued |
 | `key A:`, `key S:`, `key C:`, `key: m`, `key: up/down` | Track and volume keys |
 | `screen:` | The card, the bar, the cursor and the notice line |
+| `activation:` | A redirected launch (the running instance logs it), or one kept for a relaunch while closing |
 
 ## Keys and mouse (M4)
 
@@ -64,7 +70,11 @@ What to look for in the log:
 | Esc | Closes the panel, else leaves full screen |
 | `M` | Mute on and off |
 | ↑ / ↓ (panel closed) | Volume ±5 % on the perceptual curve |
-| Enter | Picks in the panel; else Retry (error card) or Watch again (Finished card) |
+| Enter | Picks in the panel; else Retry (error card), or Play next / Watch again (Finished card; Play next when it is offered) |
+| `Ctrl+O` | Windows' file picker at any time; playback keeps going until a file is picked |
+| Home | Undoes a resume (back to 0) for a while |
+| Drop a file on the window | Opens the first video or playlist; anything else shows "Marquee can't open that file" |
+| Media keys, the Windows media flyout | Play and Pause follow the play intent (also during a held Play); Next is Play next on the Finished card |
 | Mouse move | Shows the bar and the cursor; both fade after 2 s still (the bar stays while paused or with the pointer on it) |
 | Hover / click / drag on the bar's line | Thicker line with a time label; a click seeks at once; a drag seeks on release |
 | Click on the bar's right time | Remaining ↔ total |
@@ -79,9 +89,10 @@ When checking a log entry from the owner's run, redact `DISPLAY#…` monitor pat
   saves the resume point and replaces the item in the same window, and the new process exits. A launch with no source only brings
   the window forward. **Check modes (`--overlay-check`, `--seek-test`, `--volume-check`) never redirect**, so they run even while
   another Marquee is open. A Debug build never touches the installed player (key `Marquee`).
-- **No source** shows the ready screen, and the first-run card on top of it until Marquee is the `.m3u` default.
+- **No source** shows the ready screen (with **Open file**), and the first-run card on top of it until Marquee is the `.m3u` default.
+  A launch that opens a local file path skips the first-run card.
 - **`--`:** `Marquee.exe -- <url>` takes everything after it as the source, so a URL is never read as a flag.
-- **`--register` / `--unregister`** write or remove the per-user `.m3u` registration and exit without a window.
+- **`--register` / `--unregister`** write or remove the per-user registration (`.m3u`, plus the video types under `Marquee.video`) and exit without a window.
 - **Never run a Release build, or `--register` / `--unregister`, unattended.** Each rewrites the owner's live Stremio hand-off.
   Debug builds don't auto-register, so Debug smoke runs are safe. Registration and Release behaviour are owner checks.
 - **Never run `--register` from a Debug build on a machine with an installed Marquee.** The dev build takes over the hand-off and

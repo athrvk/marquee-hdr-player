@@ -1,6 +1,6 @@
 # Open items
 
-Known gaps and deferred work, collected from the milestone reviews (M1 to M4). None of them blocked a milestone. Each line is one
+Known gaps and deferred work, collected from the milestone reviews (M1 to M6). None of them blocked a milestone. Each line is one
 item; the code names point into `src/` and `tests/`.
 
 ## M5 follow-ups (launch and identity)
@@ -15,27 +15,62 @@ release pipeline. Left over:
 - Releases are unsigned (SmartScreen and Smart App Control warn). Options when the owner is ready: Certum's open-source certificate
   or SignPath; the workflow has an empty signing step waiting. See `docs/research/distribution.md`.
 - winget, once the first release is published (`wingetcreate new`, by the owner); the Microsoft Store and auto-update are later.
-- Local-file associations (`.mkv`, `.mp4`): one row each in `RegistrationEntries`.
 - TMDB is the fallback title source if Cinemeta (Stremio's undocumented metadata add-on, with no stated terms or rate limits) ever changes or throttles. TMDB is a documented API, but it needs an API key (one shipped in an open-source binary, or per-user keys) and an attribution line. Owner decision 2026-12-01: keep Cinemeta for M5.
-- Media keys during a held Play: Windows reports a held Play as Paused, so the play/pause key arrives as Play, which Marquee treats
-  as a toggle (it pauses the held Play). A dedicated Play key and the media flyout's Play button do the same. The full fix is to drive
-  `SystemMediaTransportControls` from the play intent (CommandManager off, status Playing while a Play is held). The flyout's
-  position, fast-forward and rewind commands are still unhandled and bypass the skip coalescer.
 - The give-up freeze (resume tracker, Retry's start point) runs at the first failure signal: `SourceState.Failed` for an HTTP
   source, which is strictly before the pump ends the streams. A source with no such state (a failed local file read) and a
   pipeline that had already failed when it was attached only have the `Ended` callback, the attach or (last) the `MediaEnded`
   handler, after the streams ended. There a Paused save or a timer tick before the freeze can already have stored Media
   Foundation's jump to the duration (the resume policy then refuses the point, so the next launch starts from 0), and the
   bar's times can read about 0 after its teardown seek.
-- Always-on rolling log: Stremio launches Marquee without `--log`, so a field report has no log. Keep the last few sessions,
-  size-capped, with stream URLs redacted.
 - Installer: the checkbox on the Inno Setup wizard's tasks page sits out of line with its label (owner screenshot).
 - Release workflow: pin the Inno Setup version on the runner (the version check only warns), and move `actions/checkout` and
   `actions/setup-dotnet` off Node 20.
-- Two tests failed once each under heavy load, which breaks the spirit of the no-timing rule: `PacketPumpTests.End_of_media_parks_the_pump_and_a_later_seek_plays_on`
-  and `SeekTests.Commands_held_behind_a_stalled_start_apply_the_last_one_when_it_lands(pauseAgain: true)` (hung). Find the
-  real-time dependency in each.
 - Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
+
+## M6 follow-ups (local files and hardening)
+
+M6 landed: local files (Open with, drop, Open file, `Ctrl+O`), subtitle files, Play next, the always-on masked log, and Windows' media
+keys driven from the play intent, plus the hardening list. Acceptance is in `docs/acceptance/m6.md`. Left over:
+
+### Engine
+
+- HDR10 static metadata carried only in the hvcC SEI is no longer delivered in-band (the keyframe prefix keeps VPS/SPS/PPS only). Follow-up:
+  set Media Foundation's mastering-display and content-light-level attributes from FFmpeg's side data.
+- A real forward timestamp discontinuity of more than 10 minutes that persists (a concatenated or broadcast `.ts`) freezes the pump's
+  positions until a seek, and track ends then fall to the 256 MiB ceiling path. Fix later with a pump-wide baseline shift.
+- Jumped packets still reach `SeekGate` (which can fix a start without a keyframe), and `Served` follows a bogus sample, so a later failed
+  seek resumes there.
+- A server that answers `206 bytes 0-N/*` with the whole body gives an unknown length: no resume key and no size hint for FFmpeg, and the end
+  of such a file depends on a 416 (a server that answers 200 at the end gives a fatal error).
+
+### Subtitle files
+
+- Two files with the same language get the same label.
+- A Retry restores a file track by its index only, so it shifts if the folder changes meanwhile.
+- One bad packet empties a file.
+- UTF-16 without a BOM and UTF-32 fail (safely). On a Windows set to a UTF-8 locale (code page 65001) the ANSI fallback is
+  UTF-8, so a legacy Windows-1252 file shows replacement characters.
+
+### Opening and Play next
+
+- Picking a non-media file through "All files" shows "Playback stopped unexpectedly" with a Retry that can't help.
+- Play next: a scan result that lands after the Finished card is up adds Play next to it. The folder is listed for films too.
+
+### Media controls
+
+- The previous item's timeline lingers after a replace that fails.
+- The flyout may offer a seek bar that does nothing (owner check pending).
+
+### Single instance and logs
+
+- A launch posted just before the close can still be lost if the dispatcher stops. The relaunch can race a later launch for the instance
+  key. A failed HDR restore plus the early relaunch can leave HDR on until the next launch.
+- The Dolby decoder hint is deferred while another notice shows, and is not checked again after an audio switch.
+- Stall lines are kept at Info only for a pipeline's first stall, and a failed redirect leaves no trace without `--log`.
+
+### Tests
+
+- `SyntheticClips.Generate` waits for the ffmpeg CLI without a hang guard (a starved encode can take minutes).
 
 ## Engine
 
@@ -57,8 +92,6 @@ release pipeline. Left over:
 
 ### Resilience
 
-- A short 206 with `bytes a-b/*` (unknown total length) is treated as end of file, which would end playback early on such a server.
-- A bogus forward demux timestamp can latch and end a lane under pressure; cap timestamp jumps.
 - The stall message says "8000 ms" when the give-up budget cut the stall short.
 - Every `HttpRequestException` is retried, DNS and TLS failures included.
 - A stall on a server that ignores Range requests is fatal; revisit.
@@ -67,10 +100,8 @@ release pipeline. Left over:
 ### Containers, codecs and tracks
 
 - MPEG-TS: HEVC/H.264 with empty extradata fails at open; H.264 in TS has unit coverage only; the parameter-set prefix lands before the AUD.
-- The hvcC header is copied wholesale (SEI arrays included) as the keyframe prefix; filter it to VPS/SPS/PPS.
 - AV1 has no av1C sequence header handling and no fixture; unverified.
 - ADTS detection uses the "empty extradata" heuristic; sniff the 0xFFF sync word instead.
-- There is no PCM drain at end of stream, so decoder-delay codecs lose their last frame.
 - The format whitelist limits the containers Marquee opens; extend it deliberately.
 - TrueHD Atmos is detected only from the track title; consider "TrueHD and (profile 30 or title)" (unverified with FFmpeg 8).
 - Norwegian language codes don't match each other (`nb`, `no`, `nn`; `nob`, `nor`); add a macrolanguage alias table.
@@ -85,7 +116,7 @@ release pipeline. Left over:
 - Cue replay holds the cue lock while it runs, `Dispose` waits for it, and it ignores `_disposed`.
 - After a seek, if Media Foundation re-enters cues out of order, a cue without a duration joins the next cue instead of being replaced (`CueRouter.Enter`).
 - A cue whose exit never arrives stays on screen until newer cues or a seek clear it (no path that loses an exit is known).
-- `--log` logs every cue on every track; log only the presented track.
+- `--log` logs every cue on every track (now a detailed line, so only with `--log`); log only the presented track.
 
 ### Audio switching
 
@@ -105,8 +136,6 @@ release pipeline. Left over:
 
 ## App
 
-- A one-time hint when Dolby's "Dolby Digital Plus decoder for PC OEMs" package is missing (not built; Atmos silently falls back to the 5.1 bed).
-- One subtitle-track failure (`new TimedMetadataTrack` or `ExternalTimedMetadataTracks.Add`) fails the whole playback; wrap each track in its own try/catch.
 - When a switch hold ends without the switch, the panel and the followed subtitle show the new audio track while the old one plays; on `AudioSwitchEnded`, reset to `SelectedAudio` and re-run the subtitle rule unless the pick is explicit.
 - Watch again can be swallowed while a skip is in flight or a paused audio switch is held at the end; release the coalescer on MediaEnded, or let Watch again cancel it.
 - `VolumeKeys` re-reads `MediaPlayer.Volume` each step, and 5 % cubed may read back as 0 and pin ↑; hold the shown percent instead.
@@ -122,7 +151,6 @@ release pipeline. Left over:
 - Space before the player has a source (during the HDR wait) calls `Play()` on an empty player (harmless), and ignored presses log nothing.
 - Auto-HDR: the restore file's read-modify-write isn't locked across processes and its `.tmp` path is shared (single instance removes the race).
 - Auto-HDR: kept restore entries never expire, so a monitor that never returns is logged at every launch.
-- Auto-HDR: every window move queries the full display configuration (compare HMONITOR first and debounce), and the HDR switch runs on the UI thread (about a 1 s freeze).
 - Auto-HDR: the "set enabled" log doesn't confirm that the display mode actually became HDR.
 - Hardening: the `LaunchArgs` catch should also cover `UnauthorizedAccessException` and `NotSupportedException`.
 - Logs: starvation and buffering-line lines can come out in reverse order; "buffering line: hidden" is also logged on error; "queued" is logged for null skips.
@@ -130,9 +158,8 @@ release pipeline. Left over:
 - `DispatcherQueue` use is inconsistent (the cached `_ui` versus the property).
 - Seek-test mode: buffering is true on every seek (low signal), one seek can count as both a pass and a stall, and `RaiseSeekLanded` has no disposed check.
 - Overlay-check mode: the timer starts before the first frame, and the overlays are hit-testable.
-- Tidy-ups: the panel (`PanelKey` re-renders, getter side effects, brushes, the glyph, the `MoveFocus` precondition); `CursorGrid` makes a cursor per show; `_tick.Start()` on every render; ruling numbers in comments; `StatusOverlay`'s name (it no longer draws).
+- Tidy-ups: the panel (`PanelKey` re-renders, getter side effects, brushes, the glyph, the `MoveFocus` precondition); `CursorGrid` makes a cursor per show; ruling numbers in comments; `StatusOverlay`'s name (it no longer draws).
 - Single instance: a relative path in a redirected launch resolves against the running Marquee's working directory, not the launching shell's (Stremio passes absolute paths; a typed relative path from another folder fails to open).
-- Single instance: a launch that arrives while the running Marquee is closing is lost (it redirects, then `OnRedirected` returns on `_closed`); needs a design decision (wait and start a new instance, or hand it to the next one).
 
 ## Tests
 

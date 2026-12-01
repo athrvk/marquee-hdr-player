@@ -10,6 +10,7 @@ How Marquee works, for contributors and curious users. Diagrams come first; the 
 ```mermaid
 flowchart LR
   S["Stremio"] -->|"one http(s) URL, often in an .m3u"| M["Marquee"]
+  F["Local video files"] -->|"Explorer, drop, Open file, Ctrl+O"| M
   M -->|"compressed HEVC + Dolby Vision tags"| W["Windows Media Foundation"]
   M -->|"compressed E-AC-3 when Dolby's decoder is installed"| W
   M -->|"PCM for audio Windows can't decode"| W
@@ -17,7 +18,7 @@ flowchart LR
   W --> H["Dolby Atmos for Headphones"]
 ```
 
-Stremio picks the stream and hands over a URL. Marquee reads the bytes itself, uses FFmpeg **only to demux** (and to decode audio
+Stremio picks the stream and hands over a URL, or you open a video file yourself. Marquee reads the bytes itself, uses FFmpeg **only to demux** (and to decode audio
 Windows can't), and hands compressed video and Dolby audio straight to Windows. Windows' own decoders do the hard parts: the Dolby
 Vision plugin drives the display, and Dolby's decoder renders Atmos objects.
 
@@ -28,6 +29,7 @@ flowchart TB
   subgraph App["Marquee.App (WinUI 3)"]
     MW["MainWindow: keys, Retry, auto-HDR calls"]
     MPL["MediaPipeline: one open of the media"]
+    MC["MediaControls: Windows media keys and flyout"]
     V["Views: ScreenView, BottomBar, IntermissionCard, NoticeLine, StatusOverlay, SubtitleOverlay, TrackPanel"]
   end
   subgraph Core["Marquee.Core (no UI)"]
@@ -39,16 +41,19 @@ flowchart TB
     SC["Screen: ScreenModel, CardModel, PlaybackStatus"]
     DI["Display: HdrSession, WindowsHdrDisplay"]
     ID["Identity, Resume, Launch, AppData: TitleChain, ResumeTracker, Registration, AppPaths"]
+    LG["Logging: SessionLog, LogMasker, LogRotation"]
   end
   IO --> DX --> PB
   VA --> PB
   PB -->|"MediaStreamSource"| MP["MediaPlayer + MediaPlayerElement"]
   MPL --> PB
   MW --> MPL
+  MW --> MC
   MW --> SC
   SC --> V
   MW --> DI
   MW --> ID
+  MW --> LG
 ```
 
 The rule of thumb: **every decision lives in Core and is unit-tested**; the app only wires events and draws.
@@ -61,17 +66,18 @@ The rule of thumb: **every decision lives in Core and is unit-tested**; the app 
 | `src/Marquee.Core/Demux` | FFmpeg through a custom AVIO context (`AvioBridge`), `MediaDemuxer`, `StreamInfo`, `DoviConfig` |
 | `src/Marquee.Core/Video` | `VideoFormatBuilder` (HEVC/H.264/AV1 to Windows), `HevcBitstream` (Annex-B), `DolbyVisionSupport` |
 | `src/Marquee.Core/Audio` | `AudioRouter` (compressed or PCM), `PcmDecoder`, `DolbyDecoderProbe`, `ChannelMasks` |
-| `src/Marquee.Core/Playback` | `PacketPump`, `SeekGate`, `MarqueeSource`, `SkipCoalescer`, `PlaybackStatus`, `RetryPoint`, `ErrorMessages` |
+| `src/Marquee.Core/Playback` | `PacketPump`, `SeekGate`, `MarqueeSource`, `SkipCoalescer`, `PlaybackStatus`, `RetryPoint`, `ErrorMessages`, `MediaControlsModel`, `LocalSource` |
 | `src/Marquee.Core/Tracks` | `TrackCatalog`, `TrackRanking`, `TrackSelection`, `TrackCycle`, `PanelModel`, `LanguageTag` |
-| `src/Marquee.Core/Subtitles` | `SubtitleDecoder`, `SubtitleText` (plain text), `SubtitleCue`, `CueRouter` |
+| `src/Marquee.Core/Subtitles` | `SubtitleDecoder`, `SubtitleText` (plain text), `SubtitleCue`, `CueRouter`; the subtitle files next to a video: `SidecarFiles` (find and label), `SidecarReader`, `SubtitleEncoding` |
 | `src/Marquee.Core/Screen` | `ScreenModel`, `CardModel`, `Notices`, `VolumeCurve` |
 | `src/Marquee.Core/Display` | Auto-HDR: `HdrSession`, `HdrContent`, `WindowsHdrDisplay` |
 | `src/Marquee.Core/AppData` | `AppPaths` (every path in one place), `FirstRunStore` (first-run state and the auto-HDR consent) |
-| `src/Marquee.Core/Identity` | `TitleChain`, `ReleaseName`, `CinemetaClient` and its cache: what is playing |
+| `src/Marquee.Core/Identity` | `TitleChain`, `ReleaseName`, `CinemetaClient` and its cache: what is playing; `NextEpisode`: the next file in the folder |
+| `src/Marquee.Core/Logging` | `SessionLog` (the always-on file), `LogMasker`, `LogRotation` |
 | `src/Marquee.Core/Resume` | `ResumeStore`, `ResumePolicy`, `ResumeTracker`: where you left off |
-| `src/Marquee.Core/Launch` | `Registration` and `RegistrationEntries` (per-user registry, behind `IRegistryWriter`), `ActivationArgs` (a redirected launch's command line; `LaunchArgs` itself is in `Core`) |
+| `src/Marquee.Core/Launch` | `Registration` and `RegistrationEntries` (per-user registry for `.m3u` and the video types, behind `IRegistryWriter`), `ActivationArgs` (a redirected launch's command line; `LaunchArgs` itself is in `Core`) |
 | `src/Marquee.Core/Native` | `FFmpegRuntime`: loads the FFmpeg 8 DLLs and refuses a non-LGPL build |
-| `src/Marquee.App` | The window, the views, `MediaPipeline`, `Program` and `SingleInstance`, the ready screen and first-run card, and the check modes (`OverlayCheck`, `SeekTest`, `VolumeCheck`) |
+| `src/Marquee.App` | The window, the views, `MediaPipeline`, `MediaControls`, `AppLog`, `Program` and `SingleInstance`, the ready screen and first-run card, and the check modes (`OverlayCheck`, `SeekTest`, `VolumeCheck`) |
 | `installer/`, `.github/workflows/` | The per-user Inno Setup script and the `Release` workflow |
 | `tests/Marquee.Core.Tests` | xUnit tests; `Fixtures/SyntheticClips.cs` makes the test media with the ffmpeg CLI |
 | `docs/` | This document, the [designs](design/), the normative [DV and Atmos recipe](dolby-vision-and-atmos.md), [research](research/), [acceptance results](acceptance/) and [open items](open-items.md) |
@@ -239,7 +245,8 @@ stateDiagram-v2
   Retrying --> Streaming: bytes flow again
   Retrying --> Retrying: backoff 0.5, 1, 2, 4, then 4 s
   Retrying --> Failed: 90 s of continuous failure
-  Streaming --> Failed: 416 or another 4xx
+  Streaming --> Failed: 416 on the first request, or another 4xx
+  Streaming --> [*]: 416 past an unknown total is the end of file
   Failed --> [*]: error card with Retry
 ```
 
@@ -250,8 +257,14 @@ stateDiagram-v2
 | Read-ahead | 64 MB ahead of the demuxer; a seek outside the window drops it | `ReadAheadSource` |
 | Give up | after 90 s of failed retries | `ResilientHttpSource` |
 | Retried | stalls, connection errors, HTTP 404 and 5xx | `ResilientHttpSource` |
-| Fatal at once | HTTP 416 and other 4xx | `ResilientHttpSource` |
+| Fatal at once | HTTP 416 and other 4xx, except the end of an unknown-length resource (below) | `ResilientHttpSource` |
+| End of file | A 416 on a later request, past the end of a resource whose total is unknown (`206 bytes a-b/*`) | `ResilientHttpSource` |
 | Pump overflow | 64 MiB, soft extension to 256 MiB only in the exact stall state | `PacketPump` |
+
+A server that answers `206 bytes a-b/*` never says how long the file is, so a short answer is not the end. The end shows as an empty 206 or as a
+416 on the next range. Past the end of a resource whose total is unknown, a 416 on a continuation request means end of file. A 416
+on the first request, or within a known total, stays fatal. (An M6 deviation from the playback design; see
+[m6-local-files.md](design/m6-local-files.md), "Decisions during the build".)
 
 ### The 1 s buffering rule
 
@@ -262,7 +275,7 @@ read-ahead keeps the picture going through an outage. A failed source ends starv
 **A held Play is not a pause** (`PlayIntent`, kept by both `PlaybackStatus` and `ScreenModel`). Media Foundation holds a Play while
 a start is open (a seek's Starting deferral waiting on the network; Media Foundation re-seeks on its own, too) and keeps reporting
 Paused. It applies the last Play or Pause once the start lands (Buffering, Paused, then Playing). So a Play asked for, by the
-user's toggle, Windows' media keys (`CommandManager`, handled by the app) or the app's own start (first open, Retry, resume, Watch
+user's toggle, Windows' media keys (through `MediaControls`, section 10) or the app's own start (first open, Retry, resume, Watch
 again), counts as playing until the player reports Playing: no paused card, the 1 s rule counts, and the next toggle pauses. The
 app never re-issues Play.
 
@@ -384,6 +397,8 @@ media source. While paused, Media Foundation holds the switch until Play.
 - `CueRouter` (UI thread) decides what's on screen: the presented track's active cues, oldest first, at most two lines, never a cue
   cut in half. Switching subtitles is just `CueRouter.Show`, with no seek.
 
+- **Subtitle files** next to a local video join the same list; see section 10.
+
 ### The panel
 
 `T` (or the language chip, or the bar's button) opens a sheet on the right: AUDIO rows, then SUBTITLES with Off. The current choice
@@ -419,7 +434,7 @@ stateDiagram-v2
 | Bar contents | Progress line (thickens on hover, click or drag to seek, seeks on release), current time, panel button, remaining time (click for total) |
 | Cursor | Hides after 2 s still; always shown with a card or the panel |
 | Paused card | Dims the frame to about 45%; "PAUSED" plus chips: DOLBY VISION / HDR10 / HLG, ATMOS / 7.1 / 5.1 / STEREO, language and "· CC" (`CardModel`) |
-| Finished card | "Finished" with Watch again (a seek to 0, then Play) and Close |
+| Finished card | "Finished" with Watch again (a seek to 0, then Play) and Close. When the next episode is in the same folder: an "Up next: S1 · E5" line and **Play next** first (section 10) |
 | Error card | One friendly line (`ErrorMessages`, never an exception name) with Retry and Close |
 | Notice line | A short line such as "Audio · English · Dolby Atmos" or "Volume 60%"; fades after 1.5 s; a new one replaces it |
 | Player errors | Delayed 1 s, so the source's clearer error can replace them |
@@ -438,7 +453,9 @@ stateDiagram-v2
 | C | Subtitles on / off |
 | M | Mute |
 | ↑ / ↓ | Volume ±5% (a cubic curve, as mpv does), or move in the open panel |
-| Enter | Pick in the panel; Retry or Watch again on those cards |
+| Enter | Pick in the panel; Retry on the error card; Play next (when offered) or Watch again on the Finished card |
+| Ctrl+O | Windows' file picker, at any time |
+| Home | Undo a resume (back to 0) |
 
 ### Retry
 
@@ -490,7 +507,8 @@ sequenceDiagram
   M1->>M1: fill the cards, apply resume
 ```
 
-- **Registration** (`Registration`, `RegistrationEntries` in `Core/Launch`): per user only (HKCU). The `.m3u` / `.m3u8` ProgId, Open
+- **Registration** (`Registration`, `RegistrationEntries` in `Core/Launch`): per user only (HKCU). The `.m3u` / `.m3u8` ProgId
+  (`Marquee.m3u`) and, since M6, a second ProgId `Marquee.video` ("Marquee video") for `.mkv .mp4 .m4v .mov .webm .ts .m2ts .avi`, with Open
   with entries, Capabilities, a Default apps entry, an App Paths entry and an Applications entry. The rows are data behind
   `IRegistryWriter`, so tests use a fake registry. A **Release** launch writes them only when they are missing or point at an exe
   that no longer exists; it never takes over a valid registration, and never touches `UserChoice` or `UserChoiceLatest`. `--register` takes them over for
@@ -503,7 +521,7 @@ sequenceDiagram
   brings the window forward. Check modes, `--register` and `--unregister` never redirect.
 - **The `--` contract:** `Marquee.exe -- <http(s) url>` always means "play this"; everything after `--` is the source. The exe
   name and this form don't change meaning, so a future native Stremio option can rely on them.
-- **No source:** the ready screen ("Play something in Stremio and it opens here") with a small "Setup" link. The **first-run
+- **No source:** the ready screen ("Play something in Stremio, or drop a video here") with small "Open file" and "Setup" links. The **first-run
   card** sits on top of it until Marquee is the user's `.m3u` default (read from `UserChoiceLatest`, then `UserChoice`) or the card is dismissed (dismissal is per version, so it can return after an update until Marquee is the default). It holds
   the two setup steps and the auto-HDR consent toggle; the choice is saved at once in `FirstRunStore`. Only one card shows at a
   time.
@@ -569,7 +587,119 @@ The version comes from the tag. The installer is per user (no administrator), ru
 Dolby codecs and no audio device, so tests that play media through Media Foundation carry `Category=Playback` and run locally
 before a tag instead (see "Releasing" in [CONTRIBUTING.md](../CONTRIBUTING.md)).
 
-## 10. Testing
+## 10. Local files (M6)
+
+How a video file gets in, how its subtitle files and next episode are found, how Windows' media keys are handled, and what the log
+keeps. The design is [m6-local-files.md](design/m6-local-files.md).
+
+### The open flow
+
+Every way in ends at one **replace** path, the one a Stremio hand-off already used: it saves the playing item's resume point, keeps
+or switches auto-HDR for the new item, and resets the title and the panel.
+
+```mermaid
+flowchart LR
+  X["Explorer: double-click, Open with"] --> L["Launch, or a single-instance redirect"]
+  D["Drop on the window"] --> R["Replace the current item"]
+  O["Open file link, Ctrl+O"] --> R
+  L --> R
+  R --> C{"Local path?"}
+  C -->|"missing, a folder, empty or unreadable"| E["Error card: Marquee can't open this file<br/>Close only, no Retry"]
+  C -->|"readable, or an http(s) URL"| P["MediaPipeline.Open"]
+  P --> S["Subtitle files: find, read, decode<br/>before the item is built"]
+  P --> T["Title chain + Cinemeta<br/>off the open path"]
+  P --> N["Next-episode scan of the folder<br/>off the open path"]
+  S --> I["Playback item"]
+  I --> Pl["Playing"]
+  Pl -->|"MediaEnded"| F{"Next episode known?"}
+  F -->|"yes"| FN["Finished: Play next, Watch again, Close"]
+  F -->|"no"| FF["Finished: Watch again, Close"]
+  FN -->|"Play next"| R
+```
+
+- A **drop** opens the first file with a video extension or `.m3u` / `.m3u8`; the rest are ignored. WinUI never delivers a drop the
+  window refused, so an unsupported drag shows "Marquee can't open that file" as it enters, and the copy cursor shows only for a file
+  Marquee can open.
+- **`Ctrl+O` and Open file** use Windows' file picker, owned by the window. Playback keeps going under it. A second request waits for
+  the open picker.
+- A **playlist** plays its first playable entry: http(s), or local (absolute, relative to the playlist's folder, or a `file:` URI).
+- A local path is checked first (`LocalSource.Check`), so a missing or unreadable file gets its own line instead of "Playback stopped
+  unexpectedly" with a Retry that can't help.
+- A launch that arrives while Marquee is closing is not lost: the closing instance starts a new Marquee with that source (through
+  `ArgumentList`) once it has released the instance key.
+
+### Subtitle files: the sidecar reader
+
+```mermaid
+flowchart LR
+  V["Video path"] --> F["SidecarFiles.Find<br/>name, tags, caps"]
+  F -->|"at most 20 files, 5 MB each"| R["SidecarReader: bytes to UTF-8<br/>(BOM, valid UTF-8, else the ANSI page)"]
+  R --> D["Private FFmpeg demuxer + decoder<br/>from memory, formats srt, ass, webvtt"]
+  D --> C["SubtitleCue list"]
+  C --> TR["File tracks after the embedded ones<br/>label + ' · file'"]
+  TR --> K["TrackRanking.PickSubtitle<br/>untagged file = your language"]
+```
+
+- `SidecarFiles.Find` matches `<base name>[.tag...].srt|ass|ssa|vtt` in the video's folder (top level, case-insensitive) and reads the
+  tags: a language (code or English name), `forced`, `sdh` / `cc`, and `hi` (hearing impaired after a language, Hindi when it is the only
+  language-like tag). Unknown tags stay in the label.
+- `SidecarReader` never touches a playing source: its demuxer and decoder belong to the one read and are disposed with it, and it
+  reads only through an in-memory `IByteSource`, with the format whitelist `srt,ass,webvtt`. A file that fails to read or parse is skipped
+  and logged; it never fails the playback.
+- All of it happens on the open path, before the playback item is built (tracks added later are not presented). The cues go to
+  `TimedMetadataTrack`s like embedded ones. Cue times are used as they are on the 0-based timeline.
+- **Auto-pick:** the M3 rule, with one change: a file with no language tag counts as your language. An embedded track wins a tie.
+  One track failing to load (embedded or file) is left out of the catalog; it never fails the playback.
+
+### Up next
+
+`NextEpisode.Find` runs off the open path for a local file whose name parses as a series episode. It lists the video files in the same
+folder (not subfolders; samples excluded), keeps those of the same show (the same normalised title, years agreeing), and picks the one
+with the smallest (season, episode) after the current one. A gap still offers the later episode; two files claiming the same episode
+offer none. The Finished card's "Up next" line takes the episode name from Cinemeta's series meta (`CinemetaClient` keeps the whole
+season map; the cache format is version 2). If the scan has not finished, or the item is a Stremio stream, there is no Play next.
+
+### Media keys and the media flyout
+
+```mermaid
+flowchart LR
+  I["PlayIntent + the card"] --> M["MediaControlsModel.From<br/>status, enabled buttons"]
+  M --> MC["MediaControls<br/>SystemMediaTransportControls for the window"]
+  T["Title block"] --> MC
+  MC -->|"Play / Pause"| I
+  MC -->|"Next"| PN["Play next"]
+```
+
+`MediaPlayer.CommandManager` is off. `MediaControls` drives the window's `SystemMediaTransportControls` itself from the play intent
+(`MediaControlsModel`, a pure mapping): **Playing** while the intent is Play, a held Play included; Paused for a Pause; Stopped on the
+Finished and error cards; Closed with no item. Play and Pause go through the intent, so a held Play is never toggled off by a key that
+Windows sent as Play. Next is enabled only while **Play next** is offered. Previous, fast-forward, rewind and seeking are off. The
+flyout shows the cards' title ("Northbound" and "S1 · E3 · Episode name", or a film and its year) and a timeline updated on seeks and
+on the bottom bar's tick. If the controls can't be created, the log says so and the keys do nothing; playback is unaffected.
+
+### The session log
+
+```mermaid
+flowchart LR
+  L["AppLog line"] --> D{"Detailed line?"}
+  D -->|"yes, and no --log"| X["dropped"]
+  D -->|"no, or --log"| M["LogMasker"]
+  M --> W["SessionLog: marquee_date_time_pid.log<br/>open for the session, 10 MB cap"]
+  S["Start of a playing instance"] --> RP["LogRotation: keep the newest 10"]
+```
+
+- **Who writes:** the Marquee that plays. A launch that redirects, and `--register` / `--unregister`, write a file only with `--log`;
+  the running instance logs the redirect (`activation:` lines).
+- **Files:** `marquee_yyyyMMdd_HHmmss_<pid>.log`, or `marquee-dev_...` for a Debug build, in `AppPaths`' logs folder. The session holds
+  its file open (readable, not deletable), so rotation can't remove a live log. At start the playing instance deletes all but the
+  newest 10 of its kind. A file stops at 10 MB, and its last line says so.
+- **Two levels:** normal lines always (open, streams, HDR, state changes, seeks, retries, errors); detailed lines (per cue, per sample,
+  repeated stall lines) only with `--log`.
+- **The mask**, applied to every line: in an `http(s)` URL the query becomes `?...` and a path segment of at least 16 hex or 24 base64url
+  characters becomes `<id>`; `%USERPROFILE%` becomes `~`; any other local path keeps only its file name (also in exception text);
+  `DISPLAY#...` keeps its first segment. File names and titles stay.
+
+## 11. Testing
 
 | Practice | How |
 |---|---|
