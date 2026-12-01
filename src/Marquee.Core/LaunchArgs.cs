@@ -11,9 +11,9 @@ public sealed record LaunchArgs(string? Source, bool Log, bool OverlayCheck, boo
 
     /// <summary>
     /// The first non-flag argument is the source, or the first argument after <c>--</c> (nothing after <c>--</c> is a flag);
-    /// a <c>.m3u</c>/<c>.m3u8</c> file is replaced by its first http(s) entry. No source is not an error (the ready screen);
-    /// throws <see cref="ArgumentException"/> only for a check mode without a source, and <see cref="InvalidDataException"/>
-    /// for a playlist with no http(s) entry.
+    /// a <c>.m3u</c>/<c>.m3u8</c> file is replaced by its first playable entry (http(s) URL, file: URI, absolute or playlist-relative path).
+    /// No source is not an error (the ready screen); throws <see cref="ArgumentException"/> only for a check mode without a source,
+    /// and <see cref="InvalidDataException"/> for a playlist with nothing to play.
     /// </summary>
     public static LaunchArgs Parse(string[] args)
     {
@@ -42,7 +42,7 @@ public sealed record LaunchArgs(string? Source, bool Log, bool OverlayCheck, boo
         if (source is null && (overlayCheck || seekTest || volumeCheck))
             throw new ArgumentException("A check mode needs a source. Usage: Marquee.exe [--log] [--overlay-check] [--seek-test] [--volume-check] [--] <file | http(s) url | .m3u>");
 
-        if (source is not null && IsPlaylist(source)) source = FirstHttpEntry(source);
+        if (source is not null && IsPlaylist(source)) source = FirstPlayableEntry(source);
         return new LaunchArgs(source, log, overlayCheck, seekTest, volumeCheck, register, unregister);
     }
 
@@ -53,13 +53,24 @@ public sealed record LaunchArgs(string? Source, bool Log, bool OverlayCheck, boo
     private static bool IsHttp(string s) =>
         s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || s.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
 
-    private static string FirstHttpEntry(string playlistPath)
+    /// <summary>
+    /// The first non-blank, non-<c>#</c> line: an http(s) URL as is, a <c>file:</c> URI as its local path, an absolute path as is,
+    /// a relative path resolved against the playlist's folder. Existence is not checked here.
+    /// </summary>
+    private static string FirstPlayableEntry(string playlistPath)
     {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(playlistPath)) ?? "";
         foreach (var raw in File.ReadLines(playlistPath))
         {
             var line = raw.Trim();
-            if (line.Length > 0 && line[0] != '#' && IsHttp(line)) return line;
+            if (line.Length == 0 || line[0] == '#') continue;
+            if (IsHttp(line)) return line;
+            if (line.StartsWith("file:", StringComparison.OrdinalIgnoreCase) &&
+                Uri.TryCreate(line, UriKind.Absolute, out var fileUri) && fileUri.IsFile)
+                return fileUri.LocalPath;
+            try { return Path.GetFullPath(Path.Combine(dir, line)); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { /* not a path: skip */ }
         }
-        throw new InvalidDataException($"The playlist '{Path.GetFileName(playlistPath)}' has no http(s) entry.");
+        throw new InvalidDataException($"The playlist '{Path.GetFileName(playlistPath)}' has nothing to play.");
     }
 }
