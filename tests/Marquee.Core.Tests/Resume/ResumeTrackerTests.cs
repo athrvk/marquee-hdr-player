@@ -34,6 +34,24 @@ public class ResumeTrackerTests : IDisposable
     }
 
     [Fact]
+    public void TrySaveNow_tells_whether_a_point_was_saved()
+    {
+        using var t = Tracker();
+        Assert.Null(t.TrySaveNow()); // not played, no identity
+        t.StartFor(_key);
+        Assert.Null(t.TrySaveNow()); // not played
+        t.OnPlaying();
+        Assert.Equal(new TimeSpan(0, 42, 10), t.TrySaveNow());
+        Assert.Equal(new TimeSpan(0, 42, 10), _store.Get(_key)?.Position);
+
+        _playback = null; // no times (the item is gone)
+        Assert.Null(t.TrySaveNow());
+        t.OnEnded();
+        _playback = (new TimeSpan(0, 50, 0), new TimeSpan(1, 50, 41));
+        Assert.Null(t.TrySaveNow()); // ended
+    }
+
+    [Fact]
     public void Start_comes_from_the_store_through_the_policy()
     {
         _store.Save(_key, new TimeSpan(0, 42, 10), new TimeSpan(1, 50, 41));

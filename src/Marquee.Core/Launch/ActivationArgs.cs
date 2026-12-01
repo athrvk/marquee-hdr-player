@@ -24,11 +24,19 @@ public static partial class ActivationArgs
         finally { LocalFree(argv); }
     }
 
-    /// <summary>Splits the arguments of a launch activation and drops a leading token that is the exe (ends in <c>.exe</c>).</summary>
-    public static string[] FromLaunchArguments(string arguments)
+    /// <summary>
+    /// Splits the arguments of a launch activation into the arguments after the exe.
+    /// <list type="bullet">
+    /// <item><paramref name="unpackaged"/> (no package identity): the arguments are the whole command line, so argv[0] is
+    /// always the exe, however it was typed (<c>marquee clip.mkv</c>, a quoted full path): it is dropped.</item>
+    /// <item>Packaged: the arguments come without the exe; a leading token that ends in <c>.exe</c> is still dropped.</item>
+    /// </list>
+    /// </summary>
+    public static string[] FromLaunchArguments(string arguments, bool unpackaged)
     {
         var parts = Split(arguments);
-        return parts.Length > 0 && parts[0].EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? parts[1..] : parts;
+        if (parts.Length == 0) return parts;
+        return unpackaged || parts[0].EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? parts[1..] : parts;
     }
 
     [LibraryImport("shell32.dll", EntryPoint = "CommandLineToArgvW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]

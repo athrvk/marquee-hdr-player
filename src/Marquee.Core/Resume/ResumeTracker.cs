@@ -91,22 +91,31 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
         SaveNow();
     }
 
-    public void SaveNow()
+    public void SaveNow() => TrySaveNow();
+
+    /// <summary>
+    /// <see cref="SaveNow"/>, telling whether a point was handed to the store (the position saved), or null when nothing
+    /// was: playback never started, it ended, the identity is unknown, or the playback has no times or duration.
+    /// </summary>
+    public TimeSpan? TrySaveNow()
     {
         ResumeKey? key;
         lock (_gate)
         {
-            if (!_playedOnce || _ended) return;
+            if (!_playedOnce || _ended) return null;
             key = _key;
         }
-        if (key is null) return;
+        if (key is null) return null;
         try
         {
-            if (playback() is { } p && p.Duration > TimeSpan.Zero) store.Save(key, p.Position, p.Duration);
+            if (playback() is not { } p || p.Duration <= TimeSpan.Zero) return null;
+            store.Save(key, p.Position, p.Duration);
+            return p.Position;
         }
         catch (Exception ex)
         {
             log?.Invoke($"resume save failed: {ex.Message}");
+            return null;
         }
     }
 

@@ -5,6 +5,7 @@ using Marquee.Core.AppData;
 using Marquee.Core.Demux;
 using Marquee.Core.Display;
 using Marquee.Core.Identity;
+using Marquee.Core.Launch;
 using Marquee.Core.Playback;
 using Marquee.Core.Resume;
 using Marquee.Core.Screen;
@@ -20,7 +21,15 @@ namespace Marquee.App;
 
 public sealed partial class MainWindow : Window
 {
-    readonly LaunchArgs? _launch;
+    // The current item's launch (set on the UI thread): the command line's, then each source a later launch hands over
+    // (design M5 "Single instance"). Null only when the command line couldn't be read and nothing was handed over since.
+    volatile LaunchArgs? _launch;
+    // Latest wins (M5): every open (the first, a Retry, a replacement) takes a ticket; after each await, an open whose
+    // ticket is no longer the latest disposes what it made and stops.
+    readonly OpenTicket _tickets = new();
+    // The current item has been set on the player by its first open (UI thread): a Retry from then on starts the new item
+    // at the failure point (the pending-start path); before then, a Retry is the item's first open (auto-HDR included).
+    bool _itemStarted;
     // App-wide services (paths, first-run state, registration, version), for the first-run card and the redirects.
     readonly AppServices _services;
     readonly MediaPlayer _player = new();
@@ -73,17 +82,19 @@ public sealed partial class MainWindow : Window
     // The local-name task (the title chain's steps 1-2), started once, at the first open of the item (a Retry reuses it);
     // a completed null in the check modes, which never ask for it. Both the resume key and the title come from it.
     Task<string?>? _localName;
-    // M5, resume (design "Resume"): one tracker per launched item, none in the check modes (which never resume or save).
-    // Its playback reads ShownTimes (from the timer thread too); after close, the times read just before it.
-    readonly ResumeTracker? _resume;
+    // M5, resume (design "Resume"): one tracker per launched item (a replacement makes a new one), none in the check modes
+    // (which never resume or save) or while nothing was given. Its playback reads ShownTimes (from the timer thread too)
+    // only while it is the window's tracker; after close, the times read just before it.
+    volatile ResumeTracker? _resume;
     volatile Tuple<TimeSpan, TimeSpan>? _closeTimes;
     // A resumed open's start seek has not landed yet: the tracker is told Playing only once it has (a pause or a close
     // before then must not save ~0:00 over the stored point). Guarded by _resumeGate with the player's Playing state.
     readonly object _resumeGate = new();
     bool _resumeLandPending, _isPlaying;
-    // Completed at the item's first MediaOpened: the late identity's 30 s count from it (ResumeTracker.OnOpened).
-    readonly TaskCompletionSource _firstOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    int _openedOnce; // 1 once the first MediaOpened has told the tracker (Interlocked)
+    // Completed at the item's first MediaOpened: the late identity's 30 s count from it (ResumeTracker.OnOpened). One per
+    // item: a replacement completes the old one (a late-identity worker still waiting on it then finds its item gone).
+    volatile TaskCompletionSource _firstOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    int _openedOnce; // 1 once the item's first MediaOpened has told the tracker (Interlocked)
     // Counts the user's seeks (UI thread; read by the late-identity worker): one between the tracker's late answer and the
     // jump on the UI thread drops the jump.
     int _userSeeks;
@@ -94,8 +105,7 @@ public sealed partial class MainWindow : Window
         _ui = DispatcherQueue;
         _services = services;
         _launch = launch;
-        if (launch is { IsCheckMode: false, Source: not null })
-            _resume = new ResumeTracker(services.Resume, TimeProvider.System, ResumeTimes, AppLog.Info);
+        if (launch is { IsCheckMode: false, Source: not null }) _resume = NewTracker();
         _display = display;
         _hdr = hdr;
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -105,9 +115,9 @@ public sealed partial class MainWindow : Window
         Player.SetMediaPlayer(_player);
         // The screen's views come first (the card's dim goes directly above the picture), then the panel above them all. In
         // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
-        // A launch-argument error has nothing to reopen: its error card has no Retry.
+        // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
-            () => _title, canRetry: launch is not null);
+            () => _title, canRetry: () => _launch?.Source is not null);
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowError);
         _panel = new TrackPanel(Root);
@@ -204,8 +214,9 @@ public sealed partial class MainWindow : Window
             : [];
 
     /// <summary>
-    /// A later launch, redirected to this Marquee (UI thread); <paramref name="args"/> is null when it gave no source. For
-    /// now it only brings the window to the front (a minimized one is restored first).
+    /// A later launch, redirected to this Marquee (UI thread); <paramref name="args"/> is null when it gave no source. The
+    /// window comes to the front (a minimized one is restored first). Without a source that is all: nothing is replaced.
+    /// With one, it replaces what is there (<see cref="Replace"/>).
     /// </summary>
     internal void OnRedirected(LaunchArgs? args)
     {
@@ -216,7 +227,145 @@ public sealed partial class MainWindow : Window
         Activate();
         // The redirecting launch allowed this process to take the foreground (AllowSetForegroundWindow).
         if (!SetForegroundWindow(_hwnd)) AppLog.Warn("activation: the window could not be brought to the front");
+        if (args?.Source is not null) Replace(args);
     }
+
+    /// <summary>
+    /// A source handed over by a later launch (UI thread; design M5 "Single instance"). Latest wins: its ticket makes every
+    /// open still under way stale. Then, before any await:
+    /// <list type="bullet">
+    /// <item>The ready screen (idle) goes for good: the source takes the first-open path, auto-HDR included. The first-run
+    /// card, if open, stays; closing it later never brings the ready screen back.</item>
+    /// <item>An item (playing, paused, finished, the error card, or still opening): its resume point is saved first, while
+    /// the bar's times still read it; then it is torn down as Retry does (unsubscribed, off the player, disposed on a worker)
+    /// and everything per item starts afresh: the status, the screen's opening rule and any error, the skips, the track
+    /// choice, the Retry point (a new epoch), the title, the resume tracker. The panel closes; the first-run card stays.</item>
+    /// </list>
+    /// The new item then opens under the same player as a first open does: the launch's auto-HDR rule (an HDR item after
+    /// SDR switches and waits for the display; SDR after an item this session switched restores now), its resume, its title.
+    /// </summary>
+    async void Replace(LaunchArgs args)
+    {
+        int ticket = _tickets.Begin();
+        try
+        {
+            if (_ready is { } ready)
+            {
+                ready.Hide();
+                _ready = null; // CloseFirstRun shows it again only while it exists
+                _screen.SetReady(false);
+                AppLog.Info($"ready screen: a {SourceKind(args.Source!)} was handed over; it opens as a first launch (the ready screen is gone)");
+            }
+            else AppLog.Info($"replace: the {DescribeItem()} item is replaced by a {SourceKind(args.Source!)}");
+
+            // 1. The resume point of what is there, while the bar's times still read it. Then that tracker stops (its timer
+            // can't save the new item's position under the old key: it reads nothing once it isn't the window's).
+            if (_resume is { } tracker)
+            {
+                AppLog.Info(tracker.TrySaveNow() is { } saved ? $"resume: saved at {Clock(saved)} (replace)" : "resume: nothing to save (replace)");
+                tracker.Dispose();
+            }
+
+            // 2. The old pipeline stops being current (its callbacks, and Media Foundation's failures for its item, are
+            // ignored from here on), as in Retry.
+            var old = _pipeline;
+            _pipeline = null;
+            _onPlayer = null;
+            _pendingStart = null;
+            ClosePanel("replace");
+            _ = _audioCycle.TakePending(null); // a queued A press belonged to the old item
+            old?.Unsubscribe();
+            if (old is not null)
+            {
+                try { _player.Source = null; }
+                catch (Exception ex) { AppLog.Warn($"replace: clearing the player's source failed: {ex.Message}"); }
+            }
+
+            // 3. A clean slate for the new item.
+            _skips.Release("replace");
+            _status.Reset();
+            _statusOverlay.Reset();
+            _screen.Retrying(false);
+            _screen.ClearError();
+            _screen.Reopening();
+            _playedOnce = false;
+            _subtitleOverlay.Show(null);
+            _carry = null;
+            _ = _retryPoint.Take(); // a new epoch: a capture the old pipeline still makes is ignored
+            _retryPoint.StartLanded(); // the new item starts from its own start, not the old failure's
+            _title = null;
+            _localName = null;
+            _itemStarted = false;
+            lock (_resumeGate)
+            {
+                _resumeLandPending = false;
+                _isPlaying = false;
+            }
+            var opened = _firstOpened;
+            _firstOpened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Interlocked.Exchange(ref _openedOnce, 0);
+            _resume = args.IsCheckMode ? null : NewTracker();
+            opened.TrySetResult(); // a late-identity worker still waiting for the old item wakes and finds it replaced
+            _launch = args;
+            Title = "Marquee";
+            _view.Refresh();
+
+            // 4. The old pipeline is disposed on a worker (disposing waits briefly for the pump thread).
+            if (old is not null)
+            {
+                await Task.Run(old.Dispose);
+                AppLog.Info("replace: the old pipeline is disposed");
+            }
+            if (_closed || Superseded(ticket)) return;
+
+            // 5. The new item, as a first open.
+            _opening = true;
+            try { await OpenAsync(args, ticket, TimeSpan.Zero, carry: null); }
+            finally
+            {
+                if (_tickets.IsLatest(ticket)) _opening = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"replace failed: {ex}");
+            if (!_closed && _tickets.IsLatest(ticket)) ShowError(ErrorMessages.Unexpected);
+        }
+    }
+
+    /// <summary>A new tracker for the current item: its playback reads the bar's times only while it is the window's.</summary>
+    ResumeTracker NewTracker()
+    {
+        ResumeTracker? tracker = null;
+        tracker = new ResumeTracker(_services.Resume, TimeProvider.System,
+            () => ReferenceEquals(_resume, tracker) ? ResumeTimes() : null, AppLog.Info);
+        return tracker;
+    }
+
+    /// <summary>
+    /// After an await: false while <paramref name="ticket"/> is the latest open's; otherwise a newer launch (or Retry) took
+    /// over, which is logged, and the caller stops.
+    /// </summary>
+    bool Superseded(int ticket)
+    {
+        if (_tickets.IsLatest(ticket)) return false;
+        AppLog.Info("open: superseded by a newer launch");
+        return true;
+    }
+
+    /// <summary>What the replaced item was doing, for the log.</summary>
+    string DescribeItem() => _screen.State switch
+    {
+        { Card: Card.Error } => "error card",
+        { Card: Card.Finished } => "finished",
+        { Card: Card.Paused } => "paused",
+        _ => _pipeline is null ? "opening" : "playing",
+    };
+
+    /// <summary>A stream or a file, for the log (never the address or the path).</summary>
+    static string SourceKind(string source) =>
+        source.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || source.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            ? "stream" : "file";
 
     // ---- The ready screen and the first-run card (design M5 "Launched with no source", "First-run card") ----
 
@@ -1048,28 +1197,38 @@ public sealed partial class MainWindow : Window
     /// <summary>The first open. Retry waits for it (a source can fail while auto-HDR is still being prepared).</summary>
     async Task StartAsync()
     {
-        AppLog.Info($"opening (overlayCheck={_launch!.OverlayCheck} volumeCheck={_launch.VolumeCheck})");
+        var launch = _launch!;
+        int ticket = _tickets.Begin();
+        AppLog.Info($"opening (overlayCheck={launch.OverlayCheck} volumeCheck={launch.VolumeCheck})");
         _opening = true;
-        try { await OpenAsync(TimeSpan.Zero, carry: null); }
-        finally { _opening = false; }
+        try { await OpenAsync(launch, ticket, TimeSpan.Zero, carry: null); }
+        finally
+        {
+            // A newer open (a replacement) owns the flag once it has taken over.
+            if (_tickets.IsLatest(ticket)) _opening = false;
+        }
     }
 
     /// <summary>
-    /// Opens a pipeline on the launch's media and plays it: the start, and every Retry.
+    /// Opens a pipeline on <paramref name="launch"/>'s media and plays it: an item's first open (the start, a replacement, a
+    /// source handed to the ready screen), and every Retry. <paramref name="ticket"/> is the open's (latest wins): after each
+    /// await, a stale open disposes what it made and stops (<see cref="Superseded"/>).
     /// <list type="bullet">
-    /// <item>The first successful open prepares the display (auto-HDR) and hooks the player, then plays from the start, as
-    /// before M4. A Retry after a failed first open is that first open.</item>
+    /// <item>An item's first successful open prepares the display (auto-HDR), hooks the player (once per window), decides the
+    /// resume, then plays. A Retry after a failed first open is that first open.</item>
     /// <item>Later (Retry) the player, the window and the HDR session are left as they are: no second auto-HDR, so Windows
     /// HDR is never toggled. The new item plays from <paramref name="start"/>, set once it has opened (see
-    /// <see cref="PlayRetried"/>), with the <paramref name="carry"/>'d track choice.</item>
+    /// <see cref="PlayPending"/>), with the <paramref name="carry"/>'d track choice.</item>
     /// <item>A failure shows the error card (never a type name) and keeps the start for the next Retry.</item>
     /// </list>
     /// </summary>
-    async Task OpenAsync(TimeSpan start, TrackCarry? carry)
+    async Task OpenAsync(LaunchArgs launch, int ticket, TimeSpan start, TrackCarry? carry)
     {
-        var launch = _launch!;
         // The epoch of this open: its pipeline's failures, and its own, record where the next Retry starts.
         int epoch = _retryPoint.Epoch;
+        // This item's tracker and first-opening signal: a replacement makes new ones, which this open never touches.
+        var tracker = _resume;
+        var firstOpened = _firstOpened;
         try
         {
             if (_env is not { } env)
@@ -1077,12 +1236,13 @@ public sealed partial class MainWindow : Window
                 env = await PlaybackEnvironment.DetectAsync(msg => AppLog.Warn($"environment: {msg}"));
                 AppLog.Info($"environment: dolbyVisionInstalled={env.DolbyVisionInstalled} dolbyDecoderPresent={env.DolbyDecoderPresent}");
                 _env = env;
+                if (_closed || Superseded(ticket)) return;
             }
 
             // The title chain's local steps run alongside the first open, on their own worker; playback never waits for them.
             // Started once per item (a Retry reuses the task), never in a check mode.
             var localName = _localName ??= launch.IsCheckMode ? Task.FromResult<string?>(null) : StartLocalName(launch.Source!);
-            bool firstOpen = !_playerHooked; // also a Retry after a failed first open: nothing has played yet
+            bool firstOpen = !_itemStarted; // also a Retry after a failed first open: nothing has played yet
 
             // Opening reads the container synchronously (a network source can block for a long time): keep it off the UI thread.
             // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see MediaPipeline.Open). There too,
@@ -1091,7 +1251,7 @@ public sealed partial class MainWindow : Window
             var pipeline = await Task.Run(() =>
             {
                 var opened = MediaPipeline.Open(launch.Source!, env, carry, _ui, IsCurrent);
-                if (firstOpen) resume = DecideResume(opened, localName);
+                if (firstOpen) resume = DecideResume(tracker, opened, localName);
                 return opened;
             });
             if (_closed)
@@ -1099,11 +1259,16 @@ public sealed partial class MainWindow : Window
                 pipeline.Dispose();
                 return;
             }
+            if (Superseded(ticket))
+            {
+                _ = Task.Run(pipeline.Dispose); // never attached; disposing waits briefly for the pump thread
+                return;
+            }
             pipeline.RetryEpoch = epoch;
             Attach(pipeline, launch.OverlayCheck);
-            IdentifyTitle(pipeline, localName);
+            IdentifyTitle(pipeline, launch, localName);
 
-            if (_playerHooked)
+            if (!firstOpen)
             {
                 // Retry: the item opens paused; PlayPending sets the start and plays once it has opened.
                 _pendingStart = new PendingStart(pipeline, start, Resume: false);
@@ -1114,13 +1279,20 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            // Auto-HDR: the display must be in HDR before the video opens, or Dolby Vision never engages.
-            await PrepareDisplayAsync(HdrContent.IsHdr(pipeline.Source.Video, env.DolbyVisionInstalled));
+            // Auto-HDR, the launch's rule for every item: the display must be in HDR before the video opens, or Dolby Vision
+            // never engages; SDR after an item this session switched HDR on for restores the user's setting now.
+            await PrepareDisplayAsync(HdrContent.IsHdr(pipeline.Source.Video, env.DolbyVisionInstalled), ticket);
             if (_closed) return;
+            // A newer launch replaced this item during the wait: it already took this (attached) pipeline down.
+            if (Superseded(ticket)) return;
 
-            HookPlayer();
-            _playerHooked = true;
-            _player.AudioCategory = MediaPlayerAudioCategory.Movie;
+            if (!_playerHooked)
+            {
+                HookPlayer();
+                _playerHooked = true;
+                _player.AudioCategory = MediaPlayerAudioCategory.Movie;
+            }
+            _itemStarted = true;
             // No audio track is selected here: the ranked track is the first descriptor, so it plays without a switch.
             if (resume.Start is { } resumeAt)
             {
@@ -1135,7 +1307,7 @@ public sealed partial class MainWindow : Window
                 return;
             }
             // The identity wasn't known yet: from 0, and the late identity may still jump once (within 30 s of opening).
-            if (_resume is not null && !resume.Decided) WatchLateIdentity(pipeline, localName);
+            if (tracker is not null && !resume.Decided) WatchLateIdentity(tracker, firstOpened, pipeline, localName);
             _onPlayer = pipeline;
             _player.Source = pipeline.Item;
             // From 0, with no start seek: nothing to wait for. (A Retry after a failed first open is this open; its start must
@@ -1151,6 +1323,8 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             AppLog.Error($"open failed: {ex}"); // the exception (type, message, stack) stays in the log
+            // A newer launch took over while this one was failing: its error card would cover the new item.
+            if (Superseded(ticket)) return;
             _retryPoint.Capture(epoch, null, null, TimeSpan.Zero); // a Retry's start that never landed is kept
             ShowError(ErrorMessages.ForOpen(ex));
         }
@@ -1170,11 +1344,12 @@ public sealed partial class MainWindow : Window
             AppLog.Info($"retry ({why}): ignored, an open is under way");
             return;
         }
-        if (_launch is null)
+        if (_launch is not { Source: not null } launch)
         {
             AppLog.Info($"retry ({why}): nothing to retry, no media was given");
             return;
         }
+        int ticket = _tickets.Begin();
         _opening = true;
         try
         {
@@ -1207,7 +1382,8 @@ public sealed partial class MainWindow : Window
                 await Task.Run(old.Dispose);
                 AppLog.Info("retry: the old pipeline is disposed");
             }
-            if (_closed) return;
+            // A launch handed over meanwhile replaced the item: its slate is not this Retry's to reset.
+            if (_closed || Superseded(ticket)) return;
             // 2. A clean slate: no failure, no starvation, the opening rule again, no stale subtitle line. (Retrying(true)
             // already dropped the error; the title is restored when the new pipeline attaches.)
             _skips.Release("retry");
@@ -1217,19 +1393,24 @@ public sealed partial class MainWindow : Window
             _playedOnce = false;
             _subtitleOverlay.Show(null);
             // 3. The new pipeline, from the start.
-            await OpenAsync(start, _carry);
+            await OpenAsync(launch, ticket, start, _carry);
         }
         catch (Exception ex)
         {
             AppLog.Error($"retry failed: {ex}");
+            if (Superseded(ticket)) return;
             _retryPoint.Capture(_retryPoint.Epoch, null, null, TimeSpan.Zero); // keeps this Retry's start for the next one
             ShowError(ErrorMessages.Unexpected);
         }
         finally
         {
-            _opening = false;
-            // Attach or a new error has ended the reconnecting state already; this only makes sure Retry never stays disabled.
-            _screen.Retrying(false);
+            // A newer open (a replacement) owns these once it has taken over.
+            if (_tickets.IsLatest(ticket))
+            {
+                _opening = false;
+                // Attach or a new error has ended the reconnecting state already; this only makes sure Retry never stays disabled.
+                _screen.Retrying(false);
+            }
         }
     }
 
@@ -1278,12 +1459,12 @@ public sealed partial class MainWindow : Window
     readonly record struct ResumeDecision(bool Decided, TimeSpan? Start);
 
     /// <summary>
-    /// On the worker that opened the first pipeline: if the local name has already arrived, the key (that name and the
-    /// media's length) is given to the tracker and the store says where to start. Never throws.
+    /// On the worker that opened the item's first pipeline: if the local name has already arrived, the key (that name and the
+    /// media's length) is given to the item's <paramref name="tracker"/> and the store says where to start. Never throws.
     /// </summary>
-    ResumeDecision DecideResume(MediaPipeline pipeline, Task<string?> localName)
+    ResumeDecision DecideResume(ResumeTracker? tracker, MediaPipeline pipeline, Task<string?> localName)
     {
-        if (_resume is null || !localName.IsCompleted) return new(false, null);
+        if (tracker is null || !localName.IsCompleted) return new(false, null);
         try
         {
             var key = ResumeKey.TryCreate(localName.IsCompletedSuccessfully ? localName.Result : null, pipeline.ContentLength);
@@ -1293,7 +1474,7 @@ public sealed partial class MainWindow : Window
                     $"length {(pipeline.ContentLength is null ? "unknown" : "known")}); nothing is resumed or saved");
                 return new(true, null);
             }
-            var start = _resume.StartFor(key);
+            var start = tracker.StartFor(key);
             AppLog.Info(start is { } s ? $"resume: opening at {Clock(s)}" : "resume: identity known, no saved point to resume");
             return new(true, start);
         }
@@ -1307,18 +1488,23 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// The first open played from 0 because the local name was still on its way (a slow or stalled Stremio server): once
     /// it arrives and the item has opened, on a worker, the tracker is given the key; if that is within 30 s of the opening
-    /// and no user seek came first, it jumps once to the saved point (on the UI thread). Never throws.
+    /// and no user seek came first, it jumps once to the saved point (on the UI thread). Nothing once a later launch has
+    /// replaced the item (its <paramref name="tracker"/> is no longer the window's). Never throws.
     /// </summary>
-    void WatchLateIdentity(MediaPipeline pipeline, Task<string?> localName)
+    void WatchLateIdentity(ResumeTracker tracker, TaskCompletionSource firstOpened, MediaPipeline pipeline, Task<string?> localName)
     {
-        var tracker = _resume!;
         _ = Task.Run(async () =>
         {
             try
             {
                 var name = await localName.ConfigureAwait(false);
-                await _firstOpened.Task.ConfigureAwait(false);
+                await firstOpened.Task.ConfigureAwait(false);
                 if (_closed) return;
+                if (!ReferenceEquals(_resume, tracker))
+                {
+                    AppLog.Info("resume: identity arrived for an item a later launch replaced; ignored");
+                    return;
+                }
                 var key = ResumeKey.TryCreate(name, pipeline.ContentLength);
                 if (key is null)
                 {
@@ -1458,9 +1644,9 @@ public sealed partial class MainWindow : Window
     /// the cleaned file name). The answer reaches the cards on the UI thread only while <paramref name="pipeline"/> is still
     /// the window's; playback never waits for it. Not in the overlay check, whose title phase shows an invented title.
     /// </summary>
-    void IdentifyTitle(MediaPipeline pipeline, Task<string?> localName)
+    void IdentifyTitle(MediaPipeline pipeline, LaunchArgs launch, Task<string?> localName)
     {
-        if (_title is not null || _launch is not { OverlayCheck: false, Source: { } source }) return;
+        if (_title is not null || launch is not { OverlayCheck: false, Source: { } source }) return;
         var token = _titleLookup.Token;
         _ = Task.Run(async () =>
         {
@@ -1579,7 +1765,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    async Task PrepareDisplayAsync(bool contentIsHdr)
+    /// <summary>
+    /// The launch's auto-HDR rule for an item (UI thread): <see cref="HdrSession.PrepareFor"/> before its item is set; when
+    /// it switched HDR on, wait for the display (<paramref name="ticket"/>: a newer launch ends the wait).
+    /// </summary>
+    async Task PrepareDisplayAsync(bool contentIsHdr, int ticket)
     {
         _contentIsHdr = contentIsHdr;
         if (_display.TargetForWindow(_hwnd) is not { } t)
@@ -1592,11 +1782,11 @@ public sealed partial class MainWindow : Window
             $"contentIsHdr={contentIsHdr} displayKind={CurrentColorKind()}");
         var stableId = _display.StableId(t);
         AppLog.Info($"hdr: stableId={stableId ?? "none"} resolvesBack={(stableId is null ? "n/a" : (_display.Resolve(stableId) == t).ToString())}");
-        if (_hdr.PrepareFor(t, contentIsHdr)) await WaitForHdrAsync();
+        if (_hdr.PrepareFor(t, contentIsHdr)) await WaitForHdrAsync(ticket);
     }
 
-    /// <summary>After a switch, give Windows up to 3 s to report the window's display as HDR.</summary>
-    async Task WaitForHdrAsync()
+    /// <summary>After a switch, give Windows up to 3 s to report the window's display as HDR (less once a newer open took over).</summary>
+    async Task WaitForHdrAsync(int ticket)
     {
         try
         {
@@ -1610,7 +1800,7 @@ public sealed partial class MainWindow : Window
                     return;
                 }
                 await Task.Delay(100);
-                if (_closed) return;
+                if (_closed || !_tickets.IsLatest(ticket)) return;
             }
             AppLog.Warn("hdr: display did not report HDR within 3 s, playing anyway");
         }
@@ -1654,8 +1844,9 @@ public sealed partial class MainWindow : Window
             var pipeline = _pipeline;
             pipeline?.PresentSubtitleTracks();
             // The item's first opening: a late identity's 30 s count from here. The tracker records it before the late-identity
-            // worker (which awaits _firstOpened) can run, or its answer would come before the opening and be lost.
-            if (Interlocked.Exchange(ref _openedOnce, 1) == 0)
+            // worker (which awaits _firstOpened) can run, or its answer would come before the opening and be lost. Not while a
+            // replacement has no pipeline yet: that opening was the replaced item's.
+            if (pipeline is not null && Interlocked.Exchange(ref _openedOnce, 1) == 0)
             {
                 _resume?.OnOpened();
                 _firstOpened.TrySetResult();

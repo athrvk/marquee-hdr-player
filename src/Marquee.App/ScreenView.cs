@@ -37,7 +37,7 @@ sealed class ScreenView
     readonly CursorGrid _root;
     readonly DispatcherQueue _queue;
     readonly bool _live;
-    readonly bool _canRetry;
+    readonly Func<bool> _canRetry;
     readonly Func<(TimeSpan Position, TimeSpan Duration)?> _times;
     readonly Func<IReadOnlyList<Chip>> _chips;
     readonly Func<TitleInfo?> _title;
@@ -57,7 +57,7 @@ sealed class ScreenView
     IReadOnlyList<Chip> _cardChips = [];
     TitleInfo? _cardTitle;
     string? _cardError;
-    bool _cardRetrying;
+    bool _cardRetrying, _cardCanRetry;
     (string? Text, NoticeSpot Spot) _shownNotice;
     Windows.Foundation.Point? _lastPointer;
 
@@ -65,10 +65,11 @@ sealed class ScreenView
     /// <param name="chips">The paused card's chips for the current selection.</param>
     /// <param name="title">What's playing (the paused card's title block, the Finished line), or null while unknown. When it
     /// changes, the window calls <see cref="Refresh"/>: a card showing then is redrawn with it.</param>
-    /// <param name="canRetry">False when there is nothing to reopen (no media was given): the error card has no Retry.</param>
+    /// <param name="canRetry">Read each time the error card is drawn (UI thread): false while there is nothing to reopen (no
+    /// media was given, and none was handed over since), so the error card has no Retry.</param>
     public ScreenView(CursorGrid root, ScreenModel model, DispatcherQueue queue, bool live,
         Func<(TimeSpan Position, TimeSpan Duration)?> times, Func<IReadOnlyList<Chip>> chips, Func<TitleInfo?> title,
-        bool canRetry)
+        Func<bool> canRetry)
     {
         _root = root;
         _model = model;
@@ -261,13 +262,15 @@ sealed class ScreenView
         var title = state.Card is Card.Paused or Card.Finished ? _title() : null;
         var error = state.Card == Card.Error ? state.ErrorMessage : null;
         bool retrying = state.Card == Card.Error && state.Retrying;
-        if (state.Card == _cardKind && error == _cardError && retrying == _cardRetrying && chips.SequenceEqual(_cardChips)
-            && ReferenceEquals(title, _cardTitle)) return;
+        bool canRetry = state.Card == Card.Error && _canRetry();
+        if (state.Card == _cardKind && error == _cardError && retrying == _cardRetrying && canRetry == _cardCanRetry
+            && chips.SequenceEqual(_cardChips) && ReferenceEquals(title, _cardTitle)) return;
         _cardKind = state.Card;
         _cardChips = chips;
         _cardTitle = title;
         _cardError = error;
         _cardRetrying = retrying;
+        _cardCanRetry = canRetry;
         switch (state.Card)
         {
             case Card.Paused:
@@ -281,7 +284,7 @@ sealed class ScreenView
                 AppLog.Info($"screen: finished card \"{line}\"");
                 break;
             case Card.Error:
-                _card!.ShowError(error ?? "", !_canRetry ? RetryButton.Hidden : retrying ? RetryButton.Disabled : RetryButton.Enabled);
+                _card!.ShowError(error ?? "", !canRetry ? RetryButton.Hidden : retrying ? RetryButton.Disabled : RetryButton.Enabled);
                 break;
             default: _card!.Hide(); break;
         }

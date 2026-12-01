@@ -10,7 +10,9 @@ namespace Marquee.App;
 /// The running Marquee's side of single instance. A later launch's activation, redirected here, arrives on a background
 /// thread; it is read into launch args (only the source counts: flags in a redirected launch are ignored) and handed to the
 /// window on the UI thread. One that arrives before the window exists is kept and handed over by <see cref="Attach"/>.
-/// Nothing here may throw: an exception on the activation thread would take the running player down.
+/// Every hand-over is queued to the UI thread under <c>Gate</c> (queueing never blocks), so sources reach the window in the
+/// order they were taken here: a kept one can never arrive after a newer one. Nothing here may throw: an exception on the
+/// activation thread would take the running player down.
 /// </summary>
 static class SingleInstance
 {
@@ -20,6 +22,8 @@ static class SingleInstance
     static bool _hasPending;
     static LaunchArgs? _pending;
     static int _formatLogged;
+    // Unpackaged (no package identity): a redirected Launch activation's arguments are the whole command line, exe first.
+    static readonly bool Unpackaged = !PackageIdentity.HasIdentity();
 
     /// <summary>From Main, once this process owns the instance key.</summary>
     public static void Listen(AppInstance current) => current.Activated += OnActivated;
@@ -30,18 +34,15 @@ static class SingleInstance
     /// </summary>
     public static void Attach(DispatcherQueue ui, Action<LaunchArgs?> receiver)
     {
-        bool deliver;
-        LaunchArgs? pending;
         lock (Gate)
         {
             _ui = ui;
             _receiver = receiver;
-            deliver = _hasPending;
-            pending = _pending;
+            // Under the lock: an activation taken right after this one is queued behind it, never ahead.
+            if (_hasPending) Post(ui, receiver, _pending);
             _hasPending = false;
             _pending = null;
         }
-        if (deliver) Post(ui, receiver, pending);
     }
 
     static void OnActivated(object? sender, AppActivationArguments e)
@@ -60,8 +61,6 @@ static class SingleInstance
                 AppLog.Error($"activation: the redirected arguments could not be read: {ex.GetType().Name}: {ex.Message}");
             }
 
-            DispatcherQueue ui;
-            Action<LaunchArgs?> receiver;
             lock (Gate)
             {
                 if (_ui is null || _receiver is null)
@@ -72,10 +71,9 @@ static class SingleInstance
                     AppLog.Info("activation: redirected before the window exists, kept");
                     return;
                 }
-                ui = _ui;
-                receiver = _receiver;
+                // Under the lock, so the UI thread receives sources in the order they were taken here.
+                Post(_ui, _receiver, args);
             }
-            Post(ui, receiver, args);
         }
         catch (Exception ex)
         {
@@ -93,14 +91,16 @@ static class SingleInstance
             {
                 // An unpackaged launch's Arguments is the whole command line, the exe included. Never log the URL.
                 var raw = launch.Arguments ?? "";
-                // Once per process: what the redirected command line looks like (its length, and whether argv[0] is the exe).
+                // Once per process: what the redirected command line looks like (its length, and whether argv[0] ends in .exe;
+                // unpackaged, argv[0] is the exe however it was typed, and is dropped either way).
                 if (Interlocked.Exchange(ref _formatLogged, 1) == 0)
                 {
                     var parts = ActivationArgs.Split(raw);
                     var exeFirst = parts.Length > 0 && parts[0].EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
-                    AppLog.Info($"activation: launch arguments, {raw.Length} chars, argv[0] {(exeFirst ? "is the exe" : "is not an exe")}");
+                    AppLog.Info($"activation: launch arguments, {raw.Length} chars, argv[0] " +
+                        $"{(exeFirst ? "ends in .exe" : "does not end in .exe")}{(Unpackaged ? " (unpackaged: dropped)" : "")}");
                 }
-                argv = ActivationArgs.FromLaunchArguments(raw);
+                argv = ActivationArgs.FromLaunchArguments(raw, Unpackaged);
                 break;
             }
             case ExtendedActivationKind.File when e.Data is IFileActivatedEventArgs file:

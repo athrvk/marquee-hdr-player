@@ -106,6 +106,8 @@ item; the code names point into `src/` and `tests/`.
 - Seek-test mode: buffering is true on every seek (low signal), one seek can count as both a pass and a stall, and `RaiseSeekLanded` has no disposed check.
 - Overlay-check mode: the timer starts before the first frame, and the overlays are hit-testable.
 - Tidy-ups: the panel (`PanelKey` re-renders, getter side effects, brushes, the glyph, the `MoveFocus` precondition); `CursorGrid` makes a cursor per show; `_tick.Start()` on every render; ruling numbers in comments; `StatusOverlay`'s name (it no longer draws).
+- Single instance: a relative path in a redirected launch resolves against the running Marquee's working directory, not the launching shell's (Stremio passes absolute paths; a typed relative path from another folder fails to open).
+- Single instance: a launch that arrives while the running Marquee is closing is lost (it redirects, then `OnRedirected` returns on `_closed`); needs a design decision (wait and start a new instance, or hand it to the next one).
 
 ## Tests
 
