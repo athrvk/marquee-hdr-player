@@ -284,6 +284,7 @@ public sealed partial class MainWindow : Window
             // 3. A clean slate for the new item.
             _skips.Release("replace");
             _status.Reset();
+            _resume?.OnRetry(); // the one unfreeze of the resume tracker (the failed item's own Playing never does)
             _statusOverlay.Reset();
             _screen.Retrying(false);
             _screen.ClearError();
@@ -1452,6 +1453,7 @@ public sealed partial class MainWindow : Window
             // already dropped the error; the title is restored when the new pipeline attaches.)
             _skips.Release("retry");
             _status.Reset();
+            _resume?.OnRetry(); // the one unfreeze of the resume tracker (the failed item's own Playing never does)
             _statusOverlay.Reset();
             _screen.Reopening();
             _playedOnce = false;
@@ -1820,6 +1822,8 @@ public sealed partial class MainWindow : Window
         _status.OnStarvation(source.IsStarved);
         // Both can have happened before we subscribed: they are not replayed.
         _status.OnSourceState(source.SourceState);
+        if (source.SourceState is Marquee.Core.IO.SourceState.Failed)
+            OnSourceFailedSignal(pipeline, "the source had failed before it was attached (state)");
         if (source.EndedWith is { } ended)
         {
             if (ended == EndReason.SourceFailed) OnSourceFailedSignal(pipeline, "the source had failed before it was attached");
@@ -2007,7 +2011,11 @@ public sealed partial class MainWindow : Window
             _seekTest?.Abort("MediaEnded");
             // An end after a source failure is not an end (at the give-up Media Foundation can report one with the position at
             // the duration): no Finished card, the resume point stays, the error card stays.
-            if (!_status.OnMediaEnded(sourceFailed: onPlayer.Source.EndedWith == EndReason.SourceFailed))
+            bool sourceFailed = onPlayer.Source.EndedWith == EndReason.SourceFailed;
+            // Last fallback: no earlier signal reached the tracker. Freeze it now, with no live read (the position may have
+            // jumped); whatever the store holds stays.
+            if (sourceFailed) _resume?.OnSourceFailed(null);
+            if (!_status.OnMediaEnded(sourceFailed))
             {
                 AppLog.Warn("MediaEnded after a source failure: not an end, the error card and the resume point stay");
                 return;

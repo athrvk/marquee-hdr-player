@@ -101,6 +101,7 @@ public class GiveUpEndTests : IDisposable
         _status.Reset();
         _screen.Reopening();
         _screen.Retrying(false);
+        _tracker.OnRetry();
         _tracker.OnPlaying();
         _screen.OnPlaying();
         _position = new TimeSpan(0, 50, 0);
@@ -178,11 +179,35 @@ public class GiveUpEndTests : IDisposable
     public void Playing_after_a_retry_unfreezes_the_tracker_for_the_next_failure()
     {
         _tracker.OnSourceFailed((GoodPoint, Duration))?.Invoke();
+        _tracker.OnRetry();
         _tracker.OnPlaying(); // the retried item plays
         _position = new TimeSpan(0, 50, 0);
         _tracker.SaveNow();
         Assert.Equal(_position, _store.Get(_key)?.Position);
         Assert.NotNull(_tracker.OnSourceFailed((_position, Duration)));
+    }
+
+    [Fact]
+    public void The_failed_items_own_Playing_does_not_unfreeze_the_tracker()
+    {
+        _tracker.SaveNow();
+        _tracker.OnSourceFailed((GoodPoint, Duration))?.Invoke();
+        _tracker.OnPlaying(); // a held start lands as the pump ends; no Retry
+        _position = Duration; // the end's jump
+        _tracker.OnPaused();
+        _tracker.SaveNow();
+        _clock.Advance(ResumeTracker.SaveEvery * 3);
+        Assert.Equal(GoodPoint, _store.Get(_key)?.Position);
+    }
+
+    [Fact]
+    public void A_freeze_with_no_times_writes_nothing_and_keeps_what_the_store_holds()
+    {
+        _tracker.SaveNow();
+        Assert.Null(_tracker.OnSourceFailed(null)); // the MediaEnded handler's last fallback
+        _position = Duration;
+        _tracker.OnPaused();
+        Assert.Equal(GoodPoint, _store.Get(_key)?.Position);
     }
 
     [Fact]

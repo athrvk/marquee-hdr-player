@@ -26,9 +26,10 @@ release pipeline. Left over:
   position, fast-forward and rewind commands are still unhandled and bypass the skip coalescer.
 - The give-up freeze (resume tracker, Retry's start point) runs at the first failure signal: `SourceState.Failed` for an HTTP
   source, which is strictly before the pump ends the streams. A source with no such state (a failed local file read) and a
-  pipeline that had already failed when it was attached only have the `Ended` callback or the attach, after the streams ended,
-  so the bar's times there can already show Media Foundation's jump to the duration (the tracker then writes nothing for a
-  position at the duration, and the previous periodic save stays).
+  pipeline that had already failed when it was attached only have the `Ended` callback, the attach or (last) the `MediaEnded`
+  handler, after the streams ended. There a Paused save or a timer tick before the freeze can already have stored Media
+  Foundation's jump to the duration (the resume policy then refuses the point, so the next launch starts from 0), and the
+  bar's times can read about 0 after its teardown seek.
 - Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
 
 ## Engine

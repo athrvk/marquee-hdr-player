@@ -81,7 +81,6 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
             if (_disposed) return;
             _playedOnce = true;
             _ended = false;
-            _failed = false; // playing again (a Retry): the source works
             _timer ??= clock.CreateTimer(_ => SaveNow(), null, SaveEvery, SaveEvery);
         }
     }
@@ -110,6 +109,8 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
         try
         {
             if (playback() is not { } p || p.Duration <= TimeSpan.Zero) return null;
+            // Frozen while the position was read (a failure signal just after the first check): it may be post-jump.
+            lock (_gate) { if (_failed) return null; }
             store.Save(key, p.Position, p.Duration);
             return p.Position;
         }
@@ -123,8 +124,8 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
     /// <summary>
     /// The source gave up. Call it at the earliest failure signal, before Media Foundation can end its streams, with the bar's
     /// times read then (<paramref name="lastGood"/>). Synchronously: freezes the tracker (no timer tick, pause or close save
-    /// writes the jumped position, and <see cref="OnEnded"/> is ignored) until playback runs again
-    /// (<see cref="OnPlaying"/>, after a Retry). Returns the store write of the last good point, for the caller to run off
+    /// writes the jumped position, and <see cref="OnEnded"/> is ignored) until <see cref="OnRetry"/>
+    /// (the failed item's own Playing, a held start landing as the pump ends, never unfreezes it). Returns the store write of the last good point, for the caller to run off
     /// its thread (file I/O), or null when there is nothing to write (already frozen by an earlier signal, playback never
     /// started, no identity, no times, or the position is at or past the duration).
     /// </summary>
@@ -146,6 +147,15 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
             try { store.Save(key, p.Position, p.Duration); }
             catch (Exception ex) { log?.Invoke($"resume save failed: {ex.Message}"); }
         };
+    }
+
+    /// <summary>
+    /// A Retry is reopening the media: the one thing that unfreezes the tracker after <see cref="OnSourceFailed"/> (the new
+    /// pipeline's Playing then resumes the saves). Never from a Playing event: the failed item can report one.
+    /// </summary>
+    public void OnRetry()
+    {
+        lock (_gate) _failed = false;
     }
 
     public void OnEnded()
