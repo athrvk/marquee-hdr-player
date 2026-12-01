@@ -23,6 +23,17 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
     private readonly object _gate = new();
     private DisplayTarget? _switched;
     private bool _disposed;
+    private volatile bool _autoSwitch = true;
+
+    /// <summary>
+    /// The user's consent to switch Windows HDR on for HDR content. When false, <see cref="PrepareFor"/> (and so
+    /// <see cref="MoveTo"/>) never switches a display on; restoring what this session switched is unaffected.
+    /// </summary>
+    public bool AutoSwitch
+    {
+        get => _autoSwitch;
+        set => _autoSwitch = value;
+    }
 
     /// <summary>Gets <paramref name="target"/> ready for the content. Returns true when it switched HDR on.</summary>
     public bool PrepareFor(DisplayTarget target, bool contentIsHdr)
@@ -35,7 +46,21 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
                 if (_switched is { } previous && previous != target) RestoreLocked();
                 if (!contentIsHdr)
                 {
-                    Log($"hdr: {target} SDR content, setting left alone");
+                    if (_switched == target)
+                    {
+                        // An SDR item after an HDR item this session switched on: put it back now, not at exit.
+                        Log($"hdr: {target} SDR content after a switch, restoring now");
+                        RestoreLocked();
+                    }
+                    else
+                    {
+                        Log($"hdr: {target} SDR content, setting left alone");
+                    }
+                    return false;
+                }
+                if (!AutoSwitch)
+                {
+                    Log($"hdr: auto-switch is off, {target} left alone");
                     return false;
                 }
                 if (!display.IsHdrSupported(target))
