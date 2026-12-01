@@ -1675,6 +1675,18 @@ public sealed partial class MainWindow : Window
     static string Clock(TimeSpan t) => t.ToString(@"h\:mm\:ss");
 
     /// <summary>
+    /// The source failed (its state, its end, or already so when attached): freezes the resume tracker with the bar's last good
+    /// times, then records where a Retry starts. Idempotent per failure. No file I/O here (the source may hold a lock).
+    /// </summary>
+    void OnSourceFailedSignal(MediaPipeline pipeline, string why)
+    {
+        // Synchronous and first: read the bar's times and freeze the tracker before anything can save the jumped position;
+        // only the store write of the last good point goes to a worker (the source may hold a lock here).
+        if (_resume is { } tracker && tracker.OnSourceFailed(ShownTimes()) is { } write) _ = Task.Run(write);
+        CaptureRetryStart(pipeline.RetryEpoch, why); // before the release, which drops a seek's target
+    }
+
+    /// <summary>
     /// The first error of a failure (the source's, Media Foundation's, on any thread): records where a Retry starts, before
     /// the skips are released (which drops a seek's target). No file I/O here (the source may hold a lock).
     /// </summary>
@@ -1767,7 +1779,12 @@ public sealed partial class MainWindow : Window
             Log: msg => AppLog.Info($"core: {msg}"),
             SourceStateChanged: state =>
             {
-                if (Current()) _status.OnSourceState(state);
+                if (!Current()) return;
+                _status.OnSourceState(state);
+                // The earliest failure signal (for an HTTP source strictly before the pump ends the streams, so before Media
+                // Foundation can jump the position to the duration): freeze the resume tracker with the bar's last good times,
+                // and record where a Retry starts.
+                if (state is Marquee.Core.IO.SourceState.Failed) OnSourceFailedSignal(pipeline, "the source state failed");
             },
             // A sample request waiting on the pump or a seek in progress; the 1 s rule is in the model.
             StarvationChanged: s =>
@@ -1794,22 +1811,19 @@ public sealed partial class MainWindow : Window
                 if (!Current()) return;
                 if (reason == EndReason.SourceFailed)
                 {
-                    CaptureRetryStart(pipeline.RetryEpoch, "the source failed"); // before the release, which drops a seek's target
+                    OnSourceFailedSignal(pipeline, "the source failed"); // a fallback: the state signal came first for HTTP
                     AppLog.Error($"source failed: {detail}"); // raw detail: log only
                     _skips.Release("the source failed");
                 }
-                _status.OnEnded(reason, detail); // first: a MediaEnded from now on is no end
-                // The last good point is saved before anything can clear it (a file write: on a worker).
-                if (reason == EndReason.SourceFailed && _resume is { } failedTracker) _ = Task.Run(failedTracker.OnSourceFailed);
+                _status.OnEnded(reason, detail); // a MediaEnded from now on is no end
             }));
         _status.OnStarvation(source.IsStarved);
         // Both can have happened before we subscribed: they are not replayed.
         _status.OnSourceState(source.SourceState);
         if (source.EndedWith is { } ended)
         {
-            if (ended == EndReason.SourceFailed) CaptureRetryStart(pipeline.RetryEpoch, "the source had failed before it was attached");
+            if (ended == EndReason.SourceFailed) OnSourceFailedSignal(pipeline, "the source had failed before it was attached");
             _status.OnEnded(ended, source.EndDetail);
-            if (ended == EndReason.SourceFailed && _resume is { } failedTracker) _ = Task.Run(failedTracker.OnSourceFailed);
         }
         AppLog.Info($"streams: video={Describe(source.Video)} audio={Describe(source.Audio)}");
 
@@ -1993,13 +2007,13 @@ public sealed partial class MainWindow : Window
             _seekTest?.Abort("MediaEnded");
             // An end after a source failure is not an end (at the give-up Media Foundation can report one with the position at
             // the duration): no Finished card, the resume point stays, the error card stays.
-            if (!_status.OnMediaEnded())
+            if (!_status.OnMediaEnded(sourceFailed: onPlayer.Source.EndedWith == EndReason.SourceFailed))
             {
                 AppLog.Warn("MediaEnded after a source failure: not an end, the error card and the resume point stay");
                 return;
             }
             AppLog.Info("MediaEnded");
-            _screen.OnEnded(); // both drop a held Play with the item
+            _screen.OnEnded(); // the Finished card (the status above already dropped its held Play; the screen drops its own)
             // The end clears the item's resume entry (a file write: on a worker).
             if (_resume is { } tracker) _ = Task.Run(tracker.OnEnded);
         };

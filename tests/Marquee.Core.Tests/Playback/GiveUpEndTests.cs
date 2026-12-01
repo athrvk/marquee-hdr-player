@@ -55,7 +55,7 @@ public class GiveUpEndTests : IDisposable
     private void SourceFailed()
     {
         _status.OnEnded(EndReason.SourceFailed, "gave up");
-        _tracker.OnSourceFailed();
+        _tracker.OnSourceFailed((_position, Duration))?.Invoke(); // the bar's times at the failure signal
         _screen.OnSourceError(_status.Error!);
     }
 
@@ -134,5 +134,61 @@ public class GiveUpEndTests : IDisposable
     {
         _status.OnEnded(EndReason.EndOfMedia, null);
         Assert.True(_status.OnMediaEnded());
+    }
+
+    [Fact]
+    public void A_pause_save_before_the_failure_signal_is_overwritten_by_the_last_good_point()
+    {
+        _tracker.SaveNow();
+        _position = Duration; // Media Foundation ended its streams: the position jumped
+        _tracker.OnPaused(); // the end's Paused saves the jumped position
+        _tracker.OnSourceFailed((GoodPoint, Duration))?.Invoke(); // the bar's times read at the earliest failure signal
+        Assert.Equal(GoodPoint, _store.Get(_key)?.Position);
+    }
+
+    [Fact]
+    public void After_the_failure_signal_no_save_can_store_the_jumped_position()
+    {
+        _tracker.SaveNow();
+        var write = _tracker.OnSourceFailed((GoodPoint, Duration));
+        _position = Duration;
+        _tracker.OnPaused();
+        _tracker.SaveNow();
+        _clock.Advance(ResumeTracker.SaveEvery * 3); // the timer is stopped
+        write?.Invoke();
+        Assert.Equal(GoodPoint, _store.Get(_key)?.Position);
+    }
+
+    [Fact]
+    public void A_second_failure_signal_of_the_same_failure_does_nothing()
+    {
+        Assert.NotNull(_tracker.OnSourceFailed((GoodPoint, Duration)));
+        Assert.Null(_tracker.OnSourceFailed((Duration, Duration)));
+    }
+
+    [Fact]
+    public void A_failure_signal_with_the_position_at_the_duration_writes_nothing()
+    {
+        _tracker.SaveNow();
+        Assert.Null(_tracker.OnSourceFailed((Duration, Duration)));
+        Assert.Equal(GoodPoint, _store.Get(_key)?.Position);
+    }
+
+    [Fact]
+    public void Playing_after_a_retry_unfreezes_the_tracker_for_the_next_failure()
+    {
+        _tracker.OnSourceFailed((GoodPoint, Duration))?.Invoke();
+        _tracker.OnPlaying(); // the retried item plays
+        _position = new TimeSpan(0, 50, 0);
+        _tracker.SaveNow();
+        Assert.Equal(_position, _store.Get(_key)?.Position);
+        Assert.NotNull(_tracker.OnSourceFailed((_position, Duration)));
+    }
+
+    [Fact]
+    public void A_media_end_the_source_already_calls_a_failure_is_not_real_even_before_its_callbacks()
+    {
+        Assert.False(_status.OnMediaEnded(sourceFailed: true));
+        Assert.True(_status.OnMediaEnded(sourceFailed: false));
     }
 }

@@ -121,16 +121,31 @@ public sealed class ResumeTracker(ResumeStore store, TimeProvider clock, Func<(T
     }
 
     /// <summary>
-    /// The source gave up (SourceFailed): saves the last good point now, then stops saving and ignores <see cref="OnEnded"/>
-    /// until playback runs again (<see cref="OnPlaying"/>, after a Retry). Media Foundation can report the position jumped to
-    /// the duration, and an end after it, at the give-up: neither may overwrite or clear the point. File I/O: call it off the
-    /// source's thread.
+    /// The source gave up. Call it at the earliest failure signal, before Media Foundation can end its streams, with the bar's
+    /// times read then (<paramref name="lastGood"/>). Synchronously: freezes the tracker (no timer tick, pause or close save
+    /// writes the jumped position, and <see cref="OnEnded"/> is ignored) until playback runs again
+    /// (<see cref="OnPlaying"/>, after a Retry). Returns the store write of the last good point, for the caller to run off
+    /// its thread (file I/O), or null when there is nothing to write (already frozen by an earlier signal, playback never
+    /// started, no identity, no times, or the position is at or past the duration).
     /// </summary>
-    public void OnSourceFailed()
+    public Action? OnSourceFailed((TimeSpan Position, TimeSpan Duration)? lastGood)
     {
-        TrySaveNow();
-        lock (_gate) _failed = true;
+        ResumeKey? key;
+        bool write;
+        lock (_gate)
+        {
+            if (_failed) return null; // a later signal of the same failure
+            _failed = true;
+            key = _key;
+            write = _playedOnce && !_ended;
+        }
         StopTimer();
+        if (!write || key is null || lastGood is not { } p || p.Duration <= TimeSpan.Zero || p.Position >= p.Duration) return null;
+        return () =>
+        {
+            try { store.Save(key, p.Position, p.Duration); }
+            catch (Exception ex) { log?.Invoke($"resume save failed: {ex.Message}"); }
+        };
     }
 
     public void OnEnded()

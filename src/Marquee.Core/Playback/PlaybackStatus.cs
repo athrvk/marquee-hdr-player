@@ -75,15 +75,17 @@ public sealed class PlaybackStatus(TimeProvider clock) : IDisposable
     /// The player reports the media ended (MediaEnded): a pending Play goes with the item, as on the screen. Returns whether
     /// it is a real end. An end after (or with) a source failure is not one: at the give-up Media Foundation can raise it
     /// with the position jumped to the duration, and it must neither show Finished nor clear the resume point; the error
-    /// card stays. <see cref="Reset"/> (a Retry) makes the next end real again.
+    /// card stays. <see cref="Reset"/> (a Retry) makes the next end real again. <paramref name="sourceFailed"/> is the source's
+    /// own word (the pump records its end reason before it ends the streams), for a MediaEnded that beats the failure
+    /// callbacks.
     /// </summary>
-    public bool OnMediaEnded()
+    public bool OnMediaEnded(bool sourceFailed = false)
     {
         bool real = false;
         Update(() =>
         {
             _intent.Clear();
-            real = !_failed;
+            real = !_failed && !sourceFailed;
         });
         return real;
     }
