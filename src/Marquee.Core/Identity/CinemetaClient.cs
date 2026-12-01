@@ -28,6 +28,8 @@ public sealed partial class CinemetaClient(
         string? key = null;
         try
         {
+            // A title with no Latin letters or digits normalizes to nothing: it can't be matched safely, so don't ask.
+            if (Normalize(release.Title).Length == 0) return null;
             key = CacheKey(release);
             if (cache.TryGet(key, out var cached)) return cached;
 
@@ -84,7 +86,9 @@ public sealed partial class CinemetaClient(
             if (m.ValueKind != JsonValueKind.Object) continue;
             var mid = Str(m, "id");
             var name = Str(m, "name");
-            if (mid is null || name is null || Normalize(name) != wanted) continue;
+            if (mid is null || name is null) continue;
+            var normalized = Normalize(name);
+            if (normalized.Length == 0 || normalized != wanted) continue;
             var year = YearOf(Str(m, "releaseInfo"));
             if (release.Year is int ry && year is int y && Math.Abs(ry - y) > 1) continue;
             id = mid;

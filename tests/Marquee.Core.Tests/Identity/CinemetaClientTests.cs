@@ -223,4 +223,50 @@ public class CinemetaClientTests
         Assert.Equal("series|northbound||S1E3", CinemetaClient.CacheKey(CinemetaTestKit.NorthboundS1E3));
         Assert.Equal("movie|glass orchard|2021|", CinemetaClient.CacheKey(CinemetaTestKit.Movie("Glass Orchard", 2021)));
     }
+
+    [Fact]
+    public async Task A_title_that_normalizes_to_nothing_is_not_looked_up()
+    {
+        using var kit = new CinemetaTestKit();
+
+        var match = await kit.Client.LookupAsync(CinemetaTestKit.Movie("Северный", 2021));
+
+        Assert.Null(match);
+        Assert.Empty(kit.Stub.Requests);
+        Assert.False(File.Exists(kit.CachePath));
+    }
+
+    [Fact]
+    public async Task A_candidate_whose_name_normalizes_to_nothing_is_never_accepted()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.OrchardSearch, 200,
+                "{\"metas\":[{\"id\":\"tt0000007\",\"type\":\"movie\",\"name\":\"Северный\",\"releaseInfo\":\"2021\"}," +
+                "{\"id\":\"tt0000002\",\"type\":\"movie\",\"name\":\"Glass Orchard\",\"releaseInfo\":\"2021\"}]}")
+            .Respond(Base + "/meta/movie/tt0000002.json", 200, CinemetaTestKit.MovieMeta());
+
+        var match = await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", 2021));
+
+        Assert.Equal("tt0000002", match?.Id);
+        Assert.DoesNotContain(Base + "/meta/movie/tt0000007.json", kit.Stub.Requests);
+    }
+
+    [Fact]
+    public async Task Two_episodes_of_one_show_are_cached_separately()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.RespondNorthbound();
+        var s1e4 = new ReleaseInfo("Northbound", null, 1, [4], []);
+        kit.Stub.Respond(CinemetaTestKit.NorthboundMeta, 200,
+            "{\"meta\":{\"id\":\"tt0000001\",\"type\":\"series\",\"name\":\"Northbound\",\"videos\":[" +
+            "{\"season\":1,\"episode\":3,\"name\":\"The Pass\"},{\"season\":1,\"episode\":4,\"name\":\"The Ridge\"}]}}");
+
+        var third = await kit.Client.LookupAsync(CinemetaTestKit.NorthboundS1E3);
+        Assert.Equal(2, kit.Stub.Requests.Count);
+        var fourth = await kit.Client.LookupAsync(s1e4);
+
+        Assert.Equal(4, kit.Stub.Requests.Count);
+        Assert.Equal("The Pass", third?.EpisodeTitle);
+        Assert.Equal("The Ridge", fourth?.EpisodeTitle);
+    }
 }

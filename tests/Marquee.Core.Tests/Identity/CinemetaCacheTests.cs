@@ -70,4 +70,19 @@ public class CinemetaCacheTests
         Assert.NotEmpty(log);
         Assert.True(cache.TryGet("k", out _));
     }
+
+    [Fact]
+    public void A_null_entry_in_the_cache_file_does_not_stop_saving()
+    {
+        using var kit = new CinemetaTestKit();
+        Directory.CreateDirectory(Path.GetDirectoryName(kit.CachePath)!);
+        File.WriteAllText(kit.CachePath, "{\"k\":null}");
+
+        Assert.False(kit.Cache.TryGet("k", out _));
+        kit.Cache.PutAnswer("k2", Sample);
+
+        var fresh = new CinemetaCache(kit.CachePath, kit.Clock);
+        Assert.True(fresh.TryGet("k2", out var match));
+        Assert.Equal("tt0000002", match?.Id);
+    }
 }

@@ -86,9 +86,11 @@ public sealed class CinemetaCache(string path, TimeProvider clock, Action<string
         if (_entries is not null) return _entries;
         try
         {
-            _entries = File.Exists(path)
-                ? JsonSerializer.Deserialize<Dictionary<string, Entry>>(File.ReadAllText(path)) ?? []
+            var loaded = File.Exists(path)
+                ? JsonSerializer.Deserialize<Dictionary<string, Entry?>>(File.ReadAllText(path)) ?? []
                 : [];
+            // A null entry is malformed: drop it so it never blocks a write.
+            _entries = loaded.Where(kv => kv.Value is not null).ToDictionary(kv => kv.Key, kv => kv.Value!);
         }
         catch (Exception ex)
         {
