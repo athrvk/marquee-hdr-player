@@ -100,8 +100,12 @@ static class Program
         }
 
         // This process plays: it keeps the newest session files and writes its own (detailed with --log).
-        LogRotation.Prune(paths.Logs, Dev, log: AppLog.Warn);
+        // Logging never takes the player down: a failed prune is noted once the session log is open.
+        string? pruneFailed = null;
+        try { LogRotation.Prune(paths.Logs, Dev, log: AppLog.Warn); }
+        catch (Exception ex) { pruneFailed = ex.GetType().Name; }
         AppLog.Init(paths.Logs, detailed: flags.Log, Dev);
+        if (pruneFailed is not null) AppLog.Warn($"logs: old session files not pruned: {pruneFailed}");
         try
         {
             Application.Start(p =>

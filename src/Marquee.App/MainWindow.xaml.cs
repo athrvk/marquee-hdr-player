@@ -835,8 +835,8 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// Space: Retry while the error card shows (also when the open failed, so nothing is playing; nothing while a Retry is
-    /// reconnecting); Watch again while the Finished card shows; otherwise pause/play (<see cref="TogglePlay"/>). It works
-    /// with the panel open and leaves the panel alone.
+    /// reconnecting); the Finished card's primary while it shows (<see cref="FinishedPlay"/>: Play next when offered, else
+    /// Watch again); otherwise pause/play (<see cref="TogglePlay"/>). It works with the panel open and leaves the panel alone.
     /// </summary>
     void OnPlayPause(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
@@ -1055,7 +1055,7 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// Enter: picks in the open panel; else Retry while the error card shows (nothing while a Retry is reconnecting); else
-    /// Watch again while the Finished card shows; else it is left alone.
+    /// the Finished card's primary while it shows (<see cref="FinishedPlay"/>); else it is left alone.
     /// </summary>
     void OnEnterKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
@@ -1106,8 +1106,9 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// The next episode of <paramref name="source"/> (a local file) in its folder, looked for on a worker
     /// (<see cref="NextEpisode.FindOnDisk"/>; its season and episode from the found file's name). The answer is kept only
-    /// while this is still the item's latest scan (a replacement, or a Retry's new first open, supersedes it); a Finished card
-    /// already showing is redrawn with it. Never throws: a failure only means no Play next.
+    /// while this is still the item's latest scan (a replacement, or a Retry's new first open, supersedes it), and only while
+    /// the Finished card isn't showing yet: one found after the end is not offered (the design). Never throws: a failure only
+    /// means no Play next.
     /// </summary>
     async void FindNextEpisode(string source)
     {
@@ -1130,6 +1131,12 @@ public sealed partial class MainWindow : Window
             AppLog.Warn($"next episode: not looked for: {ex.GetType().Name}: {ex.Message}");
         }
         if (_closed || !ReferenceEquals(_nextScan, scan)) return;
+        // The design: an answer not ready by the end isn't offered. A Finished card already showing keeps no Play next.
+        if (found is not null && _screen.State.Card == Card.Finished)
+        {
+            AppLog.Info("next episode: found after the end; not offered");
+            return;
+        }
         _next = found;
         AppLog.Info(found is null ? "next episode: none in the folder" : $"next episode: S{found.Season} · E{found.Episode} in the folder");
         if (found is not null)
