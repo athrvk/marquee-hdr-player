@@ -31,20 +31,25 @@ public static class SidecarReader
             log?.Invoke($"Subtitle file not read (could not read the file): {name}: {ex.GetType().Name}");
             return [];
         }
-        return Read(content, streamIndex, log, name);
+        return ReadContent(content, streamIndex, SubtitleEncoding.SystemFallback, log, name);
     }
 
     /// <summary>Reads a subtitle file's content; the cues carry <paramref name="streamIndex"/> and come in time order.</summary>
     public static IReadOnlyList<SubtitleCue> Read(byte[] content, int streamIndex, Action<string>? log = null) =>
-        Read(content, streamIndex, log, null);
+        ReadContent(content, streamIndex, SubtitleEncoding.SystemFallback, log, null);
 
-    private static IReadOnlyList<SubtitleCue> Read(byte[] content, int streamIndex, Action<string>? log, string? name)
+    /// <summary>Reads a subtitle file's content with the encoding for invalid UTF-8 given (tests pin it).</summary>
+    internal static IReadOnlyList<SubtitleCue> Read(byte[] content, int streamIndex, System.Text.Encoding fallback, Action<string>? log) =>
+        ReadContent(content, streamIndex, fallback, log, null);
+
+    private static IReadOnlyList<SubtitleCue> ReadContent(
+        byte[] content, int streamIndex, System.Text.Encoding fallback, Action<string>? log, string? name)
     {
         var what = name is null ? "" : $": {name}";
         try
         {
             ArgumentNullException.ThrowIfNull(content);
-            using var source = new MemoryByteSource(SubtitleEncoding.ToUtf8(content));
+            using var source = new MemoryByteSource(SubtitleEncoding.ToUtf8(content, fallback));
 
             MediaDemuxer demuxer;
             try

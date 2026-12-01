@@ -102,7 +102,8 @@ public class SidecarReaderTests
         byte[] text = [0x43, 0x61, 0x66, 0xE9, 0x20, 0x64, 0xE9, 0x6A, 0xE0, 0x20, 0x76, 0x75];
         byte[] content = [.. Utf8("1\r\n00:00:01,000 --> 00:00:03,000\r\n"), .. text, .. Utf8("\r\n")];
 
-        var cue = Assert.Single(Read(content).Cues);
+        // Pinned to Windows-1252 through the seam, so the test doesn't depend on the machine's ANSI code page.
+        var cue = Assert.Single(SidecarReader.Read(content, Index, SubtitleEncoding.Windows1252, null));
         Assert.Equal("Café déjà vu", cue.Text);
     }
 

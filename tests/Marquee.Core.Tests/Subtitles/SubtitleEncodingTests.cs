@@ -34,12 +34,27 @@ public class SubtitleEncodingTests
             SubtitleEncoding.ToUtf8([.. Encoding.BigEndianUnicode.GetPreamble(), .. Encoding.BigEndianUnicode.GetBytes(Text)]));
     }
 
+    // "Café déjà vu" in Windows-1252 (the ANSI code page of an English system): é = E9, à = E0. Not valid UTF-8.
+    private static readonly byte[] Ansi = [0x43, 0x61, 0x66, 0xE9, 0x20, 0x64, 0xE9, 0x6A, 0xE0, 0x20, 0x76, 0x75];
+
     [Fact]
-    public void Invalid_UTF8_is_read_in_the_system_ANSI_code_page()
+    public void Invalid_UTF8_is_read_in_the_fallback_code_page()
     {
-        // "Café déjà vu" in Windows-1252 (the ANSI code page of an English system): é = E9, à = E0.
-        byte[] ansi = [0x43, 0x61, 0x66, 0xE9, 0x20, 0x64, 0xE9, 0x6A, 0xE0, 0x20, 0x76, 0x75];
-        Assert.Equal("Café déjà vu", Encoding.UTF8.GetString(SubtitleEncoding.ToUtf8(ansi)));
+        Assert.Equal("Café déjà vu", Encoding.UTF8.GetString(SubtitleEncoding.ToUtf8(Ansi, SubtitleEncoding.Windows1252)));
+    }
+
+    [Fact]
+    public void The_public_path_reads_invalid_UTF8_in_the_resolved_system_fallback()
+    {
+        Assert.Equal(SubtitleEncoding.ToUtf8(Ansi, SubtitleEncoding.SystemFallback), SubtitleEncoding.ToUtf8(Ansi));
+        Assert.NotEqual(65001, SubtitleEncoding.SystemFallback.CodePage);
+    }
+
+    [Fact]
+    public void A_UTF8_system_code_page_falls_back_to_Windows_1252()
+    {
+        Assert.Equal(1252, SubtitleEncoding.Resolve(new UTF8Encoding(false)).CodePage);
+        Assert.Equal(1252, SubtitleEncoding.Resolve(SubtitleEncoding.Windows1252).CodePage);
     }
 
     [Fact]
