@@ -1,0 +1,74 @@
+using Marquee.Core.Logging;
+
+namespace Marquee.Core.Tests.Logging;
+
+public class LogMaskerTests
+{
+    private static readonly string Profile = Path.Combine(Path.GetTempPath(), "profile-home").TrimEnd('\\');
+
+    private static string FakeDrivePath(string rest)
+    {
+        char drive = 'Q';
+        return $"{drive}:\\{rest}";
+    }
+
+    [Fact]
+    public void A_stremio_url_loses_its_id()
+    {
+        var line = "GET http://127.0.0.1:11470/" + new string('a', 40) + "/0 ok";
+        Assert.Equal("GET http://127.0.0.1:11470/<id>/0 ok", LogMasker.Mask(line, Profile));
+    }
+
+    [Fact]
+    public void A_long_base64url_segment_is_hidden()
+    {
+        var line = "https://example.test/" + new string('Z', 24) + "/x";
+        Assert.Equal("https://example.test/<id>/x", LogMasker.Mask(line, Profile));
+    }
+
+    [Fact]
+    public void A_query_string_is_hidden()
+    {
+        Assert.Equal("open https://example.test/video?…", LogMasker.Mask("open https://example.test/video?token=abc&x=1", Profile));
+    }
+
+    [Fact]
+    public void Short_path_segments_are_kept()
+    {
+        const string line = "http://127.0.0.1:11470/movie/tt0000001.json";
+        Assert.Equal(line, LogMasker.Mask(line, Profile));
+    }
+
+    [Fact]
+    public void The_profile_folder_becomes_a_tilde()
+    {
+        var path = Path.Combine(Profile, "Videos", "clip.mkv");
+        Assert.Equal("opening ~\\Videos\\clip.mkv", LogMasker.Mask("opening " + path, Profile));
+        Assert.Equal("opening ~\\videos\\clip.mkv", LogMasker.Mask("opening " + path.ToLowerInvariant(), Profile));
+    }
+
+    [Fact]
+    public void Another_local_path_keeps_only_its_file_name()
+    {
+        var path = FakeDrivePath("Media\\Shows\\clip.mkv");
+        Assert.Equal("opening …\\clip.mkv", LogMasker.Mask("opening " + path, Profile));
+
+        var unc = "\\\\server\\share\\dir\\other.mp4";
+        Assert.Equal("opening …\\other.mp4", LogMasker.Mask("opening " + unc, Profile));
+
+        var quoted = $"Could not find file '{FakeDrivePath("Media\\My Show\\clip one.mkv")}'.";
+        Assert.Equal("Could not find file '…\\clip one.mkv'.", LogMasker.Mask(quoted, Profile));
+    }
+
+    [Fact]
+    public void A_display_path_keeps_its_first_segment()
+    {
+        Assert.Equal("monitor DISPLAY#TSTx#…", LogMasker.Mask("monitor DISPLAY#TSTx#4&1a2b&0&UID1#{guid}", Profile));
+    }
+
+    [Fact]
+    public void A_line_without_anything_to_hide_is_unchanged()
+    {
+        Assert.Equal("seek to 12.5 s", LogMasker.Mask("seek to 12.5 s", null));
+    }
+}
