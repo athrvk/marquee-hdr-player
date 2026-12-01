@@ -98,7 +98,7 @@ public class TitleChainTests
 
         Assert.Null(await pending.WaitAsync(HangGuard));
         var after = stub.Count;
-        Assert.InRange(after, 2, 31);
+        Assert.Equal(30, after); // one request per virtual second, t = 0 .. 29
         clock.Advance(TimeSpan.FromSeconds(60));
         Assert.Equal(after, stub.Count);
     }
@@ -115,6 +115,26 @@ public class TitleChainTests
 
         Assert.Equal("Northbound.S01E03.mkv", await pending.WaitAsync(HangGuard));
         Assert.Equal(2, stub.Count);
+    }
+
+    [Fact]
+    public async Task A_dropped_connection_mid_answer_is_retried()
+    {
+        var stub = new SequenceHandler(
+            n => n switch
+            {
+                1 => throw new HttpRequestException("refused"),
+                2 => throw new IOException("connection reset"),
+                _ => (200, "{\"streamName\":\"Northbound.S01E03.mkv\"}"),
+            });
+        var clock = new RetryClock();
+        var chain = new TitleChain(clock, stub);
+
+        var pending = chain.LocalFileNameAsync("http://127.0.0.1:11470/testid/0");
+        await stub.RunUntilDoneAsync(pending, clock);
+
+        Assert.Equal("Northbound.S01E03.mkv", await pending.WaitAsync(HangGuard));
+        Assert.Equal(3, stub.Count);
     }
 
     [Fact]
@@ -146,7 +166,7 @@ public class TitleChainTests
     public async Task A_stalled_stats_request_gives_up_after_30_s()
     {
         var stub = new StubHttpHandler().Hang(StatsUrl);
-        var clock = new RetryClock();
+        var clock = new FakeTimeProvider();
         var chain = new TitleChain(clock, stub);
 
         var pending = chain.LocalFileNameAsync("http://127.0.0.1:11470/testid/0");
@@ -205,7 +225,10 @@ public class TitleChainTests
     {
         private readonly SemaphoreSlim _parked = new(0);
 
-        public Task WaitRetryTimer() => _parked.WaitAsync(HangGuard);
+        public async Task WaitRetryTimer()
+        {
+            if (!await _parked.WaitAsync(HangGuard)) throw new TimeoutException("The chain never parked on its retry wait.");
+        }
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {

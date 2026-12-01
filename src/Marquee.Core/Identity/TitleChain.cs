@@ -142,9 +142,10 @@ public sealed class TitleChain(TimeProvider clock, HttpMessageHandler? handler =
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
         try
         {
+            var logged = false;
             while (true)
             {
-                var name = await TryReadStreamNameAsync(stats, linked.Token).ConfigureAwait(false);
+                var name = await TryReadStreamNameAsync(stats, linked.Token, logFailure: !logged, () => logged = true).ConfigureAwait(false);
                 if (name is not null) return name;
                 await Task.Delay(StatsRetryInterval, clock, linked.Token).ConfigureAwait(false);
             }
@@ -156,7 +157,7 @@ public sealed class TitleChain(TimeProvider clock, HttpMessageHandler? handler =
     }
 
     /// <summary>One stats.json request: the file part of <c>streamName</c>, or null for any answer without a usable one.</summary>
-    private async Task<string?> TryReadStreamNameAsync(Uri stats, CancellationToken token)
+    private async Task<string?> TryReadStreamNameAsync(Uri stats, CancellationToken token, bool logFailure, Action failed)
     {
         try
         {
@@ -176,9 +177,11 @@ public sealed class TitleChain(TimeProvider clock, HttpMessageHandler? handler =
             var file = raw[(raw.LastIndexOfAny(['/', '\\']) + 1)..].Trim();
             return file.Length == 0 ? null : file;
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or IOException)
         {
-            log?.Invoke($"title chain: stats request failed ({ex.GetType().Name})");
+            // Logged once per item: the first failed attempt only.
+            if (logFailure) log?.Invoke($"title chain: stats request failed ({ex.GetType().Name})");
+            failed();
             return null;
         }
     }
