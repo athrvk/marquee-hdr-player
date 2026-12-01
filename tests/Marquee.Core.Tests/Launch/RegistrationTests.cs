@@ -55,7 +55,7 @@ public class RegistrationTests
         Assert.True(Has(@"Software\Microsoft\Windows\CurrentVersion\App Paths\Marquee.exe", null, Exe));
         Assert.True(Has(@"Software\Microsoft\Windows\CurrentVersion\App Paths\Marquee.exe", "Path", dir));
         Assert.True(Has(@"Software\Classes\Applications\Marquee.exe\shell\open\command", null, $"\"{Exe}\" \"%1\""));
-        Assert.Equal(13, rows.Count);
+        Assert.Equal(13 + 30, rows.Count);
     }
 
     [Fact]
@@ -242,7 +242,7 @@ public class RegistrationTests
     {
         var rig = new Rig();
         rig.Reg.SeedAll(Exe);
-        rig.Reg.DeleteTree(@"Software\Classes\Applications\Marquee.exe");
+        rig.Reg.DeleteTree(@"Software\Classes\Applications\Marquee.exe\shell");
         rig.Reg.ClearLog();
         Assert.True(rig.Make().EnsureOnLaunch());
         Assert.Equal(["set Software\\Classes\\Applications\\Marquee.exe\\shell\\open\\command|", "notify"], rig.Reg.Log);
@@ -288,5 +288,90 @@ public class RegistrationTests
         rig.Reg.Seed(UserChoiceKey, "ProgId", "VLC.m3u");
         rig.Reg.Seed(UserChoiceLatestKey, "ProgId", "Marquee.m3u");
         Assert.True(rig.Make().IsM3uDefault());
+    }
+
+    private const string VideoKey = @"Software\Classes\Marquee.video";
+    private const string SupportedTypesKey = @"Software\Classes\Applications\Marquee.exe\SupportedTypes";
+
+    /// <summary>True for the rows the video registration adds on top of the v0.5.0 (.m3u only) set.</summary>
+    private static bool IsVideoRow(RegistryValue r)
+        => r.SubKey.StartsWith(VideoKey, StringComparison.OrdinalIgnoreCase)
+        || r.SubKey.Equals(SupportedTypesKey, StringComparison.OrdinalIgnoreCase)
+        || (r.Name == "Marquee.video")
+        || (r.SubKey.EndsWith(@"\FileAssociations", StringComparison.OrdinalIgnoreCase)
+            && RegistrationEntries.VideoTypes.Contains(r.Name!));
+
+    [Fact]
+    public void Fresh_launch_writes_the_video_rows()
+    {
+        var rig = new Rig();
+        Assert.True(rig.Make().EnsureOnLaunch());
+        var reg = rig.Reg;
+        Assert.Equal("Marquee video", reg.GetString(VideoKey, null));
+        Assert.Equal($"\"{Exe}\",0", reg.GetString(VideoKey + @"\DefaultIcon", null));
+        Assert.Equal("Single", reg.GetString(VideoKey + @"\shell\open", "MultiSelectModel"));
+        Assert.Equal($"\"{Exe}\" \"%1\"", reg.GetString(VideoKey + @"\shell\open\command", null));
+        string[] videoTypes = [".mkv", ".mp4", ".m4v", ".mov", ".webm", ".ts", ".m2ts", ".avi"];
+        Assert.Equal(videoTypes, RegistrationEntries.VideoTypes);
+        foreach (var t in videoTypes)
+        {
+            Assert.Equal("", reg.GetString($@"Software\Classes\{t}\OpenWithProgids", "Marquee.video"));
+            Assert.Equal("Marquee.video", reg.GetString(@"Software\Marquee\Capabilities\FileAssociations", t));
+            Assert.Equal("", reg.GetString(SupportedTypesKey, t));
+        }
+        foreach (var t in new[] { ".m3u", ".m3u8" })
+            Assert.Equal("", reg.GetString(SupportedTypesKey, t));
+        Assert.Equal(new[] { ".m3u", ".m3u8" }, RegistrationEntries.FileTypes);
+        AssertAllRows(reg, Exe);
+    }
+
+    [Fact]
+    public void A_v050_registration_gains_the_video_rows_on_launch()
+    {
+        var rig = new Rig();
+        var all = RegistrationEntries.For(Exe);
+        foreach (var r in all.Where(r => !IsVideoRow(r))) rig.Reg.Seed(r.SubKey, r.Name, r.Value);
+        var newRows = all.Count(IsVideoRow);
+        Assert.Equal(30, newRows);
+        Assert.Equal(RegistrationState.Ours, rig.Make().Check());
+
+        Assert.True(rig.Make().EnsureOnLaunch());
+
+        Assert.Equal(newRows + 1, rig.Reg.WriteCount); // new rows + notify
+        Assert.Equal(1, rig.Notified);
+        AssertAllRows(rig.Reg, Exe);
+    }
+
+    [Fact]
+    public void Unregister_removes_the_video_rows_and_nothing_else()
+    {
+        var rig = new Rig();
+        rig.Reg.SeedAll(Exe);
+        rig.Reg.Seed(@"Software\Classes\.mkv\OpenWithProgids", "VLC.mkv", "");
+        rig.Existing.Add(Exe);
+        rig.Make().Unregister(() => { });
+        Assert.False(rig.Reg.HasAnyUnder(VideoKey));
+        Assert.False(rig.Reg.HasAnyUnder(@"Software\Marquee"));
+        Assert.False(rig.Reg.HasAnyUnder(@"Software\Classes\Applications\Marquee.exe"));
+        foreach (var t in RegistrationEntries.VideoTypes)
+            Assert.Null(rig.Reg.GetString($@"Software\Classes\{t}\OpenWithProgids", "Marquee.video"));
+        Assert.Equal("", rig.Reg.GetString(@"Software\Classes\.mkv\OpenWithProgids", "VLC.mkv"));
+        Assert.Equal(1, rig.Notified);
+    }
+
+    [Fact]
+    public void The_video_verb_opens_one_file_at_a_time()
+    {
+        var rig = new Rig();
+        rig.Make().EnsureOnLaunch();
+        Assert.Equal("Single", rig.Reg.GetString(VideoKey + @"\shell\open", "MultiSelectModel"));
+    }
+
+    [Fact]
+    public void Ownership_still_comes_from_the_m3u_command()
+    {
+        var rig = new Rig();
+        rig.Reg.Seed(VideoKey + @"\shell\open\command", null, $"\"{OtherExe}\" \"%1\"");
+        Assert.Equal(RegistrationState.Missing, rig.Make().Check());
     }
 }

@@ -13,7 +13,7 @@ public enum RegistrationState
 }
 
 /// <summary>
-/// Per-user (HKCU) registration of Marquee as a .m3u handler. Never touches <c>UserChoice</c> or <c>UserChoiceLatest</c> (read only) or any
+/// Per-user (HKCU) registration of Marquee as a .m3u and video-file handler. Never touches <c>UserChoice</c> or <c>UserChoiceLatest</c> (read only) or any
 /// other app's values. A packaged build is registered by its manifest, so it writes nothing.
 /// </summary>
 public sealed class Registration(
@@ -27,6 +27,7 @@ public sealed class Registration(
     private static readonly string[] OwnedTrees =
     [
         RegistrationEntries.ProgIdKey,
+        RegistrationEntries.VideoProgIdKey,
         RegistrationEntries.AppKey,
         RegistrationEntries.AppPathsKey,
         RegistrationEntries.ApplicationsKey,
@@ -115,6 +116,8 @@ public sealed class Registration(
         foreach (var tree in OwnedTrees) registry.DeleteTree(tree);
         foreach (var type in RegistrationEntries.FileTypes)
             registry.DeleteValue(RegistrationEntries.OpenWithProgidsKey(type), RegistrationEntries.ProgId);
+        foreach (var type in RegistrationEntries.VideoTypes)
+            registry.DeleteValue(RegistrationEntries.OpenWithProgidsKey(type), RegistrationEntries.VideoProgId);
         registry.DeleteValue(RegistrationEntries.RegisteredApplicationsKey, "Marquee");
         log?.Invoke("registration: removed");
         notifyAssociationsChanged();
