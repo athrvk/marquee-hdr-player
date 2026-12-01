@@ -284,7 +284,6 @@ public sealed partial class MainWindow : Window
             // 3. A clean slate for the new item.
             _skips.Release("replace");
             _status.Reset();
-            _resume?.OnRetry(); // the one unfreeze of the resume tracker (the failed item's own Playing never does)
             _statusOverlay.Reset();
             _screen.Retrying(false);
             _screen.ClearError();

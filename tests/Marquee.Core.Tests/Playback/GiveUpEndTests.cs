@@ -194,9 +194,9 @@ public class GiveUpEndTests : IDisposable
         _tracker.OnSourceFailed((GoodPoint, Duration))?.Invoke();
         _tracker.OnPlaying(); // a held start lands as the pump ends; no Retry
         _position = Duration; // the end's jump
+        _clock.Advance(ResumeTracker.SaveEvery * 3); // the save timer OnPlaying re-created ticks while frozen
         _tracker.OnPaused();
         _tracker.SaveNow();
-        _clock.Advance(ResumeTracker.SaveEvery * 3);
         Assert.Equal(GoodPoint, _store.Get(_key)?.Position);
     }
 
