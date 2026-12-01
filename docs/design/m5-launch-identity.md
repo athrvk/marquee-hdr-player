@@ -196,7 +196,9 @@ owner hasn't dismissed it for this version:
 
 `TitleChain` (Core) runs off the UI thread after the media opens; the cards fill in when it answers; playback never waits:
 
-1. For `http://127.0.0.1:11470/{id}/{fileIdx}` URLs: `GET .../{fileIdx}/stats.json` and read **only** `streamName`.
+1. For `http://127.0.0.1:11470/{id}/{fileIdx}` URLs: `GET .../{fileIdx}/stats.json` and read **only** `streamName`. A cold
+   stream has no `streamName` until Stremio has the torrent metadata, so the request is retried every 1 s until it names the
+   file, within the 30 s budget (acceptance finding 2026-12-01); after the budget the chain falls through to step 2.
 2. The URL's last path segment, percent-decoded, if it looks like a file name (has a media extension).
 3. The `Content-Disposition` filename (captured by the byte source on its first response).
 4. The container title (MKV segment title, from the demuxer).

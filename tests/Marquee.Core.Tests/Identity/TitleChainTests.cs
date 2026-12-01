@@ -60,12 +60,77 @@ public class TitleChainTests
     [InlineData("{}", 200)]
     [InlineData("{\"streamName\":42}", 200)]
     [InlineData("{\"streamName\":\"  \"}", 200)]
-    public async Task A_bad_stats_answer_is_no_name(string body, int status)
+    public async Task A_bad_stats_answer_is_no_name_once_the_budget_runs_out(string body, int status)
     {
-        var stub = new StubHttpHandler().Respond(StatsUrl, status, body);
-        var chain = new TitleChain(new FakeTimeProvider(), stub);
+        var stub = new SequenceHandler(_ => (status, body));
+        var clock = new RetryClock();
+        var chain = new TitleChain(clock, stub);
 
-        Assert.Null(await chain.LocalFileNameAsync("http://127.0.0.1:11470/testid/0"));
+        var pending = chain.LocalFileNameAsync("http://127.0.0.1:11470/testid/0");
+        await stub.RunUntilDoneAsync(pending, clock);
+
+        Assert.Null(await pending.WaitAsync(HangGuard));
+    }
+
+    [Fact]
+    public async Task A_cold_stream_is_named_once_stremio_knows_it()
+    {
+        var stub = new SequenceHandler(n => n < 3 ? (200, "{}") : (200, "{\"streamName\":\"Northbound.S01E03.The.Pass.mkv\"}"));
+        var clock = new RetryClock();
+        var chain = new TitleChain(clock, stub);
+
+        var pending = chain.LocalFileNameAsync("http://127.0.0.1:11470/testid/0");
+        await stub.RunUntilDoneAsync(pending, clock);
+
+        Assert.Equal("Northbound.S01E03.The.Pass.mkv", await pending.WaitAsync(HangGuard));
+        Assert.Equal(3, stub.Count);
+    }
+
+    [Fact]
+    public async Task A_stream_that_never_gets_a_name_gives_up_after_30_s()
+    {
+        var stub = new SequenceHandler(_ => (200, "{}"));
+        var clock = new RetryClock();
+        var chain = new TitleChain(clock, stub);
+
+        var pending = chain.LocalFileNameAsync("http://127.0.0.1:11470/testid/0");
+        await stub.RunUntilDoneAsync(pending, clock);
+
+        Assert.Null(await pending.WaitAsync(HangGuard));
+        var after = stub.Count;
+        Assert.InRange(after, 2, 31);
+        clock.Advance(TimeSpan.FromSeconds(60));
+        Assert.Equal(after, stub.Count);
+    }
+
+    [Fact]
+    public async Task A_transient_error_is_retried()
+    {
+        var stub = new SequenceHandler(n => n < 2 ? (503, "") : (200, "{\"streamName\":\"Northbound.S01E03.mkv\"}"));
+        var clock = new RetryClock();
+        var chain = new TitleChain(clock, stub);
+
+        var pending = chain.LocalFileNameAsync("http://127.0.0.1:11470/testid/0");
+        await stub.RunUntilDoneAsync(pending, clock);
+
+        Assert.Equal("Northbound.S01E03.mkv", await pending.WaitAsync(HangGuard));
+        Assert.Equal(2, stub.Count);
+    }
+
+    [Fact]
+    public async Task Caller_cancellation_ends_quietly()
+    {
+        var stub = new SequenceHandler(_ => (200, "{}"));
+        var clock = new RetryClock();
+        var chain = new TitleChain(clock, stub);
+        using var cts = new CancellationTokenSource();
+
+        var pending = chain.LocalFileNameAsync("http://127.0.0.1:11470/testid/0", cts.Token);
+        await stub.NextRequest(); // first answer is unnamed; the chain is now waiting to retry
+        cts.Cancel();
+
+        Assert.Null(await pending.WaitAsync(HangGuard));
+        Assert.Equal(1, stub.Count);
     }
 
     [Fact]
@@ -81,7 +146,7 @@ public class TitleChainTests
     public async Task A_stalled_stats_request_gives_up_after_30_s()
     {
         var stub = new StubHttpHandler().Hang(StatsUrl);
-        var clock = new FakeTimeProvider();
+        var clock = new RetryClock();
         var chain = new TitleChain(clock, stub);
 
         var pending = chain.LocalFileNameAsync("http://127.0.0.1:11470/testid/0");
@@ -133,5 +198,54 @@ public class TitleChainTests
         Assert.Equal("Container", TitleChain.Pick(" ", null, "Container"));
         Assert.Null(TitleChain.Pick(null, null, null));
         Assert.Equal("local.mkv", TitleChain.Pick("local.mkv", "cd.mkv", "Container"));
+    }
+
+    /// <summary>A fake clock that signals each time a 1 s timer (the retry wait) is created, so a test advances only once it is parked.</summary>
+    private sealed class RetryClock : FakeTimeProvider
+    {
+        private readonly SemaphoreSlim _parked = new(0);
+
+        public Task WaitRetryTimer() => _parked.WaitAsync(HangGuard);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == TimeSpan.FromSeconds(1)) _parked.Release();
+            return timer;
+        }
+    }
+
+    /// <summary>Answers each stats request from a script of (status, body) by request number; signals every request.</summary>
+    private sealed class SequenceHandler(Func<int, (int Status, string Body)> script) : HttpMessageHandler
+    {
+        private readonly SemaphoreSlim _seen = new(0);
+        private int _count;
+
+        public int Count => Volatile.Read(ref _count);
+
+        public Task NextRequest() => _seen.WaitAsync(HangGuard);
+
+        /// <summary>Drives the fake clock 1 s each time the chain parks on its retry wait, until the chain call finishes.</summary>
+        public async Task RunUntilDoneAsync(Task<string?> pending, RetryClock clock)
+        {
+            while (!pending.IsCompleted)
+            {
+                var parked = clock.WaitRetryTimer();
+                if (await Task.WhenAny(parked, pending) == pending) break;
+                await parked;
+                clock.Advance(TimeSpan.FromSeconds(1));
+            }
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var n = Interlocked.Increment(ref _count);
+            var (status, body) = script(n);
+            _seen.Release();
+            return Task.FromResult(new HttpResponseMessage((System.Net.HttpStatusCode)status)
+            {
+                Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json"),
+            });
+        }
     }
 }

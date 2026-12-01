@@ -13,8 +13,11 @@ public enum TitleStep { None, LocalFile, StremioStats, Url, ContentDisposition, 
 /// </summary>
 public sealed class TitleChain(TimeProvider clock, HttpMessageHandler? handler = null, Action<string>? log = null)
 {
-    /// <summary>How long the stats request may take before it is abandoned.</summary>
+    /// <summary>The whole budget for naming the file from stats.json, covering every attempt.</summary>
     public static readonly TimeSpan StatsTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>The wait between stats.json attempts while Stremio has not yet named the stream.</summary>
+    public static readonly TimeSpan StatsRetryInterval = TimeSpan.FromSeconds(1);
 
     private static readonly HashSet<string> MediaExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -128,16 +131,39 @@ public sealed class TitleChain(TimeProvider clock, HttpMessageHandler? handler =
         Uri.TryCreate(location, UriKind.Absolute, out var uri)
         && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
 
+    /// <summary>
+    /// Asks stats.json until it gives a usable <c>streamName</c> (a cold stream is unnamed until Stremio has the torrent
+    /// metadata), waiting <see cref="StatsRetryInterval"/> between attempts, within the <see cref="StatsTimeout"/> budget.
+    /// Null when the budget runs out or the caller cancels.
+    /// </summary>
     private async Task<string?> ReadStreamNameAsync(Uri stats, CancellationToken ct)
     {
         using var timeout = new CancellationTokenSource(StatsTimeout, clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
         try
         {
-            using var response = await _http.GetAsync(stats, linked.Token).ConfigureAwait(false);
+            while (true)
+            {
+                var name = await TryReadStreamNameAsync(stats, linked.Token).ConfigureAwait(false);
+                if (name is not null) return name;
+                await Task.Delay(StatsRetryInterval, clock, linked.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>One stats.json request: the file part of <c>streamName</c>, or null for any answer without a usable one.</summary>
+    private async Task<string?> TryReadStreamNameAsync(Uri stats, CancellationToken token)
+    {
+        try
+        {
+            using var response = await _http.GetAsync(stats, token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return null;
-            await using var body = await response.Content.ReadAsStreamAsync(linked.Token).ConfigureAwait(false);
-            using var doc = await JsonDocument.ParseAsync(body, cancellationToken: linked.Token).ConfigureAwait(false);
+            await using var body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            using var doc = await JsonDocument.ParseAsync(body, cancellationToken: token).ConfigureAwait(false);
             if (doc.RootElement.ValueKind != JsonValueKind.Object
                 || !doc.RootElement.TryGetProperty("streamName", out var prop)
                 || prop.ValueKind != JsonValueKind.String)
@@ -150,7 +176,7 @@ public sealed class TitleChain(TimeProvider clock, HttpMessageHandler? handler =
             var file = raw[(raw.LastIndexOfAny(['/', '\\']) + 1)..].Trim();
             return file.Length == 0 ? null : file;
         }
-        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or JsonException)
         {
             log?.Invoke($"title chain: stats request failed ({ex.GetType().Name})");
             return null;
