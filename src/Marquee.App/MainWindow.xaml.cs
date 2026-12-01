@@ -1212,7 +1212,7 @@ public sealed partial class MainWindow : Window
     {
         e.Handled = true;
         if (!TrackKeysLive || _pipeline is not { } p) return;
-        var tracks = p.Source.Tracks.Audio;
+        var tracks = p.Tracks.Audio;
         if (tracks.Count == 0) return;
         if (!p.Source.Mss.CanSeek && tracks.Count > 1)
         {
@@ -1261,7 +1261,7 @@ public sealed partial class MainWindow : Window
     void SubtitleKey(string key, Func<IReadOnlyList<SubtitleTrack>, TrackSelection, SubtitleTrack?> choose)
     {
         if (!TrackKeysLive || _pipeline is not { Selection: var selection, Router: var router } p) return;
-        var tracks = p.Source.Tracks.Subtitles;
+        var tracks = p.Tracks.Subtitles;
         if (tracks.Count == 0)
         {
             _screen.ShowNotice(Notices.NoSubtitles);
@@ -1312,7 +1312,7 @@ public sealed partial class MainWindow : Window
     /// not while a skip or scrub seek is in flight, so a panel pick never overlaps one. They are refreshed when it lands.
     /// </summary>
     IReadOnlyList<PanelRow>? PanelRows() =>
-        _pipeline is { } p ? PanelModel.Rows(p.Source.Tracks, p.Selection, CanSwitchAudioNow) : null;
+        _pipeline is { } p ? PanelModel.Rows(p.Tracks, p.Selection, CanSwitchAudioNow) : null;
 
     void OpenPanel(string why)
     {
@@ -2110,14 +2110,14 @@ public sealed partial class MainWindow : Window
             // The overlay check ties a DV dropout to exactly one overlay kind: real subtitles stay off for the whole run.
             // The overlay is never wired to the router, so a later Show (the panel) can't draw them either.
             pipeline.Router.Show(null);
-            AppLog.Info($"subtitles: text tracks={source.Tracks.Subtitles.Count} image tracks={source.Tracks.ImageSubtitleCount} " +
+            AppLog.Info($"subtitles: text tracks={pipeline.Tracks.Subtitles.Count} image tracks={pipeline.Tracks.ImageSubtitleCount} " +
                 $"off (overlay check; the pick would be {selection.Subtitle?.Label ?? "off"})");
         }
         else
         {
             pipeline.ShowSubtitlesWith(_subtitleOverlay.Show);
             pipeline.Router.Show(selection.Subtitle?.StreamIndex);
-            AppLog.Info($"subtitles: text tracks={source.Tracks.Subtitles.Count} image tracks={source.Tracks.ImageSubtitleCount} " +
+            AppLog.Info($"subtitles: text tracks={pipeline.Tracks.Subtitles.Count} image tracks={pipeline.Tracks.ImageSubtitleCount} " +
                 $"initial={selection.Subtitle?.Label ?? "off"} (audio {source.SelectedAudio?.Label ?? "none"})");
         }
     }
