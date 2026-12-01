@@ -1,6 +1,6 @@
 # Marquee M5: launch, identity and release design
 
-Date: 2026-12-01. **Status: draft, waiting for the owner.** It refines the binding design
+Date: 2026-12-01. **Status: approved by the owner (2026-12-01).** It refines the binding design
 [playback-design.md](playback-design.md) ("Launch and identification", "Resume", "Window", milestone 5). Where they differ, the
 binding design wins unless this document records an owner ruling. Research behind the release choices:
 [../research/distribution.md](../research/distribution.md).
@@ -26,6 +26,10 @@ then on every "Play" in Stremio opens in Marquee with the right title on the pau
 3. **Signing:** unsigned for now (the research: Microsoft's Artifact Signing excludes India; EV no longer skips SmartScreen;
    Certum's open-source certificate and SignPath stay as later options). The pipeline gets an empty signing step.
 4. **Approach A:** the app owns its registration; the installer only copies files and calls the app.
+5. **Auto-HDR consent:** a line and a toggle on the first-run card, on by default. Behaviour is unchanged unless the user turns it
+   off; the consent is recorded, which a later Store listing needs (policy 10.2.8).
+6. **Home undo window:** Home undoes a resume until the first other seek or 60 s after the resume, whichever comes first. This
+   widens the binding design's "while the 3 s line shows".
 
 ## Goals
 
@@ -158,14 +162,19 @@ default** (read the `.m3u` `UserChoice` ProgId) and the owner hasn't dismissed i
  SET UP MARQUEE                                      (once)
  1  In Stremio: Settings → Player → External player → "M3U Playlist"
  2  In Windows: make Marquee the app for .m3u files      [ Open Default apps ]
+ [✓] Switch Windows HDR on automatically for HDR and Dolby Vision videos
  Stremio's "Continue watching" won't update; Marquee remembers where you stopped.
                                                    [ Done ]   [ Not now ]
 ```
 
 - "Open Default apps" opens `ms-settings:defaultapps?registeredAppUser=Marquee` (Marquee's own page).
 - The card re-checks the default when the window regains focus and shows a ✓ on step 2 once it's set.
-- Playback still starts behind it when Marquee was launched with a source; the card is a layer, not a gate. **Open question 1**
-  (auto-HDR consent) may add one line here.
+- Playback still starts behind it when Marquee was launched with a source; the card is a layer, not a gate.
+- **Auto-HDR consent** (owner ruling 5): one more line on the card, `[✓] Switch Windows HDR on automatically for HDR and Dolby
+  Vision videos`, on by default. The choice is saved with the first-run state the moment it changes. When it is off, Marquee
+  never switches the display; HDR and DV content play on whatever the display is set to, exactly as when the switch fails today.
+- **Changing it later** *(my call, since there is no settings screen)*: the ready screen has a small "Setup" link that reopens the
+  card, toggle included.
 
 ### Single instance
 
@@ -230,8 +239,8 @@ default** (read the `.m3u` `UserChoice` ProgId) and the owner hasn't dismissed i
   playing *(my call, so a crash loses at most 30 s)*; through `TimeProvider`.
 - **Rule:** resume only if the saved position is > 2 min and < 95 % of the duration; the notice line shows "Resumed from
   0:42:10 · Home to start over" for 3 s.
-- **Home** jumps back to 0 (undo). It works until the first other seek or 60 s after the resume *(my call; the spec's 3 s line is
-  too short to react to)*. **Open question 2.**
+- **Home** jumps back to 0 (undo). It works until the first other seek or 60 s after the resume, whichever comes first (owner
+  ruling 6; the spec's 3 s line is too short to react to). The 60 s runs on the injected `TimeProvider`.
 
 ### Release pipeline
 
@@ -279,8 +288,4 @@ README: Marquee as a DV/Atmos/HDR player; install (zip or installer); first run;
 
 ## Open questions for the owner
 
-1. **Auto-HDR consent.** Marquee switches Windows HDR on by itself for HDR/DV content (binding design). A later Store listing
-   needs the user's consent for changing a Windows setting (policy 10.2.8). (a) Keep it automatic now and add a consent line +
-   toggle to the first-run card ("Switch Windows HDR on automatically for HDR and Dolby Vision videos" — on by default)
-   *(my pick: no behaviour change, consent recorded, Store-ready)*, or (b) leave consent until a Store submission.
-2. **Home undo window.** Until the first other seek or 60 s *(my pick)*, or only while the 3 s line shows (the binding design).
+None. Both were settled on 2026-12-01 (owner rulings 5 and 6).
