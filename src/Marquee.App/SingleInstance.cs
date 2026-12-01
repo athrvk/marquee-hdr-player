@@ -116,7 +116,7 @@ static class SingleInstance
                 return null;
         }
         var parsed = LaunchArgs.Parse(argv);
-        return parsed.Source is null ? null : new LaunchArgs(parsed.Source, Log: false, OverlayCheck: false);
+        return parsed.Source is null ? null : new LaunchArgs(parsed.Source, Log: false, OverlayCheck: false, FromPlaylist: parsed.FromPlaylist);
     }
 
     static void Post(DispatcherQueue ui, Action<LaunchArgs?> receiver, LaunchArgs? args)

@@ -389,7 +389,7 @@ public sealed partial class MainWindow : Window
         if (_closed || Superseded(ticket)) return null;
         if (parsed?.Source is { } source)
         {
-            var launch = new LaunchArgs(source, Log: false, OverlayCheck: false);
+            var launch = new LaunchArgs(source, Log: false, OverlayCheck: false, FromPlaylist: parsed.FromPlaylist);
             _launch = launch;
             return launch;
         }
@@ -456,11 +456,12 @@ public sealed partial class MainWindow : Window
     /// The first-run card at launch: while Marquee isn't the .m3u default and the card wasn't dismissed for this version;
     /// never in a check mode, nor when the command line couldn't be read (then it can't tell a check mode). M6: never on a
     /// launch that opens a local file (Explorer, Open with): its step is for Stremio's hand-off, and nothing asks for the video
-    /// default (design "Registration for video files").
+    /// default (design "Registration for video files"). A playlist launch shows it as before, whatever its entry: Stremio's
+    /// hand-off is a playlist.
     /// </summary>
     void FirstRunAtLaunch(LaunchArgs? launch)
     {
-        if (launch is { IsCheckMode: false, Source: { } source } && LocalSource.IsLocal(source))
+        if (launch is { IsCheckMode: false, FromPlaylist: false, Source: { } source } && LocalSource.IsLocal(source))
         {
             AppLog.Info("first-run card: hidden (local file)");
             return;

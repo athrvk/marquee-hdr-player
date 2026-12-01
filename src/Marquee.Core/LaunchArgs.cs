@@ -3,9 +3,11 @@ namespace Marquee.Core;
 /// <summary>
 /// Command line: <c>Marquee.exe [&lt;file | http(s) url | .m3u/.m3u8&gt;] [--log] [--overlay-check] [--seek-test] [--volume-check]
 /// [--register] [--unregister]</c>, or the public contract <c>Marquee.exe -- &lt;url&gt;</c>. A null <see cref="Source"/> is the ready screen.
+/// <see cref="FromPlaylist"/>: the source given was a <c>.m3u</c>/<c>.m3u8</c>, and <see cref="Source"/> is its first playable
+/// entry (Stremio's hand-off is one, so the first-run card treats it as a playlist launch whatever the entry is).
 /// </summary>
 public sealed record LaunchArgs(string? Source, bool Log, bool OverlayCheck, bool SeekTest = false, bool VolumeCheck = false,
-    bool Register = false, bool Unregister = false)
+    bool Register = false, bool Unregister = false, bool FromPlaylist = false)
 {
     public bool IsCheckMode => OverlayCheck || SeekTest || VolumeCheck;
 
@@ -42,8 +44,9 @@ public sealed record LaunchArgs(string? Source, bool Log, bool OverlayCheck, boo
         if (source is null && (overlayCheck || seekTest || volumeCheck))
             throw new ArgumentException("A check mode needs a source. Usage: Marquee.exe [--log] [--overlay-check] [--seek-test] [--volume-check] [--] <file | http(s) url | .m3u>");
 
-        if (source is not null && IsPlaylist(source)) source = FirstPlayableEntry(source);
-        return new LaunchArgs(source, log, overlayCheck, seekTest, volumeCheck, register, unregister);
+        bool fromPlaylist = source is not null && IsPlaylist(source);
+        if (fromPlaylist) source = FirstPlayableEntry(source!);
+        return new LaunchArgs(source, log, overlayCheck, seekTest, volumeCheck, register, unregister, fromPlaylist);
     }
 
     private static bool IsPlaylist(string source) =>

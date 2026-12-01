@@ -133,6 +133,40 @@ public sealed class LaunchArgsTests : IDisposable
     }
 
     [Fact]
+    public void A_playlist_with_a_local_entry_is_marked_from_a_playlist()
+    {
+        var local = Path.Combine(_dir, "a.mkv");
+        var m3u = WritePlaylist("local.m3u", "#EXTM3U", local);
+
+        var args = LaunchArgs.Parse([m3u]);
+
+        Assert.Equal(local, args.Source);
+        Assert.True(args.FromPlaylist);
+    }
+
+    [Fact]
+    public void A_playlist_with_an_http_entry_is_marked_from_a_playlist()
+    {
+        var m3u = WritePlaylist("stream.m3u", "#EXTM3U", "http://127.0.0.1:1/x/0");
+
+        Assert.True(LaunchArgs.Parse(["--", m3u]).FromPlaylist);
+    }
+
+    [Fact]
+    public void A_plain_video_path_is_not_from_a_playlist()
+    {
+        var args = LaunchArgs.Parse([Path.Combine(_dir, "a.mkv")]);
+
+        Assert.False(args.FromPlaylist);
+    }
+
+    [Fact]
+    public void A_url_after_the_separator_is_not_from_a_playlist()
+    {
+        Assert.False(LaunchArgs.Parse(["--", "http://127.0.0.1:1/x/0"]).FromPlaylist);
+    }
+
+    [Fact]
     public void No_source_is_the_ready_screen()
     {
         var args = LaunchArgs.Parse(["--log"]);
