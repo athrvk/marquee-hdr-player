@@ -19,7 +19,9 @@ Pass signal = the monitor's Dolby Vision logo **with a picture**. `DolbyVisionPl
 
 ## Minimal recipe (VideoEncodingProperties.Properties on the VideoStreamDescriptor)
 
-- `MF_MT_SUBTYPE` = HEVC, sequence header (VPS/SPS/PPS, Annex-B), transfer = 15 (PQ), primaries = 9 (BT.2020), matrix = 4, nominal range = 2
+- `MF_MT_SUBTYPE` = HEVC, sequence header (VPS/SPS/PPS, Annex-B; since M6 also a prefix SEI from hvcC when it carries only HDR10
+  static metadata, payloads 137 and 144, checked with the DV logo on 0.6.0), transfer = 15 (PQ), primaries = 9 (BT.2020), matrix = 4,
+  nominal range = 2
 - `{8437d4b9-d448-4fcd-9b6b-839bf96c7798}` (string) = `"dvhe.<profile 2 digits>"`, e.g. `dvhe.08`. No level suffix.
 - `{ed336efd-244f-428d-9153-28f399458890}` (UInt32) = `62`, the HEVC NAL unit type that carries the DV RPU
 - Samples: Annex-B (convert MKV length-prefixed NALs; length size from hvcC), RPU NAL 62 left in place, KeyFrame flag set.
