@@ -67,6 +67,9 @@ internal sealed unsafe class AvioBridge : IDisposable
 
     public void ClearSeekError() => _seekError = null;
 
+    /// <summary>The bytes read from the source through this context so far (a demuxer measures its reads with it).</summary>
+    public long BytesRead { get; private set; }
+
     /// <summary>Rethrows the read failure, if any, with its original stack trace.</summary>
     public void ThrowIfReadFailed() => _readError?.Throw();
 
@@ -108,7 +111,9 @@ internal sealed unsafe class AvioBridge : IDisposable
         try
         {
             int n = _source.Read(new Span<byte>(buf, bufSize));
-            return n > 0 ? n : ffmpeg.AVERROR_EOF;
+            if (n <= 0) return ffmpeg.AVERROR_EOF;
+            BytesRead += n;
+            return n;
         }
         catch (ReadInterruptedException)
         {
