@@ -6,7 +6,7 @@
     xmlns:local="using:Marquee.App">
     <!-- Everything over the video layer is added in code (ScreenView, then the panel), in this z-order from the bottom: the
          card's dim (and the first-run card's), the buffering line, the subtitle line, the ready screen (no source), the notice
-         line, the bottom bar, the card, the first-run card, the panel. They lay out
+         line, the bottom bar, the stats panel, the card, the first-run card, the panel. They lay out
          against the window, not the scaled player. The root hides the cursor over the window only (CursorGrid). -->
     <!-- KeyboardAcceleratorPlacementMode Hidden: WinUI otherwise shows the first accelerator ("Esc") as a tooltip on hover. -->
     <local:CursorGrid x:Name="Root" Background="Black" KeyboardAcceleratorPlacementMode="Hidden">
@@ -15,6 +15,7 @@
             <KeyboardAccelerator Key="Left" Invoked="OnSkipBack" />
             <KeyboardAccelerator Key="Right" Invoked="OnSkipForward" />
             <KeyboardAccelerator Key="T" Invoked="OnTogglePanel" />
+            <KeyboardAccelerator Key="I" Invoked="OnStatsKey" />
             <KeyboardAccelerator Key="A" Invoked="OnAudioKey" />
             <KeyboardAccelerator Key="S" Invoked="OnSubtitleKey" />
             <KeyboardAccelerator Key="C" Invoked="OnCaptionsKey" />
@@ -26,6 +27,8 @@
             <KeyboardAccelerator Key="Space" Invoked="OnPlayPause" />
             <KeyboardAccelerator Key="Home" Invoked="OnHomeKey" />
             <KeyboardAccelerator Key="O" Modifiers="Control" Invoked="OnOpenKey" />
+            <KeyboardAccelerator Key="F10" Modifiers="Shift" Invoked="OnMenuKey" />
+            <KeyboardAccelerator Key="Application" Invoked="OnMenuKey" />
         </local:CursorGrid.KeyboardAccelerators>
         <!-- The video layer. The player always has the monitor's size (MainWindow.SizeVideoToMonitor), so a full-screen toggle
              never resizes its video surface; in a window the transform scales it to fit (PlaceVideo). The canvas neither

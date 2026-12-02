@@ -196,6 +196,19 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 - No playback-level test of the soft overflow budget (unit tests only).
 - Coverage to add: `ReadAheadSource`'s stale-generation path and `Length = -1`; `ParseHvcC` / `ParseAvcC` on malformed input; a DV keyframe test (prefix plus RPU); the guarded stored-pair fallback in `HdrSession`.
 
+## M7 follow-ups (right-click menu and stats)
+
+- The stats panel's `Frames` row shows the viewport only: `MediaPlayer` exposes no rendered or dropped frame counts, so there are no dropped-frame figures.
+- Reserved, not shown yet: `SourceSnapshot.AudioAhead` and `VideoSamplesServed`, and `PumpSnapshot.OverflowBytes`. The probes exist; no panel row reads them.
+- The `Colour` row reads the user's own Windows HDR state once per item, at its display preparation. A change made in Windows Settings mid-playback isn't shown until the next item.
+- Owner acceptance: the panel's brightness over Dolby Vision, and its figures against the monitor's OSD.
+- Narrow windows with the panel open: only the top-left text keeps left of the panel. The paused card's chips row (below about
+  800 px wide), the Finished and error cards' buttons (below about 720 px), the first-run card (its 680 px backing, switch and
+  buttons) and the ready screen's links run under the panel's rows instead: whole and clickable, but over its text. A wrapping
+  chips row, or a panel that steps aside on a narrow window, would remove the overlap.
+- The panel's width share is 47 % (raised from 45 % so a 49-character row fits a window about 1027 px wide); a longer value
+  still ends in `…`.
+
 ## Docs
 
 - Confirm that the Flaticon free licence's redistribution terms allow the app icon file in a public repository.

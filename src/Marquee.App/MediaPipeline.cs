@@ -55,11 +55,12 @@ sealed class MediaPipeline : IDisposable
     MediaPipeline(
         MarqueeSource source, TrackCatalog tracksSeen, MediaPlaybackItem item, Dictionary<int, TimedMetadataTrack> tracks,
         CueRouter router, TrackSelection selection, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent,
-        ResilientHttpSource? http, long? contentLength)
+        ResilientHttpSource? http, long? contentLength, IReadOnlyDictionary<int, string> fileCodecs)
     {
         Source = source;
         Tracks = tracksSeen;
         _http = http;
+        _fileCodecs = fileCodecs;
         ContentLength = contentLength;
         Item = item;
         Router = router;
@@ -85,6 +86,26 @@ sealed class MediaPipeline : IDisposable
     /// a response. Safe to read from any thread (see <see cref="ResilientHttpSource.FirstResponse"/>).
     /// </summary>
     public HttpResponseInfo? FirstResponse => _http?.FirstResponse;
+
+    /// <summary>
+    /// The http source under the read-ahead, for the stats panel's counters (<see cref="ResilientHttpSource.BytesDelivered"/>,
+    /// <see cref="ResilientHttpSource.RetryCount"/>: thread-safe reads, never a read of the bytes); null for a file.
+    /// </summary>
+    internal ResilientHttpSource? Http => _http;
+
+    // The codec of each subtitle file track (by stream index), from the file's extension.
+    readonly IReadOnlyDictionary<int, string> _fileCodecs;
+
+    /// <summary>
+    /// A subtitle track's codec name, for the stats panel: a file track's from its extension (<c>subrip</c>, <c>ass</c>,
+    /// <c>ssa</c>, <c>webvtt</c>), an embedded track's as the demuxer reported it; null for none or unknown.
+    /// </summary>
+    public string? SubtitleCodec(SubtitleTrack? track) => track switch
+    {
+        null => null,
+        { IsFile: true } => _fileCodecs.TryGetValue(track.StreamIndex, out var codec) ? codec : null,
+        _ => Source.SubtitleCodec(track.StreamIndex),
+    };
 
     /// <summary>
     /// The media's size in bytes: the first response's length when known (&gt; 0) for http, the file's length for a file;
@@ -210,7 +231,8 @@ sealed class MediaPipeline : IDisposable
                 : new TrackSelection(
                     catalog, env.PreferredLanguage, source.SelectedAudio, carry.Subtitle, carry.SubtitleExplicit, carry.LastSubtitle);
             pipeline = new MediaPipeline(
-                source, catalog, item, tracks, new CueRouter(catalog.Subtitles), selection, ui, isCurrent, http, contentLength);
+                source, catalog, item, tracks, new CueRouter(catalog.Subtitles), selection, ui, isCurrent, http, contentLength,
+                withFiles.ToDictionary(f => f.Track.StreamIndex, f => f.Codec));
             // A file track's cues are all added up front, through the path the embedded cues take (no per-cue lines).
             foreach (var f in withFiles)
             {
@@ -372,11 +394,21 @@ sealed class MediaPipeline : IDisposable
         catch { /* diagnostics only */ }
     }
 
+    /// <summary>A subtitle file's codec name, as FFmpeg would name it, from its extension (<see cref="SidecarFiles.Extensions"/>).</summary>
+    static string FileCodec(string path) => Path.GetExtension(path).ToLowerInvariant() switch
+    {
+        ".srt" => "subrip",
+        ".vtt" => "webvtt",
+        ".ass" => "ass",
+        ".ssa" => "ssa",
+        var other => other.TrimStart('.'),
+    };
+
     /// <summary>
     /// <see cref="ReadSubtitleFiles"/>, which never fails the open: anything it throws is logged by type (a message may carry a
     /// path) and gives no file tracks.
     /// </summary>
-    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues)> ReadSubtitleFilesGuarded(string videoPath)
+    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues, string Codec)> ReadSubtitleFilesGuarded(string videoPath)
     {
         try { return ReadSubtitleFiles(videoPath); }
         catch (Exception ex)
@@ -397,9 +429,9 @@ sealed class MediaPipeline : IDisposable
     /// five seconds in, where the position reads 0:05.
     /// </para>
     /// </summary>
-    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues)> ReadSubtitleFiles(string videoPath)
+    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues, string Codec)> ReadSubtitleFiles(string videoPath)
     {
-        var result = new List<(SubtitleTrack, IReadOnlyList<SubtitleCue>)>();
+        var result = new List<(SubtitleTrack, IReadOnlyList<SubtitleCue>, string)>();
         var found = SidecarFiles.FindOnDisk(videoPath, m => AppLog.Info($"subtitles: {m}"));
         for (int i = 0; i < found.Count; i++)
         {
@@ -413,7 +445,7 @@ sealed class MediaPipeline : IDisposable
                     AppLog.Info($"subtitles: file {Path.GetFileName(file.Path)} dropped: no cues");
                     continue;
                 }
-                result.Add((track, cues));
+                result.Add((track, cues, FileCodec(file.Path)));
             }
             catch (Exception ex)
             {

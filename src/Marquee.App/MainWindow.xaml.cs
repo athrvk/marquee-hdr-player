@@ -9,6 +9,7 @@ using Marquee.Core.Launch;
 using Marquee.Core.Playback;
 using Marquee.Core.Resume;
 using Marquee.Core.Screen;
+using Marquee.Core.Stats;
 using Marquee.Core.Tracks;
 using Microsoft.Graphics.Display;
 using Microsoft.UI.Windowing;
@@ -127,6 +128,34 @@ public sealed partial class MainWindow : Window
     int _mediaRefreshQueued;
     // The drag over the window holds a file Marquee opens (worked out at DragEnter; read by every DragOver; UI thread).
     bool _dragAccepted;
+    // M7, stats for nerds (design "The panel"): the panel, its model (rows and the two 60-sample rings) and the 1 s timer,
+    // which runs only while the panel shows (UI thread). The landed seeks of the current item (counted on the source's
+    // thread, reset by Replace). Whether the user's own Windows HDR was on for the window's display when auto-HDR last
+    // prepared it (on, and not this session's switch): written by the HDR work on the thread pool, read by the stats tick,
+    // so the panel never queries the display on the UI thread (HdrUnknown until a prepare records it, or with no display
+    // target; read through HdrUserOn). A failing tick is logged once.
+    bool _statsFailing;
+    readonly StatsPanel _stats;
+    bool _statsTextHeld;
+    readonly StatsModel _statsModel = new(TimeProvider.System);
+    readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _statsTimer;
+    int _seeksLanded;
+    const int HdrUnknown = -1, HdrUserOff = 0, HdrUserOnState = 1;
+    int _hdrAlreadyOn = HdrUnknown;
+    bool? HdrUserOn => Volatile.Read(ref _hdrAlreadyOn) switch { HdrUserOnState => true, HdrUserOff => false, _ => null };
+    void RecordHdrUserOn(bool? on) => Volatile.Write(ref _hdrAlreadyOn, on is { } o ? (o ? HdrUserOnState : HdrUserOff) : HdrUnknown);
+    // M7, the right-click menu (design "The menu"): rebuilt from ContextMenuModel each time it opens (UI thread). The last
+    // press on the picture was a right (or pen barrel) press: its Tapped, should one come, is no click.
+    readonly ContextMenu _menu;
+    bool _rightPress;
+    // The menu is open (written on the UI thread by the flyout's events; read by the screen's Changed from any thread).
+    volatile bool _menuOpen;
+    // The item the open menu was built for: a track pick is dropped once it is no longer current (UI thread).
+    MediaPipeline? _menuPipeline;
+#if DEBUG
+    // MARQUEE_DEV_STATS: Copy debug info runs once, at the first MediaOpened (UI thread).
+    bool _devCopyPending;
+#endif
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
     {
@@ -160,6 +189,13 @@ public sealed partial class MainWindow : Window
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowError);
         _panel = new TrackPanel(Root);
         _panel.Picked += OnPanelPicked;
+        _stats = new StatsPanel(Root);
+        _stats.CloseClicked += () => ToggleStats("[×]");
+        _stats.LeftEdgeChanged += KeepTextLeftOfStats;
+        _statsTimer = DispatcherQueue.CreateTimer();
+        _statsTimer.Interval = TimeSpan.FromSeconds(1);
+        _statsTimer.IsRepeating = true;
+        _statsTimer.Tick += (_, _) => RenderStats();
         _skips.AudioSwitchEnded += OnAudioSwitchHoldEnded;
         _volume = new VolumeKeys(new PlayerVolume(_player));
         _view.PanelButtonClicked += () => TogglePanel("the bar's button");
@@ -198,6 +234,18 @@ public sealed partial class MainWindow : Window
         // The video layer takes the clicks on the picture and on the letterbox (the player inside it is scaled in a window).
         VideoHost.Tapped += OnPlayerTapped;
         VideoHost.DoubleTapped += OnPlayerDoubleTapped;
+        // M7: a right-click (or press-and-hold) on the picture opens the menu; Shift+F10 and the Menu key are Root's
+        // accelerators (nothing inside Root takes focus, so a ContextRequested would never come from the keyboard).
+        _menu = new ContextMenu();
+        _menu.Invoked += OnMenuInvoked;
+        VideoHost.RightTapped += OnPlayerRightTapped;
+        VideoHost.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnPlayerPointerPressed), handledEventsToo: true);
+        // While it is open, a card it may not cover, or a new item, closes it (the screen's Changed comes from any thread).
+        _menu.OpenChanged += open => _menuOpen = open;
+        _screen.Changed += () =>
+        {
+            if (_menuOpen) _ui.TryEnqueue(CloseMenuIfCovered);
+        };
         // M6: a video or a playlist dropped anywhere on the window opens (no drop overlay over the picture).
         Root.AllowDrop = true;
         Root.DragEnter += OnDragEnter;
@@ -230,6 +278,9 @@ public sealed partial class MainWindow : Window
         // The launch's item is published at once (Playing: the app's own start is a Play), not on the first screen change,
         // which a normal start may never make (the card stays None through the opening and Playing).
         if (_launch?.Source is not null) RefreshMediaControls();
+#if DEBUG
+        DevStatsAtLaunch(launch);
+#endif
     }
 
     /// <summary>
@@ -335,6 +386,12 @@ public sealed partial class MainWindow : Window
             _onPlayer = null;
             _pendingStart = null;
             ClosePanel("replace");
+            if (_menu.IsOpen)
+            {
+                _menu.Hide(); // its Play/Pause and tracks were the old item's
+                AppLog.Info("menu: closed, replace");
+            }
+            _menuPipeline = null;
             _ = _audioCycle.TakePending(null); // a queued A press belonged to the old item
             old?.Unsubscribe();
             if (old is not null)
@@ -366,6 +423,11 @@ public sealed partial class MainWindow : Window
             // The old item's HDR kind is no longer known: a window move before the new item's PrepareDisplayAsync leaves
             // the display alone. (_hdrTarget stays: PrepareDisplayAsync sets both again.)
             _contentIsHdr = null;
+            RecordHdrUserOn(null); // unknown until the new item's PrepareDisplayAsync: reads as "—"
+            // Stats: the new item's figures from scratch (the rings, the speed baseline, the seeks). The panel stays open
+            // and shows the new item once _launch is set below (its rows read "—" until it opens).
+            Interlocked.Exchange(ref _seeksLanded, 0);
+            _statsModel.Reset();
             lock (_resumeGate)
             {
                 _resumeLandPending = false;
@@ -379,6 +441,7 @@ public sealed partial class MainWindow : Window
             _launch = args;
             Title = "Marquee";
             _view.Refresh();
+            if (_stats.IsShown) RenderStats();
             RefreshMediaControls(); // the old item's title and Next go
 
             // 4. The old pipeline is disposed on a worker (disposing waits briefly for the pump thread).
@@ -494,6 +557,8 @@ public sealed partial class MainWindow : Window
         _ready.SetupClicked += () => ShowFirstRun("the Setup link");
         _ready.OpenClicked += () => OpenPicker("the Open file link");
         _view.ReadyBottom = () => _ready?.Bottom; // a drop's notice goes below the block
+        _ready.SizeChanged += _view.PlaceNotice; // and follows it when its line wraps beside the stats panel
+        _ready.KeepLeftOf(StatsTextRight()); // the panel may already show
         _ready.Show();
         _screen.SetReady(true);
         AppLog.Info("ready screen shown");
@@ -629,6 +694,7 @@ public sealed partial class MainWindow : Window
     /// <summary>Ctrl+O: Windows' file picker, at any time (playback keeps going while it is open).</summary>
     void OnOpenKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         OpenPicker("ctrl+o");
     }
@@ -815,6 +881,7 @@ public sealed partial class MainWindow : Window
     /// <summary>Esc: closes the panel, else leaves full screen, else nothing.</summary>
     void OnEscape(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (_closed) return;
         if (_panel.IsOpen) ClosePanel("Esc");
@@ -828,6 +895,7 @@ public sealed partial class MainWindow : Window
     /// <summary>F: toggles full screen.</summary>
     void OnFullscreenKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (_closed) return;
         AppLog.Info("key: f -> toggle full screen");
@@ -841,6 +909,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnPlayPause(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (_closed) return;
         var state = _screen.State;
@@ -989,7 +1058,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnPlayerTapped(object sender, TappedRoutedEventArgs e)
     {
-        if (_closed) return;
+        if (_closed || _rightPress) return; // a right press is the menu's, never a click
         switch (_screen.Tap())
         {
             case TapResult.TogglePlay: TogglePlay("click"); break;
@@ -1000,7 +1069,7 @@ public sealed partial class MainWindow : Window
     /// <summary>A double-click: full screen, and the play toggle its first click made is undone (so it doesn't pause).</summary>
     void OnPlayerDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
-        if (_closed) return;
+        if (_closed || _rightPress) return;
         var result = _screen.DoubleTap();
         if (result.ToggleFullscreen)
         {
@@ -1013,6 +1082,7 @@ public sealed partial class MainWindow : Window
     /// <summary>M: mutes and unmutes, with a notice ("Muted", or the volume).</summary>
     void OnMuteKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (!PlaybackReady) return;
         try
@@ -1034,6 +1104,7 @@ public sealed partial class MainWindow : Window
 
     void UpDown(KeyboardAcceleratorInvokedEventArgs e, int panelMove, int volumeStep)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (_closed) return;
         if (_panel.IsOpen)
@@ -1060,6 +1131,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnEnterKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         if (_closed) return;
         var state = _screen.State;
         if (_panel.IsOpen)
@@ -1164,6 +1236,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnHomeKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (!PlaybackReady || _resume is null) return;
         if (_resume.TryUndo())
@@ -1255,6 +1328,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void Skip(TimeSpan delta, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (_panel.IsOpen) return; // the panel swallows ← / →
         if (_closed || _pipeline is not { Source.Mss.CanSeek: true }) return;
@@ -1295,6 +1369,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnSeekLanded(MediaPipeline pipeline, TimeSpan target, TimeSpan actual)
     {
+        Interlocked.Increment(ref _seeksLanded); // the stats panel's "seeks": every landed seek of the item
         _retryPoint.StartLanded(); // the player's position shows where playback is again (a Retry's start seek, say)
         ResumeLanded(); // a resumed open's start (or the scrub that moved it) is where playback is: saves may begin
         _ui.TryEnqueue(() =>
@@ -1363,6 +1438,368 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnAudioSwitchHoldEnded() => _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); });
 
+    // ---- Stats for nerds (design M7 "The panel"): I, the panel's [×], and the menu (Task 5) ----
+
+    void OnStatsKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
+        e.Handled = true;
+        ToggleStats("I");
+    }
+
+    /// <summary>
+    /// Shows or hides the stats panel (UI thread). Shown: the rows are drawn at once (unknown ones read "—") and refreshed
+    /// once a second; hidden: the timer stops. It stays open across items until closed, and never pauses or takes keys.
+    /// </summary>
+    internal void ToggleStats(string why)
+    {
+        if (_closed) return;
+        if (_stats.IsShown)
+        {
+            _statsTimer.Stop();
+            _stats.Show(false);
+            AppLog.Info($"stats: hidden ({why})");
+            return;
+        }
+        _statsModel.Reset(); // no speed averaged over the hidden time, no graph spliced across it
+        _stats.Show(true);
+        RenderStats();
+        _statsTimer.Start();
+        AppLog.Info($"stats: shown ({why})");
+    }
+
+    /// <summary>The space kept between the top-left text and the stats panel (the owner's ruling after the M7 check).</summary>
+    const double StatsGap = 48;
+
+    /// <summary>The x the top-left text keeps left of while the stats panel shows (its left edge less the gap), else null.</summary>
+    double? StatsTextRight() => _stats.LeftEdge is { } edge ? edge - StatsGap : null;
+
+    /// <summary>
+    /// The stats panel showed, hid, or its left edge moved (UI thread): the cards, the ready screen and the top-left lines keep
+    /// left of it, wrapping or trimming there, and are exactly as before once it hides.
+    /// </summary>
+    void KeepTextLeftOfStats()
+    {
+        var right = StatsTextRight();
+        bool was = _statsTextHeld;
+        _statsTextHeld = right is not null;
+        _view.KeepTextLeftOf(right);
+        _ready?.KeepLeftOf(right);
+        var line = right is { } r
+            ? $"stats: the top-left text keeps left of x={r:0} (the panel starts at {_stats.LeftEdge:0})"
+            : "stats: the top-left text has the window's width again";
+        // Once when the hold starts or ends; each move of the edge after that only with --log.
+        if (was != _statsTextHeld) AppLog.Info(line);
+        else AppLog.Detail(line);
+    }
+
+    /// <summary>
+    /// The stats as masked text, for Copy debug info (UI thread): the rows, the version and a timestamp, through the log's
+    /// masking. While the panel shows, its rows as drawn (no extra sample in its graphs); while hidden, one fresh tick of a
+    /// model of its own, so the panel's rings are untouched (its Speed then reads "—": no second to average over). Null
+    /// once closing, or if the snapshot fails: a copy never throws.
+    /// </summary>
+    internal string? DebugText()
+    {
+        if (_closed) return null;
+        try
+        {
+            var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (_stats.IsShown && _statsModel.Rows.Count > 0) return _statsModel.DebugText(_services.Version, profile);
+            var once = new StatsModel(TimeProvider.System);
+            once.Tick(StatsNow());
+            return once.DebugText(_services.Version, profile);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"debug info: the snapshot failed: {ex.GetType().Name}: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Copy debug info (UI thread): <see cref="DebugText"/> on the clipboard, flushed so it stays after Marquee closes (a
+    /// bug report is pasted later), then the notice. Nothing private is copied: the text went through the log's masking. A
+    /// busy clipboard is logged, never thrown.
+    /// </summary>
+    void CopyDebugInfo(string why)
+    {
+        if (_closed || DebugText() is not { } text) return;
+        try
+        {
+            var package = new DataPackage();
+            package.SetText(text);
+            Clipboard.SetContent(package);
+            Clipboard.Flush();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"debug info: not copied ({why}): 0x{ex.HResult:X8} {ex.Message}");
+            return;
+        }
+        _screen.ShowNotice(Notices.DebugInfoCopied);
+        AppLog.Info($"debug info: copied ({why}), {text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length} lines");
+    }
+
+    // ---- M7, the right-click menu (design "The menu"). It opens over the picture (and the paused card, which lets the
+    // picture take the clicks around its text), never over the Error or Finished cards, the open track panel, the first-run
+    // card or in a check mode. Opening it doesn't pause. ----
+
+    /// <summary>
+    /// Any press on the picture (also one a child handled): whether it is a right (or pen barrel) press. Mouse Tapped and
+    /// DoubleTapped come from the left button only, so this guard should never act; it keeps a right-click from ever reaching
+    /// the play toggle or the double-click's full screen should that change.
+    /// </summary>
+    void OnPlayerPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        var props = e.GetCurrentPoint(VideoHost).Properties;
+        _rightPress = props.IsRightButtonPressed || props.IsBarrelButtonPressed;
+    }
+
+    /// <summary>A right-click or press-and-hold on the picture: the menu at the pointer. Always handled: it is no click.</summary>
+    void OnPlayerRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        e.Handled = true;
+        ShowMenu("right-click", e.GetPosition(Root));
+    }
+
+    /// <summary>
+    /// Shift+F10 or the Menu key (Root's accelerators): the menu at the window's centre-left. Pointer gestures are the
+    /// picture's <see cref="OnPlayerRightTapped"/>; nothing listens to ContextRequested, so a right-click opens it once.
+    /// </summary>
+    void OnMenuKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        if (MenuOwnsKeys) return;
+        e.Handled = true;
+        ShowMenu("keyboard", new Windows.Foundation.Point(72, Math.Max(0, Root.ActualHeight / 2 - 120)));
+    }
+
+    /// <summary>
+    /// The menu is open: every Root accelerator returns at once without handling its key, so Space, Enter, the arrows and
+    /// Esc reach the menu (WinUI offers a key to the window's accelerators before the focused item sees it).
+    /// </summary>
+    bool MenuOwnsKeys => _menu.IsOpen;
+
+    /// <summary>
+    /// The open menu goes when what is on screen no longer lets it open (the Error or Finished card, the panel, the
+    /// first-run card). UI thread; queued by the screen's Changed.
+    /// </summary>
+    void CloseMenuIfCovered()
+    {
+        if (_closed || !(_menu.IsOpen || _menuOpen) || MenuMayOpen(out var why)) return;
+        _menu.Hide();
+        AppLog.Info($"menu: closed, {why}");
+    }
+
+    /// <summary>Whether the menu may open (or act) over what is on screen now; else why not.</summary>
+    bool MenuMayOpen(out string why)
+    {
+        var card = _screen.State.Card;
+        why = _panel.IsOpen ? "the panel is open" : _firstRunOpen ? "the first-run card is open" :
+            _launch is { IsCheckMode: true } ? "check mode" : $"the {card} card shows";
+        return ContextMenuModel.OpensOn(card, _panel.IsOpen) && !_firstRunOpen && _launch is not { IsCheckMode: true };
+    }
+
+    /// <summary>Opens the menu at <paramref name="at"/> (Root's coordinates), unless something on screen keeps its own clicks.</summary>
+    void ShowMenu(string how, Windows.Foundation.Point at)
+    {
+        if (_closed || _menu.IsOpen) return;
+        if (!MenuMayOpen(out var why))
+        {
+            AppLog.Info($"menu: not opened ({how}): {why}");
+            return;
+        }
+        var card = _screen.State.Card;
+        bool hasItem = PlaybackReady;
+        _menuPipeline = _pipeline;
+        var items = ContextMenuModel.Build(hasItem, playing: hasItem && card != Card.Paused, PanelRows() ?? [], _stats.IsShown,
+            fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen);
+        try
+        {
+            _menu.Show(items, Root, at);
+            // At once, not at the flyout's Opened: a screen change between ShowAt and Opened must still close it. The
+            // flyout's Opened sets it again and its Closed clears it; a show that throws never sets it.
+            _menuOpen = true;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"menu: not opened ({how}): {ex.GetType().Name}: {ex.Message}");
+            return;
+        }
+        AppLog.Info($"menu: opened ({how})");
+    }
+
+    /// <summary>
+    /// A menu pick (UI thread). Audio and Subtitles go through the panel's own pick (<see cref="OnPanelPicked"/>) with the
+    /// row as of now, so they act exactly as a pick in the panel: the current choice does nothing, the switch gate and a
+    /// queued A press follow the panel's rules. A track pick for an item that is no longer current (a Retry or a new item
+    /// since the menu opened) is dropped: track records match by value, and Off matches any item. Play/Pause and the track
+    /// picks are dropped too if the screen no longer lets the menu open (a card came up as it was picked).
+    /// </summary>
+    void OnMenuInvoked(MenuAction action, object? choice)
+    {
+        if (_closed) return;
+        if (action is MenuAction.PlayPause or MenuAction.Audio or MenuAction.Subtitle && !MenuMayOpen(out var why))
+        {
+            AppLog.Info($"menu: {action} ignored, {why}");
+            return;
+        }
+        if (action is MenuAction.Audio or MenuAction.Subtitle && (_menuPipeline is not { } built || !IsCurrent(built)))
+        {
+            AppLog.Info($"menu: {action} ignored, the item changed since the menu opened");
+            return;
+        }
+        switch (action)
+        {
+            case MenuAction.PlayPause:
+                AppLog.Info("menu: play/pause");
+                TogglePlay("menu");
+                break;
+            case MenuAction.Audio or MenuAction.Subtitle:
+                var section = action == MenuAction.Audio ? PanelModel.AudioSection : PanelModel.SubtitlesSection;
+                if (PanelRows()?.FirstOrDefault(r => r.Section == section && Equals(r.Choice, choice)) is not { } row)
+                {
+                    AppLog.Info($"menu: {action} pick ignored, the track is gone");
+                    return;
+                }
+                AppLog.Info($"menu: {action} -> {row.Label}");
+                OnPanelPicked(row);
+                break;
+            case MenuAction.OpenFile:
+                AppLog.Info("menu: open file");
+                OpenPicker("menu");
+                break;
+            case MenuAction.Fullscreen:
+                AppLog.Info("menu: toggle full screen");
+                ToggleFullscreen();
+                break;
+            case MenuAction.CopyDebugInfo:
+                AppLog.Info("menu: copy debug info");
+                CopyDebugInfo("menu");
+                break;
+            case MenuAction.ToggleStats:
+                AppLog.Info("menu: stats for nerds");
+                ToggleStats("menu");
+                break;
+        }
+    }
+
+    /// <summary>One tick (UI thread): the snapshot of now into the model, then the panel. A detailed log line has the rows.</summary>
+    void RenderStats()
+    {
+        if (_closed || !_stats.IsShown) return;
+        try
+        {
+            _statsModel.Tick(StatsNow());
+            var rows = _statsModel.Rows;
+            _stats.Render(rows, _statsModel.Speed, _statsModel.Buffer);
+            if (AppLog.Detailed) AppLog.Detail("stats: " + string.Join(" | ", rows.Select(r => $"{r.Label}={r.Value}")));
+            if (_statsFailing) AppLog.Info("stats: the tick works again");
+            _statsFailing = false;
+        }
+        catch (Exception ex)
+        {
+            // Once until a tick succeeds again, not every second.
+            if (!_statsFailing) AppLog.Warn($"stats: the tick failed: {ex.GetType().Name}: {ex.Message}");
+            _statsFailing = true;
+        }
+    }
+
+    /// <summary>
+    /// What the stats panel shows, read now on the UI thread: only snapshots Marquee already keeps (the source's and the
+    /// http source's thread-safe probes, the selection, the player's agile session), never a display query or a read.
+    /// Windows HDR reads on while this session has it switched on, or when the user's own setting had it on at the prepare;
+    /// unknown ("—") until a prepare has recorded it.
+    /// </summary>
+    StatsInput StatsNow()
+    {
+        var p = _pipeline;
+        var source = p?.Source;
+        var snapshot = source?.Snapshot();
+        var http = p?.Http;
+        var times = ShownTimes();
+        var (viewWidth, viewHeight) = Viewport();
+        var subtitle = p?.Selection.Subtitle;
+        bool switched = _hdr.SwitchedOn; // a volatile read: never waits behind a switch in progress
+        return new StatsInput(
+            Location: _launch?.Source,
+            Video: source?.Video,
+            Audio: source?.Audio,
+            AudioTrack: source?.SelectedAudio,
+            AudioCompressed: source?.SelectedAudioCompressed ?? false,
+            DolbyDecoderPresent: _env?.DolbyDecoderPresent ?? false,
+            DvCodecString: source?.DvCodecString,
+            DvLayersDropped: source?.DvLayersDropped ?? false,
+            DolbyVisionInstalled: _env?.DolbyVisionInstalled ?? false,
+            HdrOn: switched ? true : HdrUserOn,
+            HdrSwitchedByMarquee: switched,
+            ViewportWidth: viewWidth,
+            ViewportHeight: viewHeight,
+            VolumePercent: _volume.Percent,
+            Muted: _player.IsMuted,
+            Subtitle: subtitle,
+            SubtitleCodec: p?.SubtitleCodec(subtitle),
+            BytesDelivered: http?.BytesDelivered,
+            Retries: http?.RetryCount,
+            ReadAheadBuffered: snapshot?.ReadAheadBufferedBytes,
+            ReadAheadCapacity: snapshot?.ReadAheadCapacityBytes,
+            VideoAhead: snapshot?.VideoAhead,
+            Position: times?.Position ?? TimeSpan.Zero,
+            Duration: times is { Duration: var d } && d > TimeSpan.Zero ? d : null,
+            Seeks: Volatile.Read(ref _seeksLanded));
+    }
+
+    /// <summary>
+    /// The picture's size on screen in physical pixels (the Frames row): the natural size fitted into the monitor-sized
+    /// player, scaled by the window's transform (1 in full screen; see <see cref="PlaceVideo"/>) and the display scale.
+    /// (0, 0) before the media has a size.
+    /// </summary>
+    (int Width, int Height) Viewport()
+    {
+        double mw = Player.Width, mh = Player.Height;
+        if (!(mw > 0 && mh > 0) || Root.XamlRoot is not { } xamlRoot || _pipeline is null) return (0, 0);
+        double nw, nh;
+        try
+        {
+            var session = _player.PlaybackSession;
+            nw = session.NaturalVideoWidth;
+            nh = session.NaturalVideoHeight;
+        }
+        catch (Exception)
+        {
+            return (0, 0);
+        }
+        if (!(nw > 0 && nh > 0)) return (0, 0);
+        double fit = Math.Min(mw / nw, mh / nh) * VideoTransform.ScaleX * xamlRoot.RasterizationScale;
+        return ((int)Math.Round(nw * fit), (int)Math.Round(nh * fit));
+    }
+
+#if DEBUG
+    /// <summary>
+    /// Debug builds only: <c>MARQUEE_DEV_STATS=1</c> in the environment (read once, here) shows the stats panel at startup, so
+    /// an agent's unattended run can check it (the planner's ruling; no flag, so the launch contract is unchanged). Never in a
+    /// check mode, whose overlays are its own.
+    /// </summary>
+    void DevStatsAtLaunch(LaunchArgs? launch)
+    {
+        if (launch is { IsCheckMode: true } || Environment.GetEnvironmentVariable("MARQUEE_DEV_STATS") != "1") return;
+        ToggleStats("dev env");
+        _devCopyPending = true;
+    }
+
+    /// <summary>
+    /// Debug builds only, with <c>MARQUEE_DEV_STATS=1</c>: at the first MediaOpened, a fresh tick for the panel, then the
+    /// menu's Copy debug info (the same path a pick takes), once, so an agent can read the clipboard.
+    /// </summary>
+    void DevCopyAtOpen()
+    {
+        if (_closed || !_devCopyPending) return;
+        _devCopyPending = false;
+        RenderStats();
+        OnMenuInvoked(MenuAction.CopyDebugInfo, null);
+    }
+#endif
+
     // ---- Track keys A, S, C (design "Track keys"). No-ops before the source opens, after teardown, and in the overlay check
     // (where real subtitles stay off, as for the panel's picks). ----
 
@@ -1372,6 +1809,7 @@ public sealed partial class MainWindow : Window
     /// switch can start now, else queued and applied when the switch in flight (or the start of playback) lets it.</summary>
     void OnAudioKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (!TrackKeysLive || _pipeline is not { } p) return;
         var tracks = p.Tracks.Audio;
@@ -1410,12 +1848,14 @@ public sealed partial class MainWindow : Window
 
     void OnSubtitleKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         SubtitleKey("S", (tracks, sel) => TrackCycle.NextSubtitle(tracks, sel.Subtitle));
     }
 
     void OnCaptionsKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         SubtitleKey("C", (tracks, sel) => TrackCycle.ToggleCaptions(tracks, sel.Subtitle, sel.LastSubtitle));
     }
@@ -1443,6 +1883,7 @@ public sealed partial class MainWindow : Window
 
     void OnTogglePanel(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         TogglePanel("T");
     }
@@ -2355,10 +2796,15 @@ public sealed partial class MainWindow : Window
             if (_display.TargetForWindow(_hwnd) is not { } t)
             {
                 AppLog.Warn($"hdr: no display target for the window, setting left alone (contentIsHdr={contentIsHdr})");
+                RecordHdrUserOn(null); // the stats panel's Colour row reads "Windows HDR —"
                 return false;
             }
             _hdrTarget = t;
-            AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={_display.IsHdrEnabled(t)} " +
+            // Read before PrepareFor (which may switch it or restore this session's switch): whether the user's own HDR is on,
+            // for the stats panel's Colour row.
+            bool enabled = _display.IsHdrEnabled(t);
+            RecordHdrUserOn(enabled && !_hdr.SwitchedOn);
+            AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={enabled} " +
                 $"contentIsHdr={contentIsHdr} displayKind={displayKind} " +
                 $"(worker thread {Environment.CurrentManagedThreadId}, UI thread {uiThread})");
             var stableId = _display.StableId(t);
@@ -2446,6 +2892,7 @@ public sealed partial class MainWindow : Window
         {
             if (_display.TargetForWindow(_hwnd) is not { } t || t == _hdrTarget) return false;
             _hdrTarget = t;
+            RecordHdrUserOn(_display.IsHdrEnabled(t)); // the new display's own setting, before MoveTo may switch it
             _hdr.MoveTo(t, contentIsHdr);
             return true;
         });
@@ -2471,6 +2918,9 @@ public sealed partial class MainWindow : Window
                     if (!IsCurrent(pipeline)) return;
                     _screen.Opened();
                     RefreshMediaControls();
+#if DEBUG
+                    DevCopyAtOpen();
+#endif
                 });
             // The item's first opening: a late identity's 30 s count from here. The tracker records it before the late-identity
             // worker (which awaits _firstOpened) can run, or its answer would come before the opening and be lost. Not while a
@@ -2614,6 +3064,17 @@ public sealed partial class MainWindow : Window
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
         Teardown("seek test stop", () => _seekTest?.Stop());
         Teardown("volume check stop", () => _volumeCheck?.Stop());
+        // Before the player and the source go: the stats tick reads both.
+        Teardown("stats stop", () =>
+        {
+            _statsTimer.Stop();
+            _stats.Show(false);
+        });
+        Teardown("menu shutdown", () =>
+        {
+            _menu.Invoked -= OnMenuInvoked;
+            _menu.Shutdown();
+        });
         Teardown("panel shutdown", () =>
         {
             _panel.Picked -= OnPanelPicked;

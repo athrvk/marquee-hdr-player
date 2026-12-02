@@ -688,6 +688,101 @@ public class PacketPumpTests
         };
 
     [Fact]
+    public async Task Snapshot_reports_how_far_each_lane_is_ahead()
+    {
+        // Packets 0-12 are V0 A0 A250 V500 A500 A750 V1000 A1000 A1250 V1500 A1500 A1750 V2000; the 13th read blocks for
+        // good, so once the reader is blocked nothing moves but what the test reads.
+        var reader = new TimelineReader(Interleaved(10), Video) { BlockAt = 13 };
+        using var pump = new PacketPump(reader.TryRead, [VideoLane(100), Passthrough(Audio, 100)]);
+        pump.Start();
+        Guard.WaitUntil(() => reader.Blocked, "the reader blocking at packet 13");
+
+        var before = pump.Snapshot();
+        Assert.Null(before.VideoAhead); // nothing served yet
+        Assert.Null(before.AudioAhead);
+
+        Assert.Equal(TimeSpan.Zero, (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        Assert.Equal(TimeSpan.FromMilliseconds(500), (await pump.ReadAsync(Video).WaitAsync(Wait))!.Timestamp);
+        Assert.Equal(TimeSpan.Zero, (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
+
+        var snapshot = pump.Snapshot();
+        Assert.Equal(TimeSpan.FromMilliseconds(2000 - 500), snapshot.VideoAhead); // newest video packet - newest served
+        Assert.Equal(TimeSpan.FromMilliseconds(1750 - 0), snapshot.AudioAhead);
+        Assert.Equal(0, snapshot.OverflowBytes);
+        reader.Release();
+    }
+
+    [Fact]
+    public async Task Snapshot_of_an_audio_only_pump_has_no_video_ahead()
+    {
+        var audioOnly = Interleaved(10).Where(p => p.StreamIndex == Audio).ToList();
+        var reader = new TimelineReader(audioOnly, videoStream: null) { BlockAt = 4 }; // A0 A250 A500 A750
+        using var pump = new PacketPump(reader.TryRead, [Passthrough(Audio, 100)]);
+        pump.Start();
+        Guard.WaitUntil(() => reader.Blocked, "the reader blocking at packet 4");
+
+        Assert.Equal(TimeSpan.Zero, (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
+
+        var snapshot = pump.Snapshot();
+        Assert.Null(snapshot.VideoAhead);
+        Assert.Equal(TimeSpan.FromMilliseconds(750), snapshot.AudioAhead);
+        reader.Release();
+    }
+
+    [Fact]
+    public async Task Snapshot_reports_the_overflow_bytes()
+    {
+        // As Overflows_a_full_queue_while_another_queue_is_empty: video overflows past its capacity of 2 while audio is empty.
+        using var release = new ManualResetEventSlim();
+        var packets = new[] { At(Audio, 0) }.Concat(Enumerable.Range(1, 5).Select(i => At(Video, i * 100)));
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(reader.TryRead, [VideoLane(2), Passthrough(Audio, 2)]);
+        pump.Start();
+
+        Assert.NotNull(await pump.ReadAsync(Audio).WaitAsync(Wait)); // audio is empty from now on
+        Guard.WaitUntil(() => reader.BlockedAtEnd, "every packet read");
+
+        Assert.Equal(3 * 100, pump.Snapshot().OverflowBytes); // 5 video packets of 100 bytes, 2 of them regular
+        release.Set();
+    }
+
+    [Fact]
+    public async Task An_ended_lane_reports_no_ahead()
+    {
+        // As Ended_lane_no_longer_triggers_overflow: audio's only packet is at 0 and video runs on, so audio is ended.
+        var logs = new ConcurrentQueue<string>();
+        using var release = new ManualResetEventSlim();
+        var packets = new[] { At(Audio, 0) }.Concat(Enumerable.Range(0, 60).Select(i => At(Video, i * 1000)));
+        var reader = new FakeReader(packets) { BlockAtEnd = release };
+        using var pump = new PacketPump(
+            reader.TryRead, [VideoLane(2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
+        pump.Start();
+
+        // Served at 0 and last at 0: an open lane would report zero ahead, not null.
+        Assert.NotNull(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Assert.Null(await pump.ReadAsync(Audio).WaitAsync(Wait));
+        Guard.WaitUntil(() => Count(logs, "stream 1 ended") == 1, "audio being ended");
+        Assert.NotNull(await pump.ReadAsync(Video).WaitAsync(Wait));
+
+        var snapshot = pump.Snapshot();
+        Assert.Null(snapshot.AudioAhead);
+        Assert.NotNull(snapshot.VideoAhead);
+        release.Set();
+    }
+
+    [Fact]
+    public void Snapshot_is_readable_after_dispose()
+    {
+        var reader = new TimelineReader(Interleaved(2), Video);
+        var pump = new PacketPump(reader.TryRead, [VideoLane(100), Passthrough(Audio, 100)]);
+        pump.Start();
+        pump.Dispose();
+
+        var snapshot = pump.Snapshot();
+        Assert.Equal(0, snapshot.OverflowBytes);
+    }
+
+    [Fact]
     public async Task A_lane_drain_is_queued_once_at_the_end_and_again_after_a_seek()
     {
         var packets = Interleaved(4); // audio to 3.75 s + 0.25 s

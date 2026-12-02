@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using Marquee.Core.Display;
+using Guard = Marquee.Core.Tests.IO.Guard;
 
 namespace Marquee.Core.Tests.Display;
 
@@ -77,6 +78,70 @@ public sealed class HdrSessionTests : IDisposable
         Assert.Equal(Environment.ProcessId, entry.GetProperty("OwnerPid").GetInt32());
         Assert.Equal(JsonValueKind.Number, entry.GetProperty("OwnerStartUtcTicks").ValueKind);
         Assert.Contains(MonitorA, _display.Enabled);
+    }
+
+    [Fact]
+    public void SwitchedOn_follows_PrepareFor_and_Restore()
+    {
+        _display.Supported.Add(MonitorA);
+        using var session = NewSession();
+        Assert.False(session.SwitchedOn);
+
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+        Assert.True(session.SwitchedOn);
+
+        session.Restore();
+        Assert.False(session.SwitchedOn);
+
+        // SDR content after a switch puts it back at once.
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+        Assert.True(session.SwitchedOn);
+        Assert.False(session.PrepareFor(MonitorA, contentIsHdr: false));
+        Assert.False(session.SwitchedOn);
+    }
+
+    [Fact]
+    public async Task SwitchedOn_does_not_wait_behind_a_switch_in_progress()
+    {
+        // The stats panel reads SwitchedOn on the UI thread while PrepareFor may be inside the slow Windows HDR switch.
+        // The switch is held for good until the test releases it, so a read that returns proves it does not wait.
+        _display.Supported.Add(MonitorA);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        _display.OnSet = (_, on) =>
+        {
+            if (!on) return;
+            entered.Set();
+            release.Wait(Guard.HangGuard);
+        };
+        using var session = NewSession();
+
+        var prepare = Task.Run(() => session.PrepareFor(MonitorA, contentIsHdr: true));
+        try
+        {
+            Guard.WaitUntil(() => entered.IsSet, "the HDR switch starting");
+            var read = Task.Run(() => session.SwitchedOn);
+            Assert.False(Guard.Result(read, "reading SwitchedOn during the switch"));
+            Assert.False(prepare.IsCompleted); // still inside the switch
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        Assert.True(await Guard.ResultAsync(prepare, "the HDR switch finishing"));
+        Assert.True(session.SwitchedOn);
+    }
+
+    [Fact]
+    public void SwitchedOn_stays_false_when_HDR_was_already_on()
+    {
+        _display.Supported.Add(MonitorA);
+        _display.Enabled.Add(MonitorA);
+        using var session = NewSession();
+
+        Assert.False(session.PrepareFor(MonitorA, contentIsHdr: true));
+        Assert.False(session.SwitchedOn);
     }
 
     [Fact]

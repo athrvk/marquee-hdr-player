@@ -28,6 +28,9 @@ internal sealed record PumpSample(byte[] Data, TimeSpan Timestamp, TimeSpan? Dec
 /// <summary>A read for a consumer of one generation: a sample, null at the end, or stale (a seek moved on).</summary>
 internal readonly record struct PumpRead(PumpSample? Sample, bool Stale);
 
+/// <summary>See <see cref="PacketPump.Snapshot"/>.</summary>
+internal sealed record PumpSnapshot(TimeSpan? VideoAhead, TimeSpan? AudioAhead, long OverflowBytes);
+
 /// <summary>
 /// A selected stream: its queue capacity (in samples) and the conversion from a demuxed packet to the samples
 /// Windows gets. The conversion runs on the pump thread; an <see cref="InvalidDataException"/> from it skips
@@ -313,6 +316,31 @@ internal sealed class PacketPump : IDisposable
     internal int QueuedCount(int streamIndex)
     {
         lock (_gate) return _lanes[streamIndex].Count;
+    }
+
+    /// <summary>
+    /// What the stats panel shows of the pump: how far the video lane and the audio lane have read ahead of what was served
+    /// (a lane's newest packet timestamp minus its newest served sample; null before either is known, for an ended lane,
+    /// and for a lane the pump doesn't have), and the overflow bytes queued. Sinks are not lanes, so never counted. Taken
+    /// briefly under the pump's lock; safe from any thread, also after <see cref="Dispose"/>.
+    /// </summary>
+    internal PumpSnapshot Snapshot()
+    {
+        lock (_gate)
+        {
+            Lane? video = null, audio = null;
+            foreach (var lane in _lanes.Values)
+            {
+                if (lane.Stream.IsVideo) video ??= lane;
+                else audio ??= lane;
+            }
+            return new PumpSnapshot(Ahead(video), Ahead(audio), _overflowBytes);
+        }
+
+        static TimeSpan? Ahead(Lane? lane) =>
+            lane is { Ended: false, LastTimestamp: { } last, Served: { } served }
+                ? (last > served ? last - served : TimeSpan.Zero) // a conversion can move a sample past its packet
+                : null;
     }
 
     public void Start()

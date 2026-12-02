@@ -71,6 +71,57 @@ public class ReadAheadSourceTests
     }
 
     [Fact]
+    public void BufferedBytes_reports_the_forward_window()
+    {
+        const int capacity = 1_000;
+        byte[] data = MakeData(100_000);
+        var inner = new MemorySource(data);
+        using var ra = new ReadAheadSource(inner, capacity);
+        Assert.Equal(capacity, ra.CapacityBytes);
+
+        // Parked with nothing consumed: the window is exactly full.
+        WaitUntil(() => ra.IsProducerParked && inner.BytesServed >= capacity, "the producer filling the buffer");
+        Assert.Equal(capacity, ra.BufferedBytes);
+
+        // Part read: the window shrank by what was read, and once the producer refilled and parked it is full again.
+        ReadExactly(ra, 300);
+        WaitUntil(() => ra.IsProducerParked && inner.BytesServed >= 300 + capacity, "the producer refilling");
+        Assert.Equal(capacity, ra.BufferedBytes);
+        Assert.InRange(ra.BufferedBytes, 1, ra.CapacityBytes);
+
+        // A seek inside the window drops what it skips (the producer then refills to the capacity).
+        ra.Seek(ra.Position + 400);
+        WaitUntil(() => ra.IsProducerParked && inner.BytesServed >= 700 + capacity, "the producer refilling after the seek");
+        Assert.Equal(capacity, ra.BufferedBytes);
+    }
+
+    [Fact]
+    public void BufferedBytes_shrinks_as_the_consumer_reads_a_short_source()
+    {
+        // 500 bytes in a 1 000-byte window: the producer reads to the end and parks, so only reads move the window.
+        byte[] data = MakeData(500);
+        var inner = new MemorySource(data);
+        using var ra = new ReadAheadSource(inner, 1_000);
+
+        WaitUntil(() => ra.IsProducerParked && inner.BytesServed >= 500, "the producer reading to the end");
+        Assert.Equal(500, ra.BufferedBytes);
+
+        ReadExactly(ra, 200);
+        Assert.Equal(300, ra.BufferedBytes);
+        Assert.Equal(1_000, ra.CapacityBytes);
+    }
+
+    [Fact]
+    public void BufferedBytes_is_readable_after_dispose()
+    {
+        var ra = new ReadAheadSource(new MemorySource(MakeData(10_000)), 1_000);
+        ra.Dispose();
+
+        Assert.InRange(ra.BufferedBytes, 0, 1_000);
+        Assert.Equal(1_000, ra.CapacityBytes);
+    }
+
+    [Fact]
     public void Seek_inside_window_does_not_touch_inner()
     {
         byte[] data = MakeData(100_000);

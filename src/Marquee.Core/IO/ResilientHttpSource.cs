@@ -44,6 +44,8 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
     private SourceFailedException? _failure;
     private long? _failureStart; // _time timestamp of the first failure in the current run of failures, if any
     private int _attempt;
+    private long _bytesDelivered; // Interlocked: read from any thread
+    private int _retryCount;      // Interlocked: read from any thread
 
     /// <param name="timeProvider">The clock for stall timeouts, backoff and giving up; <see cref="TimeProvider.System"/> by default.</param>
     public ResilientHttpSource(
@@ -83,6 +85,15 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
 
     public long Position => _position;
 
+    /// <summary>
+    /// Every byte <see cref="Read"/> has returned since construction (a seek never resets it): the stats panel's speed.
+    /// Safe to read from any thread.
+    /// </summary>
+    public long BytesDelivered => Interlocked.Read(ref _bytesDelivered);
+
+    /// <summary>How many <see cref="SourceState.Retrying"/> states have been raised since construction. Safe from any thread.</summary>
+    public int RetryCount => Volatile.Read(ref _retryCount);
+
     public int Read(Span<byte> buffer)
     {
         ThrowIfUnusable();
@@ -108,6 +119,7 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
             // Task.Run keeps us off any caller SynchronizationContext, so blocking cannot deadlock.
             int n = Task.Run(() => WithRetryAsync(() => ReadOnceAsync(rented, count, token), token)).GetAwaiter().GetResult();
             rented.AsSpan(0, n).CopyTo(buffer);
+            Interlocked.Add(ref _bytesDelivered, n);
             return n;
         }
         finally
@@ -415,6 +427,7 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
         }
 
         _attempt++;
+        Interlocked.Increment(ref _retryCount);
         SetState(new SourceState.Retrying(_attempt, reason));
 
         TimeSpan delay = _options.BackoffFor(_attempt);

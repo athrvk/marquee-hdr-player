@@ -69,7 +69,8 @@ The rule of thumb: **every decision lives in Core and is unit-tested**; the app 
 | `src/Marquee.Core/Playback` | `PacketPump`, `SeekGate`, `MarqueeSource`, `SkipCoalescer`, `PlaybackStatus`, `RetryPoint`, `ErrorMessages`, `MediaControlsModel`, `LocalSource` |
 | `src/Marquee.Core/Tracks` | `TrackCatalog`, `TrackRanking`, `TrackSelection`, `TrackCycle`, `PanelModel`, `LanguageTag` |
 | `src/Marquee.Core/Subtitles` | `SubtitleDecoder`, `SubtitleText` (plain text), `SubtitleCue`, `CueRouter`; the subtitle files next to a video: `SidecarFiles` (find and label), `SidecarReader`, `SubtitleEncoding` |
-| `src/Marquee.Core/Screen` | `ScreenModel`, `CardModel`, `Notices`, `VolumeCurve` |
+| `src/Marquee.Core/Screen` | `ScreenModel`, `CardModel`, `Notices`, `VolumeCurve`, `ContextMenuModel` |
+| `src/Marquee.Core/Stats` | `StatsInput` (one snapshot of the probes), `StatsModel` (rows and graphs), `SampleRing` (60 one-second samples), `Sparkline` (the graphs' points) |
 | `src/Marquee.Core/Display` | Auto-HDR: `HdrSession`, `HdrContent`, `WindowsHdrDisplay` |
 | `src/Marquee.Core/AppData` | `AppPaths` (every path in one place), `FirstRunStore` (first-run state and the auto-HDR consent) |
 | `src/Marquee.Core/Identity` | `TitleChain`, `ReleaseName`, `CinemetaClient` and its cache: what is playing; `NextEpisode`: the next file in the folder |
@@ -485,6 +486,8 @@ shows. The panel sits above everything.
 | ↑ / ↓ | Volume ±5% (a cubic curve, as mpv does), or move in the open panel |
 | Enter | Pick in the panel; Retry on the error card; Play next (when offered) or Watch again on the Finished card |
 | Ctrl+O | Windows' file picker, at any time |
+| I | Stats for nerds on / off |
+| Right-click, Shift+F10, Menu key | The right-click menu (section 12) |
 | Home | Undo a resume (back to 0) |
 
 ### Retry
@@ -747,3 +750,66 @@ is never released. A wait has a generous hang guard (at least 30 s) that only ex
 **Owner acceptance checks** cover what a machine can't judge: the Dolby Vision logo on the monitor, Atmos objects by ear (Dolby's JOC
 test file: patterned noise means objects, flat static means bed only), overlay brightness over DV, and stall recovery against the real
 Stremio server. See `.claude/skills/acceptance-checks` and the `docs/m*-acceptance.md` results.
+
+## 12. The right-click menu and stats for nerds (M7)
+
+### The stats flow
+
+```mermaid
+flowchart LR
+  H["ResilientHttpSource<br/>BytesDelivered, RetryCount"] --> I
+  R["ReadAheadSource<br/>BufferedBytes"] --> I
+  P["PacketPump<br/>Snapshot"] --> I
+  M["MarqueeSource<br/>Snapshot, DV codec string, DV layers dropped,<br/>compressed audio, subtitle codec"] --> I
+  D["HdrSession<br/>SwitchedOn; the user's own HDR state,<br/>read off the UI thread per item"] --> I
+  I["StatsInput<br/>one snapshot, once a second"] --> S["StatsModel<br/>rows, Speed and Buffer rings"]
+  S --> V["StatsPanel<br/>top-right, z 25"]
+  S --> C["Copy debug info<br/>rows + version + time, LogMasker"]
+```
+
+- **Probes** are thread-safe properties. They take an existing lock briefly, never read, and never block the pump or the byte source
+  (it keeps its single consumer).
+- **Once a second** the window's tick builds a `StatsInput` and gives it to `StatsModel`, which makes the rows (`Video`, `Frames`,
+  `Dolby`, `Colour`, `Audio`, `Volume`, `Subtitles`, `Source`, `Speed`, `Read-ahead`, `Buffer`, `Position`). A value it can't know is
+  `—`. `Speed` and `Buffer` keep their last 60 samples for the sparklines. Position counts every landed seek (`SeekLanded`).
+- **Sparklines** (`Sparkline`): newest at the right, scaled to the ring's maximum; a flat series (spread ≤ 3 % of its maximum) at mid-height, all zero on the
+  bottom; drawn over a faint full-width baseline, centred on the row's text.
+- **Frames** shows the viewport only: Media Foundation doesn't report frame statistics to this player.
+- **Colour** is the user's own Windows HDR state, recorded off the UI thread when each item's display is prepared. A change in
+  Windows Settings mid-playback shows from the next item; until a prepare records it (or with no display target) it reads
+  `Windows HDR —`. A stream presented as Dolby Vision whose transfer isn't PQ or HLG reads `Dolby Vision`, not `SDR`.
+- **Audio** names the route: E-AC-3 Atmos sent compressed to Windows is `Atmos (JOC)`; decoded to PCM by FFmpeg it is
+  `Atmos (JOC, bed only)` (the objects are lost). The route itself is `Dolby decoder` (E-AC-3 or AC-3 compressed to Dolby's
+  decoder), `Windows decoder` (AAC or MP3 compressed to Windows' own) or `decoded to PCM` (FFmpeg).
+- **Source** is `Stremio` (the local server), `Web` or `File`.
+- **The panel** is dim text with no backing, at the top-right so it never prints over the Buffering or opening line, the notices or
+  the cards (those use the top-left). While it shows, those (and the first-run card and the ready screen) keep 48 px left of its
+  laid-out left edge: `StatsPanel.LeftEdge` → `MainWindow.KeepTextLeftOfStats` → `ScreenView.KeepTextLeftOf` and
+  `ReadyScreen.KeepLeftOf` hold each text line (a `MaxWidth`; the first-run card's fixed-width rows, a wider right margin), and
+  the card's title and the Finished line wrap to two lines. Chips, buttons and links are never held: on a narrow window they
+  run under the panel but stay whole and clickable. Hidden, the limit is lifted. It sits at z 25: over the bottom bar, under the cards and the track panel. It doesn't pause,
+  dim or take keys; only its `[×]` takes the pointer. `I`, the `[×]` and the menu toggle it, and it stays across items. On a
+  narrow window it keeps to 47 % of the window's width (at least 300 px): a longer value ends in `…`. (47 %, not the first 45 %,
+  so a 49-character row such as the Atmos `Audio` row fits a window about 1027 px wide.)
+- **Copy debug info** copies the panel's rows plus the version and time, each line through `LogMasker.Mask`. It never includes the
+  stream link. The notice says "Debug info copied".
+
+### The menu
+
+```mermaid
+flowchart TD
+  O["Right-click on the picture,<br/>Shift+F10, or the Menu key"] --> G{"Error or Finished card,<br/>or track panel open?"}
+  G -->|yes| N["no menu"]
+  G -->|no| K["ContextMenuModel builds the items<br/>from the current tracks and state"]
+  K --> F["Flyout: Play/Pause, Audio, Subtitles,<br/>Open file, Full screen, Copy debug info,<br/>Stats for nerds"]
+  F --> A["Pick runs the same path as the key<br/>(the play intent, the track switch, ...)"]
+```
+
+- **Order:** Play/Pause (Space) · Audio ▸ · Subtitles ▸ · Open file… (Ctrl+O) · Full screen (F) · Copy debug info · Stats for nerds (I),
+  with separators after Play/Pause, after Subtitles and before Copy debug info.
+- **Keys while it is open** go to the menu, not the player.
+- **If the item changed** between opening the menu and picking, the pick is ignored (it is logged as `menu: ... ignored`).
+- **Logs:** `menu: opened`, `menu: closed`, `menu: <action>` and `stats: shown` / `stats: hidden` lines. With `--log`, one
+  `stats:` line per tick lists the rows.
+- **Debug hook:** a Debug build with `MARQUEE_DEV_STATS=1` in the environment shows the panel at startup and copies the debug info
+  once after the item opens. It is for unattended runs that can't press keys. It doesn't exist in a Release build.

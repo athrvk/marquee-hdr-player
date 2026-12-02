@@ -378,6 +378,97 @@ public class MarqueeSourceTests
     }
 
     [FfmpegFact]
+    public void MarqueeSource_keeps_the_DV_codec_string()
+    {
+        // The synthetic clip is plain HEVC: no Dolby Vision tag, nothing dropped (the tagged path is VideoFormatBuilder's).
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(true, false));
+
+        Assert.Null(source.DvCodecString);
+        Assert.False(source.DvLayersDropped);
+    }
+
+    [FfmpegFact]
+    public void Subtitle_codecs_come_from_the_demuxer()
+    {
+        // Video 0, audio 1-4, subtitles 5-8: SRT, SRT, ASS, SRT (see SyntheticClips.MultiLanguage).
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.MultiLanguageMkv()), new PlaybackEnvironment(false, false));
+
+        Assert.Equal("subrip", source.SubtitleCodec(5));
+        Assert.Equal("subrip", source.SubtitleCodec(6));
+        Assert.Equal("ass", source.SubtitleCodec(7));
+        Assert.Equal("subrip", source.SubtitleCodec(8));
+        Assert.Null(source.SubtitleCodec(0)); // the video stream
+        Assert.Null(source.SubtitleCodec(1000)); // no such stream (a subtitle file's index)
+    }
+
+    [FfmpegFact]
+    public void The_audio_route_is_readable()
+    {
+        using (var pcm = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, false)))
+        {
+            Assert.Equal("eac3", pcm.Audio?.CodecName);
+            Assert.False(pcm.SelectedAudioCompressed); // no Dolby decoder: FFmpeg decodes it to PCM
+        }
+
+        using var compressed = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, true));
+        Assert.Equal("eac3", compressed.Audio?.CodecName);
+        Assert.True(compressed.SelectedAudioCompressed);
+    }
+
+    [FfmpegFact]
+    public void The_audio_route_follows_the_selected_track()
+    {
+        // Many tracks, no Dolby decoder: stream 1 (AC-3) is decoded to PCM, stream 2 (AAC) goes to Windows compressed.
+        var env = new PlaybackEnvironment(false, false);
+        using (var ac3 = GuardedOpen.Open(new FileByteSource(SyntheticClips.ManyTracksMkv()), env, preferredAudioStream: 1))
+        {
+            Assert.Equal("ac3", ac3.Audio?.CodecName);
+            Assert.False(ac3.SelectedAudioCompressed);
+        }
+
+        using var aac = GuardedOpen.Open(new FileByteSource(SyntheticClips.ManyTracksMkv()), env, preferredAudioStream: 2);
+        Assert.Equal("aac", aac.Audio?.CodecName);
+        Assert.True(aac.SelectedAudioCompressed);
+    }
+
+    [FfmpegFact]
+    public async Task Snapshot_of_a_local_file_has_no_read_ahead()
+    {
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, false));
+
+        var before = source.Snapshot();
+        Assert.Null(before.ReadAheadBufferedBytes);
+        Assert.Null(before.ReadAheadCapacityBytes);
+        Assert.Null(before.VideoAhead); // nothing served yet
+        Assert.Equal(0, before.VideoSamplesServed);
+
+        Assert.NotNull(await source.TakeQueuedAsync(source.Video!.Index).WaitAsync(Guard.HangGuard));
+        Assert.NotNull(source.Snapshot().VideoAhead);
+    }
+
+    [FfmpegFact]
+    public void Snapshot_reports_the_read_ahead_of_a_read_ahead_source()
+    {
+        const long capacity = 4L * 1024 * 1024;
+        using var source = GuardedOpen.Open(
+            new ReadAheadSource(new FileByteSource(SyntheticClips.HevcEac3Mkv()), capacity), new PlaybackEnvironment(false, false));
+
+        var snapshot = source.Snapshot();
+        Assert.Equal(capacity, snapshot.ReadAheadCapacityBytes);
+        Assert.InRange(snapshot.ReadAheadBufferedBytes!.Value, 0, capacity);
+    }
+
+    [FfmpegFact]
+    public void Snapshot_after_dispose_is_empty()
+    {
+        var source = GuardedOpen.Open(
+            new ReadAheadSource(new FileByteSource(SyntheticClips.HevcEac3Mkv()), 1024 * 1024), new PlaybackEnvironment(false, false));
+        source.Dispose();
+
+        Assert.Equal(new SourceSnapshot(null, null, null, null, 0), source.Snapshot());
+    }
+
+    [FfmpegFact]
     public void Cover_art_is_not_taken_for_the_video_stream()
     {
         using var source = GuardedOpen.Open(

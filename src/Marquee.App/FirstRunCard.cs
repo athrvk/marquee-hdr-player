@@ -55,6 +55,11 @@ sealed class FirstRunCard
 
     readonly Border _dim;
     readonly Border _panel;
+    /// <summary>
+    /// The card's text rows (the header, step 1, step 2's line, the consent row, the note) with their own margins: held left
+    /// of the stats panel by a wider right margin (<see cref="KeepLeftOf"/>). The buttons are not among them.
+    /// </summary>
+    readonly List<(FrameworkElement Row, Thickness Margin)> _textRows = [];
     readonly TextBlock _numeral2;
     readonly Border _switch;
     readonly Ellipse _knob;
@@ -74,13 +79,13 @@ sealed class FirstRunCard
         root.Children.Insert(video is null ? 0 : root.Children.IndexOf(video) + 1, _dim);
 
         var content = new StackPanel();
-        content.Children.Add(Header());
+        content.Children.Add(TextRow(Header()));
 
-        content.Children.Add(Step(Numeral("1"), Lines(Step1Lead, Step1Rest), margin: new Thickness(0, 28, 0, 0)));
+        content.Children.Add(TextRow(Step(Numeral("1"), Lines(Step1Lead, Step1Rest), margin: new Thickness(0, 28, 0, 0))));
 
         _numeral2 = Numeral("2");
         var step2 = new StackPanel();
-        step2.Children.Add(Lines(Step2Lead, Step2Rest));
+        step2.Children.Add(TextRow(Lines(Step2Lead, Step2Rest)));
         var defaultApps = ActionButton("Open Default apps", OpenGlyph, () => DefaultAppsClicked?.Invoke());
         defaultApps.Margin = new Thickness(0, 14, 0, 0);
         step2.Children.Add(defaultApps);
@@ -112,9 +117,9 @@ sealed class FirstRunCard
             VerticalAlignment = VerticalAlignment.Center,
             Child = new Grid { Children = { _knob } },
         };
-        content.Children.Add(Consent());
+        content.Children.Add(TextRow(Consent()));
 
-        content.Children.Add(new TextBlock
+        content.Children.Add(TextRow(new TextBlock
         {
             Text = Note,
             FontFamily = new FontFamily(IntermissionCard.TextFont),
@@ -123,7 +128,7 @@ sealed class FirstRunCard
             Opacity = 0.5,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 16, 0, 0),
-        });
+        }));
 
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 28, 0, 0) };
         actions.Children.Add(IntermissionCard.Button("Done", () => DoneClicked?.Invoke()));
@@ -171,6 +176,28 @@ sealed class FirstRunCard
 
     /// <summary>The card's left text edge (the cards' margin).</summary>
     public static double Left => TextLeft;
+
+    /// <summary>Where the card's text column ends, from the window's left: the 680 px panel less its padding and hairline.</summary>
+    const double TextRight = TextLeft + PanelWidth - 2 * (Pad + Hairline);
+
+    /// <summary>
+    /// Keeps the card's text left of <paramref name="right"/> (a window x: the stats panel's left edge less the gap): each
+    /// text row's right margin grows by what the text column runs past it, so its lines wrap there. The panel keeps its
+    /// 680 px and its backing, and the buttons (Open Default apps, Done, Not now) are left as they are: on a narrow window
+    /// they may run under the stats panel, but always draw whole and take their clicks. Null restores every margin (as before).
+    /// </summary>
+    public void KeepLeftOf(double? right)
+    {
+        double extra = right is { } r ? Math.Max(0, TextRight - r) : 0;
+        foreach (var (row, margin) in _textRows)
+            row.Margin = new Thickness(margin.Left, margin.Top, margin.Right + extra, margin.Bottom);
+    }
+
+    T TextRow<T>(T row) where T : FrameworkElement
+    {
+        _textRows.Add((row, row.Margin));
+        return row;
+    }
 
     /// <summary>Fills the card before it shows (its visibility is the screen model's, through the view).</summary>
     /// <param name="isDefault">Marquee is the user's <c>.m3u</c> default: step 2's numeral is a ✓.</param>

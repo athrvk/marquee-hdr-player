@@ -13,7 +13,7 @@ namespace Marquee.App;
 /// <see cref="HoverStyle"/>: "Open file" (M6: Windows' file picker) and "Setup", which reopens the first-run card. The
 /// first-run card takes this place while it is open (<see cref="Hide"/>, then <see cref="Show"/>). Only the text and the
 /// links take the pointer: a click anywhere else reaches the picture layer as before (a double-click still toggles full
-/// screen). UI thread only.
+/// screen). While the stats panel shows, the block keeps left of it (<see cref="KeepLeftOf"/>). UI thread only.
 /// </summary>
 sealed class ReadyScreen
 {
@@ -23,6 +23,8 @@ sealed class ReadyScreen
     public const string Line = "Play something in Stremio, or drop a video here";
 
     readonly StackPanel _panel;
+    readonly TextBlock _wordmark;
+    readonly TextBlock _line;
 
     public ReadyScreen(Grid root)
     {
@@ -33,7 +35,7 @@ sealed class ReadyScreen
             VerticalAlignment = VerticalAlignment.Top,
             Visibility = Visibility.Collapsed,
         };
-        _panel.Children.Add(new TextBlock
+        _wordmark = new TextBlock
         {
             Text = "Marquee",
             FontFamily = new FontFamily(IntermissionCard.DisplayFont),
@@ -44,8 +46,10 @@ sealed class ReadyScreen
             Opacity = 0.96,
             // The Display face's side bearing at 56 px: pulled left so its stem lines up with the line and the link below.
             Margin = new Thickness(-3, 0, 0, 0),
-        });
-        _panel.Children.Add(new TextBlock
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+        _panel.Children.Add(_wordmark);
+        _line = new TextBlock
         {
             Text = Line,
             FontFamily = new FontFamily(IntermissionCard.TextFont),
@@ -53,7 +57,9 @@ sealed class ReadyScreen
             Foreground = IntermissionCard.White,
             Opacity = 0.62,
             Margin = new Thickness(0, 8, 0, 0),
-        });
+            HorizontalAlignment = HorizontalAlignment.Left, // held, it never centres under a wider link row
+        };
+        _panel.Children.Add(_line);
         var links = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -67,7 +73,11 @@ sealed class ReadyScreen
         _panel.Children.Add(links);
         Canvas.SetZIndex(_panel, ZIndex);
         root.Children.Add(_panel);
+        _panel.SizeChanged += (_, _) => SizeChanged?.Invoke();
     }
+
+    /// <summary>The block's laid-out size changed (its line wrapped beside the stats panel): the view re-places a notice below it.</summary>
+    public event Action? SizeChanged;
 
     /// <summary>The Setup link was clicked: the window reopens the first-run card.</summary>
     public event Action? SetupClicked;
@@ -83,6 +93,19 @@ sealed class ReadyScreen
     public void Show() => _panel.Visibility = Visibility.Visible;
 
     public void Hide() => _panel.Visibility = Visibility.Collapsed;
+
+    /// <summary>
+    /// Keeps the block's text (the wordmark and the line, which wraps) left of <paramref name="right"/> (a window x: the
+    /// stats panel's left edge less the gap), or lifts the limit for null, so the block is exactly as before. The links are
+    /// left as they are: on a narrow window they may run under the stats panel, but always take their clicks.
+    /// </summary>
+    public void KeepLeftOf(double? right)
+    {
+        double max = right is { } r ? Math.Max(0, r - _panel.Margin.Left) : double.PositiveInfinity;
+        _wordmark.MaxWidth = max;
+        _line.MaxWidth = max;
+        _line.TextWrapping = right is null ? TextWrapping.NoWrap : TextWrapping.Wrap;
+    }
 
     /// <summary>
     /// A link, not a button: no outline, a glyph and the label (the buttons' 14 px semi-bold), dimmer than the line, with the
