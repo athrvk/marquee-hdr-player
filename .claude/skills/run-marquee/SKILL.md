@@ -60,6 +60,7 @@ What to look for in the log:
 | `subtitles: picture tracks=N` | How many of the item's subtitle tracks are picture tracks (PGS, VobSub); written once per item |
 | `picture: shown event …`, `picture: re-placed event …`, `picture: held event …`, `picture: images arrived …`, `picture: cleared (stream n)` | **Only with `--log`.** The picture on screen: the images' host rectangles (`[x,y,w,h; …]`), the host size and the bar's height (`bar 0` hidden); `re-placed … for the bar (shown\|hidden[, unmoved])` is the lift; `held` means no video size yet; `no images in the store` means the store dropped the event |
 | `dev pictures: <step>` | The `MARQUEE_DEV_PICTURES=1` script's steps (Debug only, see below) |
+| `dev script: …` | The `MARQUEE_DEV_SCRIPT` driver's steps, completions, `state` and `stats` lines (Debug only, see "Scripted runs") |
 | `activation:` | A redirected launch (the running instance logs it), or one kept for a relaunch while closing |
 
 ## Keys and mouse (M4)
@@ -90,6 +91,73 @@ What to look for in the log:
 Unattended runs can't press keys or move the mouse (no input injection), so the stats panel has a Debug-only hook: set `MARQUEE_DEV_STATS=1` in the environment before launching a Debug build and it shows the panel at startup and copies the debug info once after the item opens (read the clipboard afterwards). It is not a flag and doesn't exist in Release. `MARQUEE_DEV_PICTURES=1` is the same kind of hook for picture subtitles (Debug only, not a flag): on the first item it holds the bar up from 2.5 s to 4.5 s, seeks back to 0.5 s, seeks forward to 3.2 s and presses `S` once, logging each step as `dev pictures: <step>` (run with `--log` to also get the `picture:` lines). Use it on an SDR clip with a picture subtitle track; it never runs in a check mode. Everything else is an owner check: hover, clicks, drags and keys are owner checks.
 
 When checking a log entry from the owner's run, redact `DISPLAY#…` monitor paths before quoting it.
+
+## Scripted runs (Debug)
+
+`MARQUEE_DEV_SCRIPT=<script file>` makes a **Debug** build run a small step script on its first item, once it plays, so an agent can
+check playback on any file without the mouse or keyboard. It is read once at launch, never runs in a check mode, is not a flag and
+doesn't exist in Release. It is independent of `MARQUEE_DEV_STATS` and `MARQUEE_DEV_PICTURES`. Every step takes the path a person's
+input takes (the scrub, the skip key, the play intent, the panel's pick, the bar, `AppWindow`, the Esc toggle); nothing is sent as
+input. The bar's 250 ms tick drives it, and at most one step starts per tick, so a change on screen is drawn before the next step
+reads it.
+
+One step per line; blank lines and `#` lines are skipped. `at <time> <step>` waits until the position (the bar's: a pending seek's
+target) is at least `<time>`; without `at`, a step runs once the previous one completed. `<time>` is seconds (`95`, `95.5`), `mm:ss`
+or `hh:mm:ss[.fff]`.
+
+| Step | Effect | Completes when |
+|---|---|---|
+| `seek <time>` | The bar's scrub path | The seek has landed (logs `dev script: <n> landed, position <s>`) |
+| `skip +10` / `skip -10` | One → / ← press: the sign picks the key, so back is the key's 5 s | The seek has landed |
+| `play` / `pause` | The play intent (as the media keys: never a second Play) | At once |
+| `audio <stream>` | The panel's pick of that audio track | At once (the switch may still be landing) |
+| `subtitle <stream>` / `subtitle off` | The panel's pick of that subtitle track, or Off | At once |
+| `bar hold` / `bar release` | `SetPointerOverBar(true/false)` | At once |
+| `window <w>x<h>` | Leaves full screen if needed (one tick), then sets the client area to that size in DIPs | At once |
+| `fullscreen on` / `fullscreen off` | The Esc toggle, only if it differs | At once |
+| `state` | One `dev script: state …` line (below) | At once |
+| `stats` | `dev script: stats <Label>=<Value>` per stats row, then `dev script: stats track <SECTION> "<label>" stream <idx>` per panel row | At once |
+| `snap <name>` | Pauses if playing, logs `dev script: snap <name> ready`, waits for `<name>.done` next to the script (20 s at most), resumes, logs `… done` or `… timed out` | That line |
+| `wait <seconds>` | Real time | After the wait |
+| `quit` | The window's normal close | — |
+
+Each step logs `dev script: <n> <step text>` as it starts. A parse error logs `dev script: line <n>: <reason>` and nothing runs; the
+player keeps playing. A changed item stops the script. The state line has a fixed form:
+
+```
+dev script: state pos=<s.fff> playing=<bool> picture=<none|event <id> stream <s> start <s.fff>> overlay=<none|<id> [x,y,w,h; …]> text=<none|"…"> bar=<bool> fullscreen=<bool> host=<w>x<h> video=<x,y,w,h|none> audio=<idx|none> subtitle=<idx|off>
+```
+
+`picture` is the router's current picture, `overlay` what `PictureOverlay` draws (host rectangles), `text` the subtitle line (60
+characters at most, quotes escaped), `video` the picture's rectangle (`PicturePlacement.PictureRect`), `playing` the play intent (no
+card up).
+
+Run it with `dev-run.ps1` (next to this file). It launches the exe with `--log` and the variable set for that process only, tails
+the log, captures each snap with `PrintWindow` into `<OutDir>\<name>.png`, writes the `.done` file, copies the log to `OutDir` at
+the end (closing the window at the timeout) and prints the steps, the snaps and the exit code. `OutDir` defaults to a folder under
+`%TEMP%`. It refuses a Release exe and a Debug Marquee that is already running (single instance would take the launch).
+
+```powershell
+$script = Join-Path $env:TEMP "pictures-check.txt"
+@"
+# picture-pgs.mkv: track A shows one image at 1 s, two at 3 s
+state
+at 1.2 state
+at 3.3 snap pgs-two
+bar hold
+state
+bar release
+seek 0.5
+window 1280x720
+at 3.3 state
+stats
+quit
+"@ | Set-Content $script
+.\.claude\skills\run-marquee\dev-run.ps1 -Exe $exe -Source $clip -Script $script
+```
+
+A run on the same file can resume where the last one closed (past an `at` time): delete the resume entry or use a fresh copy of
+the clip. Delete the PNGs and logs afterwards; never commit them.
 
 ## Single instance, registration and the `--` contract (M5)
 

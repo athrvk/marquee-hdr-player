@@ -47,6 +47,11 @@ sealed class SubtitleOverlay
     /// </summary>
     public void SetBottomOffset(double offset) => _host.Margin = new Thickness(0, 0, 0, RestingBottom + Math.Max(0, offset));
 
+#if DEBUG
+    /// <summary>Debug builds only: the line's text as drawn now (null while hidden), for the dev script's state line. UI thread.</summary>
+    public string? Text => _host.Visibility == Visibility.Visible ? _text.Text : null;
+#endif
+
     public void Close()
     {
         _closed = true;

@@ -243,6 +243,12 @@ Decisions made while building, each checked against the code. Where one differs 
 - **`MARQUEE_DEV_PICTURES=1` is a Debug-only hook**, read once at launch, for runs that can't press keys. It is not a flag and not in
   a Release build. It runs one script on the first item: the bar held from 2.5 s to 4.5 s, a seek back to 0.5 s, a seek forward to
   3.2 s, then one `S` press, each step logged as `dev pictures: <step>`.
+- **`MARQUEE_DEV_SCRIPT=<script file>` is a Debug-only scripted driver** (after the final review), so agents can run the acceptance
+  checks themselves on any file without the owner's mouse or keyboard: `MARQUEE_DEV_PICTURES` only knows one synthetic clip's
+  timings. Read once at launch, never in a check mode, not a flag, not in a Release build (only its inert parser, `Core/Dev`, is).
+  Each step takes the path a person's input takes (the scrub, the skip key, the play intent, the panel's pick, the bar, `AppWindow`,
+  the Esc toggle), paced by the bar's 250 ms tick against the position; only `wait` and the snap timeout use real time. The format,
+  the `state` line and `dev-run.ps1` (which captures snaps with `PrintWindow`, never input) are in the run-marquee skill.
 - **A seek that lands past what was read drops a PGS line instead of leaving it stale** (final review, controller's ruling). A PGS
   event is added with a 60 s window because its clear isn't known yet. After a seek past the pump's read position, the clear may lie
   in the unread gap, and Media Foundation re-enters the event, which would stay up until the track's next event. So:

@@ -286,6 +286,7 @@ public sealed partial class MainWindow : Window
 #if DEBUG
         DevStatsAtLaunch(launch);
         DevPicturesAtLaunch(launch);
+        DevScriptAtLaunch(launch);
 #endif
     }
 
@@ -1345,6 +1346,12 @@ public sealed partial class MainWindow : Window
     {
         if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
+        SkipPress(delta);
+    }
+
+    /// <summary>One ← / → press once the key is the player's (the Debug dev script presses here too).</summary>
+    void SkipPress(TimeSpan delta)
+    {
         if (_panel.IsOpen) return; // the panel swallows ← / →
         if (_closed || _pipeline is not { Source.Mss.CanSeek: true }) return;
         UserSeek(); // ends the Home window and any late jump
