@@ -394,10 +394,6 @@ sealed class MediaPipeline : IDisposable
         catch { /* diagnostics only */ }
     }
 
-    /// <summary>
-    /// <see cref="ReadSubtitleFiles"/>, which never fails the open: anything it throws is logged by type (a message may carry a
-    /// path) and gives no file tracks.
-    /// </summary>
     /// <summary>A subtitle file's codec name, as FFmpeg would name it, from its extension (<see cref="SidecarFiles.Extensions"/>).</summary>
     static string FileCodec(string path) => Path.GetExtension(path).ToLowerInvariant() switch
     {
@@ -408,6 +404,10 @@ sealed class MediaPipeline : IDisposable
         var other => other.TrimStart('.'),
     };
 
+    /// <summary>
+    /// <see cref="ReadSubtitleFiles"/>, which never fails the open: anything it throws is logged by type (a message may carry a
+    /// path) and gives no file tracks.
+    /// </summary>
     static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues, string Codec)> ReadSubtitleFilesGuarded(string videoPath)
     {
         try { return ReadSubtitleFiles(videoPath); }

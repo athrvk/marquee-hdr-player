@@ -19,8 +19,8 @@ public static class ContextMenuModel
 
     /// <summary>
     /// Play/Pause, Audio, Subtitles, Open file, Full screen, Copy debug info and Stats for nerds, in groups. With no item
-    /// loaded Play/Pause, Audio, Subtitles and Copy debug info are disabled (Open file, Full screen and Stats for nerds stay enabled). Audio and Subtitles list the panel's rows and are disabled
-    /// when none of their children is enabled.
+    /// loaded Play/Pause, Audio, Subtitles and Copy debug info are disabled (Open file, Full screen and Stats for nerds stay
+    /// enabled). Audio and Subtitles list the panel's rows and are disabled when none of their children is enabled.
     /// </summary>
     public static IReadOnlyList<MenuItem> Build(bool hasItem, bool playing, IReadOnlyList<PanelRow> panelRows, bool statsShown, bool fullscreen) =>
     [

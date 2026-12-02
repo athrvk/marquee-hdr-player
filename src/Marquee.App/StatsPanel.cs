@@ -15,7 +15,9 @@ namespace Marquee.App;
 /// controls' rest opacity with the subtitle line's soft dark shadow, and no backing (nothing bright over Dolby Vision). The
 /// <c>Speed</c> and <c>Buffer</c> rows carry a 120×18 sparkline of their last samples (white at 60%, 1 px, scaled to the
 /// ring's own maximum). Only the <c>[×]</c> button takes the pointer: the rest lets clicks through to the picture, and the
-/// panel never takes keys. At z 25: over the bottom bar, under the cards and the track panel. UI thread only.
+/// panel never takes keys. At z 25: over the bottom bar, under the cards and the track panel. On a narrow window the panel
+/// keeps to <see cref="PanelWidthShare"/> of the window's width (at least <see cref="PanelMinWidth"/>), so it never spreads
+/// left over the top-left text: a value too long for its column ends in "…". UI thread only.
 /// </summary>
 sealed class StatsPanel
 {
@@ -28,6 +30,14 @@ sealed class StatsPanel
     const double GraphOpacity = 0.6;
     /// <summary>A graph row's value is at least this wide, so its graph doesn't move as the figure changes ("12.3 MB/s").</summary>
     const double GraphValueWidth = 92;
+    /// <summary>The panel's widest share of the window's width, and the narrowest it is ever held to.</summary>
+    const double PanelWidthShare = 0.45, PanelMinWidth = 300;
+    /// <summary>
+    /// What the label column and the gap take, about: <c>Read-ahead</c> (10 characters at 13 px monospace) and the column
+    /// spacing. The rest of the panel's width is the value column's.
+    /// </summary>
+    const double LabelColumnAllowance = 80 + ColumnGap;
+    const double ColumnGap = 12;
 
     readonly Grid _host;
     readonly Grid _rows;
@@ -37,6 +47,8 @@ sealed class StatsPanel
     readonly List<(TextBlock Label, TextBlock Value, Grid LabelHost, Grid ValueHost, StackPanel ValueCell)> _cells = [];
     readonly Polyline _speedLine = NewLine(), _bufferLine = NewLine();
     readonly FrameworkElement _speedGraph, _bufferGraph;
+    /// <summary>The value column's widest, from the window's width (no limit until the window has a size).</summary>
+    double _valueMaxWidth = double.PositiveInfinity;
 
     public StatsPanel(Grid root)
     {
@@ -80,7 +92,7 @@ sealed class StatsPanel
         _close.DoubleTapped += (_, e) => e.Handled = true; // never the window's full-screen double-click
         _host.Children.Add(_close);
 
-        _rows = new Grid { ColumnSpacing = 12, HorizontalAlignment = HorizontalAlignment.Left }; // columns read left to right
+        _rows = new Grid { ColumnSpacing = ColumnGap, HorizontalAlignment = HorizontalAlignment.Left }; // columns read left to right
         _rows.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _rows.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetRow(_rows, 1);
@@ -91,6 +103,8 @@ sealed class StatsPanel
 
         Canvas.SetZIndex(_host, ZIndex);
         root.Children.Add(_host);
+        root.SizeChanged += (_, e) => FitTo(e.NewSize.Width);
+        FitTo(root.ActualWidth);
     }
 
     /// <summary>The <c>[×]</c> button was clicked.</summary>
@@ -132,6 +146,7 @@ sealed class StatsPanel
             _rows.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             var label = NewText();
             var value = NewText();
+            value.TextTrimming = TextTrimming.CharacterEllipsis;
             var labelHost = Shadowed(label);
             var valueHost = Shadowed(value);
             var valueCell = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, IsHitTestVisible = false };
@@ -142,6 +157,7 @@ sealed class StatsPanel
             _rows.Children.Add(labelHost);
             _rows.Children.Add(valueCell);
             _cells.Add((label, value, labelHost, valueHost, valueCell));
+            LimitValue(_cells[^1]);
         }
         for (int i = 0; i < _cells.Count; i++)
         {
@@ -165,9 +181,30 @@ sealed class StatsPanel
                 if (other.ValueCell.Children.Remove(graph)) other.ValueHost.MinWidth = 0;
             valueHost.MinWidth = GraphValueWidth;
             cell.Children.Add(graph);
+            foreach (var each in _cells) LimitValue(each);
         }
         graph.Visibility = Visibility.Visible;
         line.Points = Points(values);
+    }
+
+    /// <summary>The window is <paramref name="windowWidth"/> wide: every value's widest follows (nothing before it has a size).</summary>
+    void FitTo(double windowWidth)
+    {
+        if (!(windowWidth > 0)) return;
+        _valueMaxWidth = Math.Max(PanelMinWidth, windowWidth * PanelWidthShare) - LabelColumnAllowance;
+        foreach (var cell in _cells) LimitValue(cell);
+    }
+
+    /// <summary>
+    /// A value's widest: the value column's, less the graph and its gap on the row that carries one (never under
+    /// <see cref="GraphValueWidth"/> there).
+    /// </summary>
+    void LimitValue((TextBlock Label, TextBlock Value, Grid LabelHost, Grid ValueHost, StackPanel ValueCell) cell)
+    {
+        bool graphed = cell.ValueCell.Children.Count > 1;
+        cell.Value.MaxWidth = graphed
+            ? Math.Max(GraphValueWidth, _valueMaxWidth - GraphWidth - cell.ValueCell.Spacing)
+            : _valueMaxWidth;
     }
 
     /// <summary>
