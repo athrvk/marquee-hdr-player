@@ -73,6 +73,9 @@ public sealed unsafe class MediaDemuxer : IDisposable
     // MPEG-TS: a seek probes for its landing keyframe (see Seek).
     private readonly bool _isMpegTs;
 
+    // The last error FFmpeg gave for a packet read that no source failure explained (a probe pass ends on it; see ReadPass).
+    private InvalidDataException? _unparseable;
+
     private MediaDemuxer(AvioBridge bridge, AVFormatContext* format)
     {
         _bridge = bridge;
@@ -282,6 +285,11 @@ public sealed unsafe class MediaDemuxer : IDisposable
         {
             _bridge.ClearSeekError();
             int ret = ffmpeg.av_read_frame(_format, _packet);
+            if (ReadFaultForTests?.Invoke() == true)
+            {
+                if (ret >= 0) ffmpeg.av_packet_unref(_packet);
+                ret = ffmpeg.AVERROR_INVALIDDATA;
+            }
 
             // First, whatever ret is: an interrupted read can surface as any error, as EOF, or even with a packet.
             if (_bridge.TakeInterrupt())
@@ -305,7 +313,8 @@ public sealed unsafe class MediaDemuxer : IDisposable
 
                 // Other errors may come from a failed seek inside the demuxer (mov seeks to each sample).
                 _bridge.ThrowIfFailed();
-                throw new InvalidDataException($"FFmpeg could not read a packet: {ErrorText(ret)}");
+                _unparseable = new InvalidDataException($"FFmpeg could not read a packet: {ErrorText(ret)}");
+                throw _unparseable;
             }
 
             try
@@ -345,14 +354,22 @@ public sealed unsafe class MediaDemuxer : IDisposable
     /// <para>
     /// MPEG-TS has no index: FFmpeg finds a byte position by timestamp and reading starts at whatever packet is there,
     /// so the first video keyframe can be well after the target. With an active video stream (not an attached picture),
-    /// the seek probes (fix 0.8.1, F1): it reads ahead to the first keyframe of the lowest-index such stream (the one the
-    /// playback pump anchors on), keeping every packet it reads, and if that keyframe is after the target (or the stream
-    /// ends first) it drops them and seeks again from 2 s earlier, the step doubling each pass. It takes a pass as it is
-    /// once the keyframe is at or before the target, the pass started at 0, it was the 6th pass, or it read 64 MiB
-    /// (<see cref="SeekProbeMaxBytes"/>), or the data could not be parsed. The accepted pass's packets are served first by
-    /// <see cref="TryReadPacket"/>, as a peek's are, so each packet is still read once. An interrupted probe read throws
-    /// <see cref="ReadInterruptedException"/> like an interrupted seek, with nothing kept. Other containers and
-    /// audio-only MPEG-TS read nothing more than FFmpeg's own seek does.
+    /// the seek probes (fix 0.8.1, F1). It reads ahead to the first keyframe of the lowest-index such stream (the one the
+    /// playback pump anchors on), keeping every packet it reads. The pass is too late when that keyframe is after the
+    /// target, when a packet of that stream decodes after the target before any keyframe (every later keyframe would be
+    /// after it too, so the pass stops there), or when the stream ends first. A pass that is too late drops its packets
+    /// and the seek starts again from 2 s earlier, the step doubling each pass; a step that reaches the media's
+    /// <see cref="StartTime"/> goes to the data start instead.
+    /// </para>
+    /// <para>
+    /// A pass is taken as it is once its keyframe is at or before the target, it started at the data start, it was
+    /// the 6th pass, it has read about 64 MiB (it stops after the read that reaches <see cref="SeekProbeMaxBytes"/>), or
+    /// FFmpeg could not parse the data. If a retried pass's FFmpeg seek fails (not an interrupt), the seek goes back to
+    /// the previous pass's point and reads on from there, as without the probe. The accepted pass's packets are served
+    /// first by <see cref="TryReadPacket"/>, as a peek's are, so each packet is still read once; until then they sit
+    /// outside the playback pump's byte accounting (the pump drains them at once). An interrupted probe throws
+    /// <see cref="ReadInterruptedException"/> like an interrupted seek, with nothing kept. Other containers and audio-only
+    /// MPEG-TS read nothing more than FFmpeg's own seek does.
     /// </para>
     /// </summary>
     public void Seek(TimeSpan target)
@@ -437,70 +454,112 @@ public sealed unsafe class MediaDemuxer : IDisposable
     private void ProbeToKeyframe(TimeSpan target, int video)
     {
         const int MaxPasses = 6;
+        // The media's first timestamp, in the target's time domain. Stepping back to it or below goes to 0, which FFmpeg's
+        // timestamp search turns into the data start: seeking to the start time itself can land after the first keyframe,
+        // whose DTS can be below the start (a B-frame stream's PTS-based start).
+        var floor = StartTime is { } start && start > TimeSpan.Zero ? start : TimeSpan.Zero;
         var seekPoint = target;
+        var previous = target;
         var step = TimeSpan.FromSeconds(2);
         for (int pass = 1; ; pass++)
         {
-            if (pass > 1) SeekFrame(seekPoint);
+            if (pass > 1)
+            {
+                SeekProbeHook?.Invoke(SeekProbeStep.BeforeSeek, pass);
+                try
+                {
+                    SeekFrame(seekPoint);
+                }
+                catch (Exception ex) when (ex is not ReadInterruptedException)
+                {
+                    // Never worse than without the probe: read on from the previous pass's landing.
+                    LastSeekProbePasses = pass;
+                    SeekProbeHook?.Invoke(SeekProbeStep.Fallback, pass);
+                    _bridge.ClearSeekError();
+                    SeekFrame(previous);
+                    return;
+                }
+            }
             LastSeekProbePasses = pass;
-            AfterSeekPass?.Invoke(pass);
+            SeekProbeHook?.Invoke(SeekProbeStep.AfterSeek, pass);
 
-            var keyframe = ReadToKeyframe(video, out bool bounded);
-            if (bounded || keyframe <= target || seekPoint == TimeSpan.Zero || pass == MaxPasses) return;
+            bool ends = ReadPass(target, video);
+            SeekProbeHook?.Invoke(SeekProbeStep.AfterRead, pass);
+            if (ends || seekPoint == TimeSpan.Zero || pass == MaxPasses) return;
 
             _kept.Clear();
             _keptBytes = 0;
-            seekPoint = seekPoint > step ? seekPoint - step : TimeSpan.Zero;
+            previous = seekPoint;
+            seekPoint = seekPoint - step > floor ? seekPoint - step : TimeSpan.Zero;
             step *= 2;
         }
     }
 
     /// <summary>
-    /// One probe pass's read: keeps every packet up to and including the first keyframe of <paramref name="video"/>, and
-    /// returns its timestamp, or null at the end of the stream before one. <paramref name="bounded"/> is set when the pass
-    /// stopped short of a keyframe for a reason that ends the probe: it read <see cref="SeekProbeLimitBytes"/>, or FFmpeg
-    /// could not parse the data. Interrupts and source failures throw, as from <see cref="TryReadPacket"/>.
+    /// One probe pass's read, keeping every packet it reads. True when the pass ends the probe: the first keyframe of
+    /// <paramref name="video"/> is at or before <paramref name="target"/>, or the pass hit a bound (it has read
+    /// <see cref="SeekProbeLimitBytes"/> or more, or FFmpeg could not parse the data). False when the pass is too late: that
+    /// keyframe is after the target, a packet of the stream decodes after the target before it (its DTS, else its PTS: any
+    /// later keyframe's PTS is at least its DTS, so it would be after the target too), or the stream ends first.
+    /// Interrupts and source failures throw, as from <see cref="TryReadPacket"/>.
     /// </summary>
-    private TimeSpan? ReadToKeyframe(int video, out bool bounded)
+    private bool ReadPass(TimeSpan target, int video)
     {
-        bounded = false;
         long start = _bridge.BytesRead;
         while (true)
         {
-            if (_bridge.BytesRead - start >= SeekProbeLimitBytes)
-            {
-                bounded = true;
-                return null;
-            }
-
             DemuxPacket packet;
             try
             {
-                if (!ReadNext(out packet)) return null;
+                if (!ReadNext(out packet)) return false;
             }
-            catch (InvalidDataException)
+            catch (InvalidDataException ex) when (ReferenceEquals(ex, _unparseable))
             {
-                bounded = true;
-                return null;
+                return true;
             }
 
             _kept.Enqueue(packet);
             _keptBytes += packet.Data.Length;
-            if (packet.StreamIndex == video && packet.IsKeyframe) return packet.Timestamp;
+            bool isVideo = packet.StreamIndex == video;
+            if (isVideo && packet.IsKeyframe) return packet.Timestamp <= target;
+            if (_bridge.BytesRead - start >= SeekProbeLimitBytes) return true;
+            if (isVideo && (packet.DecodeTimestamp ?? packet.Timestamp) > target) return false;
         }
     }
 
-    /// <summary>The bound on the bytes one MPEG-TS seek probe pass reads (fix 0.8.1, F1).</summary>
+    /// <summary>
+    /// The bound on the bytes one MPEG-TS seek probe pass reads (fix 0.8.1, F1): a pass stops after the read that reaches
+    /// it, so it can go past it by one packet read.
+    /// </summary>
     internal const long SeekProbeMaxBytes = 64L * 1024 * 1024;
 
     /// <summary>For tests: the probe pass byte bound (<see cref="SeekProbeMaxBytes"/> unless a test lowers it).</summary>
     internal long SeekProbeLimitBytes { get; set; } = SeekProbeMaxBytes;
 
-    /// <summary>For tests: how many probe passes the last <see cref="Seek"/> ran; 0 when it did not probe.</summary>
+    /// <summary>For tests: how many probe passes the last <see cref="Seek"/> ran (a retry whose seek failed included); 0 when it did not probe.</summary>
     internal int LastSeekProbePasses { get; private set; }
 
-    /// <summary>For tests: called with the pass number (from 1) after each probe pass's FFmpeg seek, before it reads.</summary>
-    internal Action<int>? AfterSeekPass { get; set; }
+    /// <summary>For tests: the points of a seek probe that <see cref="SeekProbeHook"/> reports.</summary>
+    internal enum SeekProbeStep
+    {
+        /// <summary>Before a retried pass's FFmpeg seek (pass 2 on; pass 1's is the seek itself).</summary>
+        BeforeSeek,
+
+        /// <summary>After a pass's FFmpeg seek succeeded, before it reads.</summary>
+        AfterSeek,
+
+        /// <summary>After a pass's read, before its packets are kept or dropped.</summary>
+        AfterRead,
+
+        /// <summary>A retried pass's FFmpeg seek failed: before the seek back to the previous pass's point.</summary>
+        Fallback,
+    }
+
+    /// <summary>For tests: called at each <see cref="SeekProbeStep"/> with the pass number (from 1).</summary>
+    internal Action<SeekProbeStep, int>? SeekProbeHook { get; set; }
+
+    /// <summary>For tests: while it returns true, FFmpeg packet reads fail as data FFmpeg can't parse.</summary>
+    internal Func<bool>? ReadFaultForTests { get; set; }
 
     /// <summary>For tests: how many packets are kept for replay (a peek's, or a seek probe's accepted pass).</summary>
     internal int KeptCount => _kept.Count;

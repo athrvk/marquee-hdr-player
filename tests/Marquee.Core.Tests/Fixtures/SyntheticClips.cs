@@ -129,7 +129,7 @@ public static class SyntheticClips
     // subtitles, 60 s, starting at about 1.4 s. The subtitles come from a PGS .sup with an event every 4 s, each cleared
     // 1 s later; ffmpeg starts it at 0, and -fix_sub_duration makes it emit each event in time (else all but the first
     // are flushed at the end).
-    private static readonly Lazy<string> H264LongGopMpegTs = new(() =>
+    private static readonly Lazy<string> LongGopSup = new(() =>
     {
         var sup = SubFile("long-gop.sup");
         var box = new PgsSup.Picture(100, 200, 120, 20, [(20, 1)]);
@@ -139,15 +139,31 @@ public static class SyntheticClips
             PgsSup.DisplaySet.Clear(TimeSpan.FromSeconds(3 + 4 * i), box),
         }).ToArray();
         File.WriteAllBytes(sup, PgsSup.Build(320, 240, sets));
-        return Generate("h264-aac-dvbsub-long-gop.ts", _ =>
-            "-f lavfi -i testsrc2=size=320x240:rate=24:duration=60 " +
-            "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=60 " +
-            $"-fix_sub_duration -i \"{sup}\" " +
-            "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
-            "-map 0:v -map \"[a0]\" -map 2:s " +
-            "-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 0 -g 240 -keyint_min 240 -sc_threshold 0 " +
-            "-c:a aac -b:a 128k -c:s dvbsub -t 60");
+        return sup;
     });
+
+    private static string LongGopTs(string fileName, int bframes) => Generate(fileName, _ =>
+        "-f lavfi -i testsrc2=size=320x240:rate=24:duration=60 " +
+        "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=60 " +
+        $"-fix_sub_duration -i \"{LongGopSup.Value}\" " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" -map 2:s " +
+        $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf {bframes} -g 240 -keyint_min 240 -sc_threshold 0 " +
+        "-c:a aac -b:a 128k -c:s dvbsub -t 60");
+
+    private static readonly Lazy<string> H264LongGopMpegTs = new(() => LongGopTs("h264-aac-dvbsub-long-gop.ts", bframes: 0));
+
+    // The same with 3 B-frames (closed GOPs): video packets come in decode order, and a keyframe's DTS is below its PTS.
+    private static readonly Lazy<string> H264LongGopBframesMpegTs = new(() => LongGopTs("h264-bframes-aac-dvbsub-long-gop.ts", bframes: 3));
+
+    // A TS that starts late, as a Blu-ray .m2ts, a broadcast capture or a cut does: timestamps from about 601.4 s.
+    private static readonly Lazy<string> LateStartMpegTs = new(() => Generate("late-start.ts", _ =>
+        "-f lavfi -i testsrc2=size=320x240:rate=24:duration=20 " +
+        "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=20 " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        "-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 0 -g 240 -keyint_min 240 -sc_threshold 0 " +
+        "-c:a aac -b:a 128k -output_ts_offset 600 -t 20"));
 
     // One keyframe, at the start (x264's keyint=infinite), 72 s of tiny video in MPEG-TS.
     private static readonly Lazy<string> SingleKeyframeMpegTs = new(() => Generate("single-keyframe.ts", _ =>
@@ -307,6 +323,15 @@ public static class SyntheticClips
     /// start, each cleared after 1 s), 60 s, in MPEG-TS starting at about 1.4 s: for seeking between distant keyframes.
     /// </summary>
     public static string H264LongGopTs() => H264LongGopMpegTs.Value;
+
+    /// <summary><see cref="H264LongGopTs"/> with 3 B-frames per mini-GOP (closed GOPs, packets in decode order).</summary>
+    public static string H264LongGopBframesTs() => H264LongGopBframesMpegTs.Value;
+
+    /// <summary>
+    /// H.264 320x240 24 fps with a keyframe every 10 s + AAC stereo, 20 s, in MPEG-TS written with a 600 s offset: the media
+    /// starts at about 601.4 s, its first keyframe just after.
+    /// </summary>
+    public static string LateStartTs() => LateStartMpegTs.Value;
 
     /// <summary>H.264 160x120 24 fps with a single keyframe (the first frame), 72 s, in MPEG-TS starting at about 1.4 s.</summary>
     public static string SingleKeyframeTs() => SingleKeyframeMpegTs.Value;
