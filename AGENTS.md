@@ -12,9 +12,9 @@ properly, and it must **never freeze** on a stalled network.
 |---|---|
 | `docs/architecture.md` | How Marquee works, with diagrams. Start here |
 | `docs/design/playback-design.md` | **The design. It is the binding authority**, and it outranks plans |
-| `docs/design/` | Milestone designs that refine it (`m3-tracks-subtitles.md`, `m4-ui-states.md`, `m5-launch-identity.md`, `m6-local-files.md`, with their owner rulings; M6 also records its build decisions) and the M3 audio-switch spike notes (`m3-audio-switch-spike.md`) |
+| `docs/design/` | Milestone designs that refine it (`m3-tracks-subtitles.md`, `m4-ui-states.md`, `m5-launch-identity.md`, `m6-local-files.md`, `m7-context-menu-stats.md`, with their owner rulings; M6 also records its build decisions) and the M3 audio-switch spike notes (`m3-audio-switch-spike.md`) |
 | `docs/dolby-vision-and-atmos.md` | **The normative Dolby Vision and Atmos recipe** (codec string, RPU NAL type, Atmos routing). Follow it exactly |
-| `docs/acceptance/` | Owner check results per milestone (`m1-overlay-check.md`, `m2.md` … `m6.md`): DV, Atmos, overlays, auto-HDR, seek, stall |
+| `docs/acceptance/` | Owner check results per milestone (`m1-overlay-check.md`, `m2.md` … `m7.md`): DV, Atmos, overlays, auto-HDR, seek, stall, menu and stats |
 | `docs/research/` | The Atmos-on-Windows research report and the notes behind it (`notes/`) |
 | `docs/open-items.md` | Deferred items and known gaps from every milestone |
 | `src/Marquee.Core/` | The engine: `IO` (resilient HTTP, read-ahead), `Demux` (FFmpeg + AVIO), `Video` (DV recipe), `Audio` (routing, PCM fallback), `Playback` (pump, `MarqueeSource`, status, skip, the media-controls model), `Tracks` (ranking, selection), `Subtitles` (decoding, plus the subtitle files next to a video), `Screen` (screen, card and menu models), `Stats` (the stats-for-nerds model), `Display` (auto-HDR), `Native` (FFmpeg runtime), `AppData` (`AppPaths`, every path in one place; first-run state), `Identity` (title chain, release-name parsing, Cinemeta), `Resume` (store, policy, tracker), `Launch` (per-user `.m3u` and video-file registration behind `IRegistryWriter`, redirected arguments), `Logging` (masked session log, rotation) |
