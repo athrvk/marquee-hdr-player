@@ -195,6 +195,22 @@ public class ImageStoreTests
     }
 
     [Fact]
+    public void A_throwing_ImagesArrived_handler_does_not_stop_the_others()
+    {
+        var (store, log) = Make(1000);
+        var arrived = new List<(string Handler, long Id)>();
+        store.ImagesArrived += id => arrived.Add(("first", id));
+        store.ImagesArrived += _ => throw new InvalidOperationException("a broken handler");
+        store.ImagesArrived += id => arrived.Add(("third", id));
+
+        store.Put(1, Ev(1, 1, 1, 100)); // does not throw
+
+        Assert.Equal([("first", 1L), ("third", 1L)], arrived);
+        Assert.True(store.TryGet(1, out _));
+        Assert.Contains(log, l => l.Contains("a broken handler", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void ImagesArrived_is_raised_outside_the_lock()
     {
         var (store, _) = Make(1000);

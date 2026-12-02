@@ -32,7 +32,9 @@ public static class PicturePlacement
         return new PixelRect((hostWidth - w) / 2, (hostHeight - h) / 2, w, h);
     }
 
-    /// <summary>Canvas rectangles to host rectangles (same order), moved inside the host, then lifted.</summary>
+    /// <summary>
+    /// Canvas rectangles to host rectangles (same order), moved inside the host, then lifted (never past the host's top).
+    /// </summary>
     public static IReadOnlyList<PixelRect> Place(PictureFrame frame, int canvasWidth, int canvasHeight, IReadOnlyList<PixelRect> images)
     {
         if (canvasWidth <= 0 || canvasHeight <= 0 || frame.CodedWidth <= 0 || frame.CodedHeight <= 0)
@@ -72,7 +74,9 @@ public static class PicturePlacement
             var lift = Math.Max(0, bottom - limit); // -infinity (no lower image) gives 0
             if (lift > 0)
                 for (var i = 0; i < images.Count; i++)
-                    if (images[i].Y >= canvasHeight / 2.0) result[i] = result[i] with { Y = result[i].Y - lift };
+                    // Never above the window's top (an image taller than the window keeps the centring Inside gave it).
+                    if (images[i].Y >= canvasHeight / 2.0)
+                        result[i] = result[i] with { Y = Math.Max(result[i].Y - lift, Math.Min(result[i].Y, 0)) };
         }
 
         return result;

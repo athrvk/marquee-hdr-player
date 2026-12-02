@@ -21,7 +21,9 @@ public static class CueId
     /// <summary>The cue's id. <paramref name="serial"/> makes it unique (two cues may share a track and a start).</summary>
     public static string Format(SubtitleCue cue, int serial)
     {
-        var picture = cue.PictureId is { } id ? $":{(cue.IsClear ? Clear : Pic)}{id}" : "";
+        var picture = cue.PictureId is { } id
+            ? string.Create(CultureInfo.InvariantCulture, $":{(cue.IsClear ? Clear : Pic)}{id}")
+            : "";
         return string.Create(CultureInfo.InvariantCulture,
             $"{cue.StreamIndex}:{cue.Start.Ticks}:{serial}{picture}{(cue.OpenEnded ? OpenEndedMark : "")}");
     }

@@ -248,7 +248,8 @@ public sealed unsafe class MediaDemuxer : IDisposable
     /// <paramref name="maxBytes"/> or more, before one comes. Reads forward only (no seek, so it works on a source that
     /// can't seek): every packet it reads is kept, the stream's own included, and <see cref="TryReadPacket"/> returns
     /// them first, in order, so each packet is still read exactly once. A packet already kept (an earlier peek's) is
-    /// found without reading. <see cref="Seek"/> drops what is kept. Same exceptions as <see cref="TryReadPacket"/>.
+    /// found without reading. <see cref="Seek"/> drops what is kept, also when it fails. Same exceptions as
+    /// <see cref="TryReadPacket"/>.
     /// </summary>
     internal byte[]? PeekFirstPacket(int streamIndex, long maxBytes = PeekLimitBytes)
     {
@@ -340,6 +341,9 @@ public sealed unsafe class MediaDemuxer : IDisposable
     public void Seek(TimeSpan target)
     {
         ObjectDisposedException.ThrowIf(_format == null, this);
+        // Read from the old position: dropped first, so a seek that fails or is interrupted can't serve them after it either.
+        _kept.Clear();
+        _keptBytes = 0;
         _bridge.ThrowIfReadFailed();
         _bridge.ClearSeekError();
         if (target < TimeSpan.Zero) target = TimeSpan.Zero;
@@ -363,8 +367,6 @@ public sealed unsafe class MediaDemuxer : IDisposable
         _bridge.ClearSeekError();
         _eof = false;
         _mustSeek = false;
-        _kept.Clear(); // read from the old position: the demuxer reads from the new one now
-        _keptBytes = 0;
     }
 
     /// <summary>For tests: the AVIO context is flagged at end of file or failed (would stop or fail later reads).</summary>

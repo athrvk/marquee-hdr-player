@@ -13,6 +13,9 @@ public sealed record SidecarFile(
 /// <summary>Finds <c>&lt;video base name&gt;[.tag…].srt|ass|ssa|vtt</c> files in the video's folder.</summary>
 public static partial class SidecarFiles
 {
+    /// <summary>What every file track's label ends with.</summary>
+    private const string FileMark = " · file";
+
     public const int MaxFiles = 20;
     public const long MaxBytes = 5 * 1024 * 1024;
     public static readonly string[] Extensions = [".srt", ".ass", ".ssa", ".vtt"];
@@ -41,7 +44,7 @@ public static partial class SidecarFiles
             result.Add(Parse(System.IO.Path.Combine(dir, name), tags, length));
         }
 
-        // Files that would read the same get the file's tail (its name minus "<base name>.") before " · file".
+        // Files that would read the same get the file's tail (its name minus "<base name>.") before the file mark.
         var collide = result.GroupBy(f => f.Label, StringComparer.Ordinal).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
         for (var i = 0; i < result.Count && collide.Count > 0; i++)
         {
@@ -49,7 +52,8 @@ public static partial class SidecarFiles
             if (!collide.Contains(f.Label)) continue;
             var fileName = System.IO.Path.GetFileName(f.Path);
             var tail = fileName.Length > baseName.Length + 1 ? fileName[(baseName.Length + 1)..] : fileName;
-            result[i] = f with { Label = f.Label[..^" · file".Length] + " · " + tail + " · file" };
+            var stem = f.Label.EndsWith(FileMark, StringComparison.Ordinal) ? f.Label[..^FileMark.Length] : f.Label;
+            result[i] = f with { Label = stem + " · " + tail + FileMark };
         }
 
         if (extra > 0) log?.Invoke($"Subtitle files: kept {MaxFiles}, ignored {extra} more");
@@ -105,7 +109,7 @@ public static partial class SidecarFiles
         if (forced) label += " (Forced)";
         else if (sdh) label += " (SDH)";
         foreach (var u in unknown) label += " · " + u;
-        label += " · file";
+        label += FileMark;
         return new SidecarFile(path, lang, forced, sdh, label, length, languageTag);
     }
 

@@ -86,4 +86,44 @@ public class PicturePlacementTests
         var frame = new PictureFrame(new PixelRect(0, 0, 1920, 1080), 1920, 1080, 1920, 1080, 120);
         AssertRect(new PixelRect(100, 480, 600, 480), One(frame, 1920, 1080, new PixelRect(100, 540, 600, 480)));
     }
+
+    [Fact]
+    public void A_tall_lower_image_under_a_big_bar_is_lifted_no_higher_than_the_top()
+    {
+        // Top at the middle, 500 tall: under a 700 bar it would need a 660 lift, which would put its top above the window.
+        var frame = new PictureFrame(new PixelRect(0, 0, 1920, 1080), 1920, 1080, 1920, 1080, 700);
+        AssertRect(new PixelRect(100, 0, 600, 500), One(frame, 1920, 1080, new PixelRect(100, 540, 600, 500)));
+    }
+
+    [Theory]
+    [InlineData(0, 1080, 1920, 1080)]
+    [InlineData(1920, 0, 1920, 1080)]
+    [InlineData(1920, 1080, 0, 1080)]
+    [InlineData(1920, 1080, 1920, 0)]
+    public void A_degenerate_canvas_or_coded_size_leaves_the_images_as_they_are(int cw, int ch, int codedW, int codedH)
+    {
+        var frame = new PictureFrame(new PixelRect(0, 60, 960, 540), 960, 660, codedW, codedH, 120);
+        var image = new PixelRect(660, 920, 600, 80);
+        AssertRect(image, One(frame, cw, ch, image));
+    }
+
+    [Theory]
+    [InlineData(1939)] // 1.0099 of the coded aspect: within 1 %, per axis
+    [InlineData(1901)] // 0.9901 of it: within 1 %, per axis
+    public void A_canvas_just_inside_the_same_aspect_tolerance_maps_per_axis(int canvasWidth)
+    {
+        var frame = new PictureFrame(new PixelRect(0, 0, 1920, 1080), 1920, 1080, 1920, 1080, 0);
+        double sx = 1920.0 / canvasWidth;
+        AssertRect(new PixelRect(100 * sx, 900, 100 * sx, 100), One(frame, canvasWidth, 1080, new PixelRect(100, 900, 100, 100)));
+    }
+
+    [Theory]
+    [InlineData(1940)] // 1.0104 of the coded aspect: past 1 %, one scale, centred vertically
+    [InlineData(1900)] // 0.9896 of it: past 1 %, the same
+    public void A_canvas_just_outside_the_same_aspect_tolerance_maps_with_one_scale(int canvasWidth)
+    {
+        var frame = new PictureFrame(new PixelRect(0, 0, 1920, 1080), 1920, 1080, 1920, 1080, 0);
+        double s = 1920.0 / canvasWidth, oy = (1080 - 1080 * s) / 2;
+        AssertRect(new PixelRect(100 * s, oy + 900 * s, 100 * s, 100 * s), One(frame, canvasWidth, 1080, new PixelRect(100, 900, 100, 100)));
+    }
 }

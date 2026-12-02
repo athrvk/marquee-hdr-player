@@ -31,7 +31,10 @@ public sealed class ImageStore
 
     public int Count { get { lock (_gate) return _events.Count; } }
 
-    /// <summary>Raised after the lock is released, only when images were added.</summary>
+    /// <summary>
+    /// Raised after the lock is released, only when images were added. Each handler is called on its own: one that throws is
+    /// logged and skipped, and the handlers after it still get the event.
+    /// </summary>
     public event Action<long>? ImagesArrived;
 
     /// <summary>
@@ -78,7 +81,19 @@ public sealed class ImageStore
         // Outside the lock: a handler (or the log) may call back into the store from any thread.
         if (messages is not null && _log is not null)
             foreach (var m in messages) _log(m);
-        if (added) ImagesArrived?.Invoke(id);
+        if (added && ImagesArrived is { } handlers)
+            foreach (Action<long> handler in handlers.GetInvocationList())
+            {
+                try
+                {
+                    handler(id);
+                }
+                catch (Exception ex)
+                {
+                    _log?.Invoke(
+                        $"picture store: an ImagesArrived handler failed for event {id}: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
     }
 
     public bool TryGet(long id, [NotNullWhen(true)] out PictureEvent? picture)

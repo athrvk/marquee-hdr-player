@@ -378,8 +378,8 @@ public sealed class MarqueeSource : IDisposable
     /// the pump thread as picture tracks are read (an event before its cue is raised; refilled when one is read again), read
     /// by the app under the store's own lock. Size-capped (<see cref="ImageStore.CapBytes"/>), so an event's images may be
     /// gone (or not back yet) when its cue enters. <see cref="ImageStore.ImagesArrived"/> is raised on the pump thread, from
-    /// the put: its handlers must be quick, must not throw (an exception is logged and swallowed, and the handlers after the
-    /// throwing one miss that event), and must hand the id to the UI thread rather than touch the UI.
+    /// the put: its handlers must be quick, must not throw (an exception is logged and swallowed; the other handlers still
+    /// get the event), and must hand the id to the UI thread rather than touch the UI.
     /// </summary>
     public ImageStore Pictures { get; }
 
@@ -934,18 +934,21 @@ public sealed class MarqueeSource : IDisposable
     }
 
     /// <summary>
-    /// Puts a picture event in the store. The put raises <see cref="ImageStore.ImagesArrived"/> on this thread: a handler's
-    /// exception is logged and swallowed, so the event's cue is still raised.
+    /// Puts a picture event in the store, unless disposed (as <see cref="RaiseCue"/> raises nothing then). The put raises
+    /// <see cref="ImageStore.ImagesArrived"/> on this thread (the store logs and swallows a handler's exception); anything
+    /// else the put throws is logged and swallowed too, so the event's cue is still raised.
     /// </summary>
     private void PutPicture(long id, PictureEvent picture)
     {
+        if (Volatile.Read(ref _disposed) != 0) return;
         try
         {
             Pictures.Put(id, picture);
         }
         catch (Exception ex)
         {
-            RaiseLog($"a picture store handler failed for event {id}: {ex.GetType().Name}: {ex.Message}");
+            RaiseLog($"putting picture event {id} in the store failed (the store or a handler): " +
+                $"{ex.GetType().Name}: {ex.Message}");
         }
     }
 

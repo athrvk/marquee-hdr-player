@@ -567,6 +567,28 @@ public class MediaDemuxerTests
         Assert.Equal(Keys(baseline), Keys(ReadAll(demuxer)));
     }
 
+    [FfmpegFact]
+    public void A_failed_seek_drops_the_peeked_packets_too()
+    {
+        // The peek keeps the video packets ahead of the first AAC packet. A seek that fails must not leave them to be served
+        // after it: they were read from the old position.
+        var baseline = TsBaseline();
+        using var source = new FlakySource(new FileByteSource(SyntheticClips.HevcAacTs()));
+        using var demuxer = MediaDemuxer.Open(source);
+        var aac = Assert.Single(demuxer.Streams, s => s.CodecName == "aac");
+        Assert.NotNull(demuxer.PeekFirstPacket(aac.Index));
+        Assert.NotEqual(aac.Index, baseline[0].StreamIndex); // so a kept packet is ahead of the AAC one
+
+        source.FailSeek = true;
+        Assert.ThrowsAny<Exception>(() => demuxer.Seek(TimeSpan.FromSeconds(4)));
+        Assert.True(source.SeekAttempts > 0, "the seek never reached the source's Seek");
+
+        DemuxPacket? served = null;
+        var error = Record.Exception(() => { if (demuxer.TryReadPacket(out var p)) served = p; });
+        Assert.True(error is not null || served is not null, "no packet and no error after the failed seek");
+        if (served is not null) Assert.NotEqual(Keys([baseline[0]]), Keys([served]));
+    }
+
     [Fact]
     public void Parses_dovi_configuration_record()
     {
