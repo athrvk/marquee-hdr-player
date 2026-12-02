@@ -68,6 +68,8 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
   key. A failed HDR restore plus the early relaunch can leave HDR on until the next launch.
 - The Dolby decoder hint is deferred while another notice shows, and is not checked again after an audio switch.
 - Stall lines are kept at Info only for a pipeline's first stall, and a failed redirect leaves no trace without `--log`.
+- Log rotation counts only the new file names (`marquee_<date>_<time>_<pid>.log`). Logs written by 0.5.0 with `--log`
+  (`marquee_<date>_<time>.log`) are never pruned; count them with the Release kind (seen in the M6 acceptance).
 
 ### Tests
 
