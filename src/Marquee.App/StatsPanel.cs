@@ -37,8 +37,12 @@ sealed class StatsPanel
     const double BaselineOpacity = 0.35;
     /// <summary>A graph row's value is at least this wide, so its graph doesn't move as the figure changes ("12.3 MB/s").</summary>
     const double GraphValueWidth = 92;
-    /// <summary>The panel's widest share of the window's width, and the narrowest it is ever held to.</summary>
-    const double PanelWidthShare = 0.45, PanelMinWidth = 300;
+    /// <summary>
+    /// The panel's widest share of the window's width, and the narrowest it is ever held to. 47%, not 45%: at the owner's
+    /// window (about 1027 px wide at 150% scaling) a 49-character row (<c>E-AC-3 5.1 Atmos (JOC) · 768 kb/s · Dolby decoder</c>,
+    /// 374 px) needs about 4 px more than 45% gave its value column (370 px).
+    /// </summary>
+    const double PanelWidthShare = 0.47, PanelMinWidth = 300;
     /// <summary>
     /// What the label column and the gap take, about: <c>Read-ahead</c> (10 characters at 13 px monospace) and the column
     /// spacing. The rest of the panel's width is the value column's.

@@ -788,7 +788,8 @@ flowchart LR
   `ReadyScreen.KeepLeftOf` set each one's `MaxWidth`, and the card's title and the Finished line wrap to two lines. Hidden, the
   limit is lifted. It sits at z 25: over the bottom bar, under the cards and the track panel. It doesn't pause,
   dim or take keys; only its `[×]` takes the pointer. `I`, the `[×]` and the menu toggle it, and it stays across items. On a
-  narrow window it keeps to 45 % of the window's width (at least 300 px): a longer value ends in `…`.
+  narrow window it keeps to 47 % of the window's width (at least 300 px): a longer value ends in `…`. (47 %, not the first 45 %,
+  so a 49-character row such as the Atmos `Audio` row fits a window about 1027 px wide.)
 - **Copy debug info** copies the panel's rows plus the version and time, each line through `LogMasker.Mask`. It never includes the
   stream link. The notice says "Debug info copied".
 
