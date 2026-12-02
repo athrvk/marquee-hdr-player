@@ -143,6 +143,10 @@ public sealed partial class MainWindow : Window
     // press on the picture was a right (or pen barrel) press: its Tapped, should one come, is no click.
     readonly ContextMenu _menu;
     bool _rightPress;
+    // The menu is open (written on the UI thread by the flyout's events; read by the screen's Changed from any thread).
+    volatile bool _menuOpen;
+    // The item the open menu was built for: a track pick is dropped once it is no longer current (UI thread).
+    MediaPipeline? _menuPipeline;
 #if DEBUG
     // MARQUEE_DEV_STATS: Copy debug info runs once, at the first MediaOpened (UI thread).
     bool _devCopyPending;
@@ -224,12 +228,18 @@ public sealed partial class MainWindow : Window
         // The video layer takes the clicks on the picture and on the letterbox (the player inside it is scaled in a window).
         VideoHost.Tapped += OnPlayerTapped;
         VideoHost.DoubleTapped += OnPlayerDoubleTapped;
-        // M7: a right-click (or press-and-hold) on the picture opens the menu; Shift+F10 and the Menu key reach the root.
+        // M7: a right-click (or press-and-hold) on the picture opens the menu; Shift+F10 and the Menu key are Root's
+        // accelerators (nothing inside Root takes focus, so a ContextRequested would never come from the keyboard).
         _menu = new ContextMenu();
         _menu.Invoked += OnMenuInvoked;
         VideoHost.RightTapped += OnPlayerRightTapped;
         VideoHost.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnPlayerPointerPressed), handledEventsToo: true);
-        Root.ContextRequested += OnContextRequested;
+        // While it is open, a card it may not cover, or a new item, closes it (the screen's Changed comes from any thread).
+        _menu.OpenChanged += open => _menuOpen = open;
+        _screen.Changed += () =>
+        {
+            if (_menuOpen) _ui.TryEnqueue(CloseMenuIfCovered);
+        };
         // M6: a video or a playlist dropped anywhere on the window opens (no drop overlay over the picture).
         Root.AllowDrop = true;
         Root.DragEnter += OnDragEnter;
@@ -370,6 +380,12 @@ public sealed partial class MainWindow : Window
             _onPlayer = null;
             _pendingStart = null;
             ClosePanel("replace");
+            if (_menu.IsOpen)
+            {
+                _menu.Hide(); // its Play/Pause and tracks were the old item's
+                AppLog.Info("menu: closed, replace");
+            }
+            _menuPipeline = null;
             _ = _audioCycle.TakePending(null); // a queued A press belonged to the old item
             old?.Unsubscribe();
             if (old is not null)
@@ -670,6 +686,7 @@ public sealed partial class MainWindow : Window
     /// <summary>Ctrl+O: Windows' file picker, at any time (playback keeps going while it is open).</summary>
     void OnOpenKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         OpenPicker("ctrl+o");
     }
@@ -856,6 +873,7 @@ public sealed partial class MainWindow : Window
     /// <summary>Esc: closes the panel, else leaves full screen, else nothing.</summary>
     void OnEscape(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (_closed) return;
         if (_panel.IsOpen) ClosePanel("Esc");
@@ -869,6 +887,7 @@ public sealed partial class MainWindow : Window
     /// <summary>F: toggles full screen.</summary>
     void OnFullscreenKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (_closed) return;
         AppLog.Info("key: f -> toggle full screen");
@@ -882,6 +901,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnPlayPause(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (_closed) return;
         var state = _screen.State;
@@ -1054,6 +1074,7 @@ public sealed partial class MainWindow : Window
     /// <summary>M: mutes and unmutes, with a notice ("Muted", or the volume).</summary>
     void OnMuteKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (!PlaybackReady) return;
         try
@@ -1075,6 +1096,7 @@ public sealed partial class MainWindow : Window
 
     void UpDown(KeyboardAcceleratorInvokedEventArgs e, int panelMove, int volumeStep)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (_closed) return;
         if (_panel.IsOpen)
@@ -1101,6 +1123,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnEnterKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         if (_closed) return;
         var state = _screen.State;
         if (_panel.IsOpen)
@@ -1205,6 +1228,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnHomeKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (!PlaybackReady || _resume is null) return;
         if (_resume.TryUndo())
@@ -1296,6 +1320,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void Skip(TimeSpan delta, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (_panel.IsOpen) return; // the panel swallows ← / →
         if (_closed || _pipeline is not { Source.Mss.CanSeek: true }) return;
@@ -1409,6 +1434,7 @@ public sealed partial class MainWindow : Window
 
     void OnStatsKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         ToggleStats("I");
     }
@@ -1505,30 +1531,54 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Shift+F10 or the Menu key: the menu at the window's centre-left. A pointer's context request (a right-click or a
-    /// press-and-hold anywhere, the bar and the cards too) carries a position and is left alone: the picture's
-    /// <see cref="OnPlayerRightTapped"/> owns those, so one right-click never opens the menu twice.
+    /// Shift+F10 or the Menu key (Root's accelerators): the menu at the window's centre-left. Pointer gestures are the
+    /// picture's <see cref="OnPlayerRightTapped"/>; nothing listens to ContextRequested, so a right-click opens it once.
     /// </summary>
-    void OnContextRequested(UIElement sender, ContextRequestedEventArgs e)
+    void OnMenuKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
-        if (e.TryGetPosition(Root, out _)) return;
+        if (MenuOwnsKeys) return;
         e.Handled = true;
         ShowMenu("keyboard", new Windows.Foundation.Point(72, Math.Max(0, Root.ActualHeight / 2 - 120)));
+    }
+
+    /// <summary>
+    /// The menu is open: every Root accelerator returns at once without handling its key, so Space, Enter, the arrows and
+    /// Esc reach the menu (WinUI offers a key to the window's accelerators before the focused item sees it).
+    /// </summary>
+    bool MenuOwnsKeys => _menu.IsOpen;
+
+    /// <summary>
+    /// The open menu goes when what is on screen no longer lets it open (the Error or Finished card, the panel, the
+    /// first-run card). UI thread; queued by the screen's Changed.
+    /// </summary>
+    void CloseMenuIfCovered()
+    {
+        if (_closed || !_menu.IsOpen || MenuMayOpen(out var why)) return;
+        _menu.Hide();
+        AppLog.Info($"menu: closed, {why}");
+    }
+
+    /// <summary>Whether the menu may open (or act) over what is on screen now; else why not.</summary>
+    bool MenuMayOpen(out string why)
+    {
+        var card = _screen.State.Card;
+        why = _panel.IsOpen ? "the panel is open" : _firstRunOpen ? "the first-run card is open" :
+            _launch is { IsCheckMode: true } ? "check mode" : $"the {card} card shows";
+        return ContextMenuModel.OpensOn(card, _panel.IsOpen) && !_firstRunOpen && _launch is not { IsCheckMode: true };
     }
 
     /// <summary>Opens the menu at <paramref name="at"/> (Root's coordinates), unless something on screen keeps its own clicks.</summary>
     void ShowMenu(string how, Windows.Foundation.Point at)
     {
         if (_closed || _menu.IsOpen) return;
-        var card = _screen.State.Card;
-        if (!ContextMenuModel.OpensOn(card, _panel.IsOpen) || _firstRunOpen || _launch is { IsCheckMode: true })
+        if (!MenuMayOpen(out var why))
         {
-            AppLog.Info($"menu: not opened ({how}): " +
-                (_panel.IsOpen ? "the panel is open" : _firstRunOpen ? "the first-run card is open" :
-                    _launch is { IsCheckMode: true } ? "check mode" : $"the {card} card shows"));
+            AppLog.Info($"menu: not opened ({how}): {why}");
             return;
         }
+        var card = _screen.State.Card;
         bool hasItem = PlaybackReady;
+        _menuPipeline = _pipeline;
         var items = ContextMenuModel.Build(hasItem, playing: hasItem && card != Card.Paused, PanelRows() ?? [], _stats.IsShown,
             fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen);
         try
@@ -1546,11 +1596,23 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// A menu pick (UI thread). Audio and Subtitles go through the panel's own pick (<see cref="OnPanelPicked"/>) with the
     /// row as of now, so they act exactly as a pick in the panel: the current choice does nothing, the switch gate and a
-    /// queued A press follow the panel's rules.
+    /// queued A press follow the panel's rules. A track pick for an item that is no longer current (a Retry or a new item
+    /// since the menu opened) is dropped: track records match by value, and Off matches any item. Play/Pause and the track
+    /// picks are dropped too if the screen no longer lets the menu open (a card came up as it was picked).
     /// </summary>
     void OnMenuInvoked(MenuAction action, object? choice)
     {
         if (_closed) return;
+        if (action is MenuAction.PlayPause or MenuAction.Audio or MenuAction.Subtitle && !MenuMayOpen(out var why))
+        {
+            AppLog.Info($"menu: {action} ignored, {why}");
+            return;
+        }
+        if (action is MenuAction.Audio or MenuAction.Subtitle && (_menuPipeline is not { } built || !IsCurrent(built)))
+        {
+            AppLog.Info($"menu: {action} ignored, the item changed since the menu opened");
+            return;
+        }
         switch (action)
         {
             case MenuAction.PlayPause:
@@ -1710,6 +1772,7 @@ public sealed partial class MainWindow : Window
     /// switch can start now, else queued and applied when the switch in flight (or the start of playback) lets it.</summary>
     void OnAudioKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         if (!TrackKeysLive || _pipeline is not { } p) return;
         var tracks = p.Tracks.Audio;
@@ -1748,12 +1811,14 @@ public sealed partial class MainWindow : Window
 
     void OnSubtitleKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         SubtitleKey("S", (tracks, sel) => TrackCycle.NextSubtitle(tracks, sel.Subtitle));
     }
 
     void OnCaptionsKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         SubtitleKey("C", (tracks, sel) => TrackCycle.ToggleCaptions(tracks, sel.Subtitle, sel.LastSubtitle));
     }
@@ -1781,6 +1846,7 @@ public sealed partial class MainWindow : Window
 
     void OnTogglePanel(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
+        if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
         TogglePanel("T");
     }

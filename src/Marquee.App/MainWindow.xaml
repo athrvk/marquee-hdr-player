@@ -27,6 +27,8 @@
             <KeyboardAccelerator Key="Space" Invoked="OnPlayPause" />
             <KeyboardAccelerator Key="Home" Invoked="OnHomeKey" />
             <KeyboardAccelerator Key="O" Modifiers="Control" Invoked="OnOpenKey" />
+            <KeyboardAccelerator Key="F10" Modifiers="Shift" Invoked="OnMenuKey" />
+            <KeyboardAccelerator Key="Application" Invoked="OnMenuKey" />
         </local:CursorGrid.KeyboardAccelerators>
         <!-- The video layer. The player always has the monitor's size (MainWindow.SizeVideoToMonitor), so a full-screen toggle
              never resizes its video surface; in a window the transform scales it to fit (PlaceVideo). The canvas neither

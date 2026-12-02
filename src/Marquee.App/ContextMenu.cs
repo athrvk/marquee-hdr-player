@@ -28,12 +28,19 @@ sealed class ContextMenu
     public ContextMenu()
     {
         _flyout = new MenuFlyout { MenuFlyoutPresenterStyle = DarkPresenterStyle() };
+        _flyout.Opened += (_, _) => OpenChanged?.Invoke(true);
+        _flyout.Closed += (_, _) => OpenChanged?.Invoke(false);
     }
 
     /// <summary>An actionable entry was picked: its action, and the track row's choice (null for Off, and for the rest).</summary>
     public event Action<MenuAction, object?>? Invoked;
 
+    /// <summary>The menu opened (true) or closed (false).</summary>
+    public event Action<bool>? OpenChanged;
+
     public bool IsOpen => _flyout.IsOpen;
+
+    public void Hide() => _flyout.Hide();
 
     /// <summary>Builds the entries from <paramref name="items"/> and shows them at <paramref name="at"/> on <paramref name="target"/>.</summary>
     public void Show(IReadOnlyList<MenuItem> items, FrameworkElement target, Point at)
@@ -52,6 +59,7 @@ sealed class ContextMenu
     public void Shutdown()
     {
         Invoked = null;
+        OpenChanged = null;
         _flyout.Hide();
         _flyout.Items.Clear();
     }
