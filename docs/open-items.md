@@ -93,6 +93,11 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 ### Containers, codecs and tracks
 
 - MPEG-TS: H.264 in TS has unit coverage only.
+- **MPEG-TS seeks land on the keyframe after the target, not before it** (found in the M8 agent runs; there since M1). FFmpeg's
+  `av_seek_frame` with `AVSEEK_FLAG_BACKWARD` on `mpegts` finds a byte position by timestamp, not a keyframe, and the seek gate then
+  reads forward to the next keyframe. With a 10 s GOP a seek to 30 s landed at 33.6 s (H.264) and at 38.8 s (HEVC). A back skip
+  (←) can then land at or after the current position. A fix: for formats without an index, step the seek point back until the
+  first keyframe read is at or before the target (bounded), on the pump thread.
 - AV1 has no av1C sequence header handling and no fixture; unverified.
 - The format whitelist limits the containers Marquee opens; extend it deliberately.
 - When only some tracks in a colliding group have titles, the whole group falls back to `#n` labels (undocumented and untested).
@@ -245,9 +250,8 @@ engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
 - The full-screen toggle hitch (under investigation).
 - A stall while paused, never run in M2 because there was no pause key yet.
 - Not yet run: a file with 20+ subtitle tracks, `--overlay-check` with the panel open, and a non-seekable source.
-- **M8, pending (the owner has not run them; the checks are in the `acceptance-checks` skill, and results go in `docs/acceptance/m8.md`):**
-  a PGS-only file over Dolby Vision (placement, colours, brightness, the lift, a switch, a backward seek, resize and full screen); a
-  DVD-sourced file with VobSub; an HDR10 (non-DV) file against the monitor's OSD (D2); a TrueHD Atmos file without "Atmos" in its
-  title (D1); a `.ts` that failed before (D3); a Dolby Vision stream that played before (D3's AUD change), and a disc remux whose
-  keyframes carry AUDs; a windowed resize; a VobSub event with top and bottom text while the bar is up; a 10 s forward skip during a
-  PGS line (no stale line); a PGS fade; and an upscaled anamorphic DVD encode (placement).
+- **M8, pending (the SDR checks were run by agents with the scripted driver; see `docs/acceptance/m8.md`).** What needs the owner,
+  because no local file is Dolby Vision or HDR10: picture subtitles over Dolby Vision (the DV logo stays on; brightness); an HDR10
+  (non-DV) file against the monitor's OSD (D2); a Dolby Vision stream that played before (D3's AUD change), and a disc remux whose
+  keyframes carry AUDs. No local file had these, so they are still open: a PGS fade; a VobSub event with top and bottom text in one
+  bitmap while the bar is up; an upscaled anamorphic DVD encode (placement).
