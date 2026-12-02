@@ -20,8 +20,10 @@ public readonly record struct ShownPicture(int StreamIndex, long PictureId);
 /// </para>
 /// <para>
 /// <b>Picture cues</b> (<see cref="EnterPicture"/>): of the track's active picture cues, the one with the latest start wins
-/// (Media Foundation can re-enter cues out of order after a seek, so entry order could leave an old image up; on equal starts
-/// the one entered last wins), and a winning clear shows nothing. Entering a cue drops the same id and every open-ended cue
+/// (Media Foundation can re-enter cues out of order after a seek, so entry order could leave an old image up). On equal starts
+/// the higher <see cref="SubtitleCue.PictureId"/> wins, never the one entered last: ids follow read order, and Media
+/// Foundation's enter order at equal times is unspecified (an event and its clear both clamped to the origin start at 0, and
+/// the clear, read later, wins). A winning clear shows nothing. Entering a cue drops the same id and every open-ended cue
 /// with an earlier start; an open-ended cue that enters with an earlier start than an active cue is dropped at once. An
 /// event replaces the previous one, never joins it.
 /// </para>
@@ -151,13 +153,15 @@ public sealed class CueRouter
         return string.Join('\n', cues.Skip(first).Select(c => c.Text));
     }
 
-    /// <summary>The track's active picture cue with the latest start (the last entered on a tie), or null when that is a clear.</summary>
+    /// <summary>
+    /// The track's active picture cue with the latest start (the higher picture id on a tie), or null when that is a clear.
+    /// </summary>
     private ShownPicture? Winner(int streamIndex)
     {
         if (!_pictures.TryGetValue(streamIndex, out var cues) || cues.Count == 0) return null;
         var winner = cues[0];
         foreach (var c in cues)
-            if (c.Start >= winner.Start) winner = c;
+            if (c.Start > winner.Start || (c.Start == winner.Start && c.PictureId > winner.PictureId)) winner = c;
         return winner.IsClear ? null : new ShownPicture(streamIndex, winner.PictureId);
     }
 

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Marquee.Core;
 using Marquee.Core.AppData;
@@ -10,6 +11,7 @@ using Marquee.Core.Playback;
 using Marquee.Core.Resume;
 using Marquee.Core.Screen;
 using Marquee.Core.Stats;
+using Marquee.Core.Subtitles;
 using Marquee.Core.Tracks;
 using Microsoft.Graphics.Display;
 using Microsoft.UI.Windowing;
@@ -62,6 +64,8 @@ public sealed partial class MainWindow : Window
     readonly VolumeKeys _volume;
     PlaybackEnvironment? _env;
     readonly SubtitleOverlay _subtitleOverlay;
+    // The stream of the picture subtitle drawn now, for its "cleared" line; null while none is drawn (UI thread).
+    int? _pictureStream;
     readonly TrackPanel _panel;
     // Set (on the UI thread) the first time playback is Playing: audio picks are taken only from then on.
     bool _playedOnce;
@@ -411,6 +415,7 @@ public sealed partial class MainWindow : Window
             _noRetry = false;
             _playedOnce = false;
             _subtitleOverlay.Show(null);
+            HidePicture();
             _carry = null;
             _ = _retryPoint.Take(); // a new epoch: a capture the old pipeline still makes is ignored
             _retryPoint.StartLanded(); // the new item starts from its own start, not the old failure's
@@ -1372,6 +1377,8 @@ public sealed partial class MainWindow : Window
         Interlocked.Increment(ref _seeksLanded); // the stats panel's "seeks": every landed seek of the item
         _retryPoint.StartLanded(); // the player's position shows where playback is again (a Retry's start seek, say)
         ResumeLanded(); // a resumed open's start (or the scrub that moved it) is where playback is: saves may begin
+        // The picture store's eviction measures from here (thread-safe), before the router forgets the cues on the UI thread.
+        pipeline.Source.Pictures.SetPlayhead(actual);
         _ui.TryEnqueue(() =>
         {
             if (!IsCurrent(pipeline)) return;
@@ -2353,6 +2360,7 @@ public sealed partial class MainWindow : Window
             _screen.OpenStarted();
             _playedOnce = false;
             _subtitleOverlay.Show(null);
+            HidePicture();
             // 3. The new pipeline, from the start.
             await OpenAsync(launch, ticket, start, _carry);
         }
@@ -2772,10 +2780,87 @@ public sealed partial class MainWindow : Window
         else
         {
             pipeline.ShowSubtitlesWith(_subtitleOverlay.Show);
+            pipeline.ShowPicturesWith(shown => ShowPicture(pipeline, shown));
             pipeline.Router.Show(selection.Subtitle?.StreamIndex);
             AppLog.Info($"subtitles: subtitle tracks={pipeline.Tracks.Subtitles.Count} unsupported subtitle streams={pipeline.Tracks.UnsupportedSubtitleCount} " +
                 $"initial={selection.Subtitle?.Label ?? "off"} (audio {source.SelectedAudio?.Label ?? "none"})");
         }
+        AppLog.Info($"subtitles: picture tracks={pipeline.Tracks.Subtitles.Count(t => t.IsPicture)}");
+    }
+
+    /// <summary>
+    /// The router's picture changed (UI thread): its event's images from the pipeline's store, drawn by the picture overlay in
+    /// the window's current <see cref="PictureFrame"/>, or nothing for null (a clear, an exit, a seek, another track). An
+    /// event whose images are not in the store (dropped by its cap, or not back yet) draws nothing.
+    /// </summary>
+    void ShowPicture(MediaPipeline pipeline, ShownPicture? shown)
+    {
+        if (!IsCurrent(pipeline)) return;
+        var overlay = _view.Pictures;
+        if (shown is not { } s)
+        {
+            overlay.Show(0, null, null);
+            NotePictureHidden();
+            return;
+        }
+        if (!pipeline.Source.Pictures.TryGet(s.PictureId, out var picture))
+        {
+            overlay.Show(0, null, null);
+            AppLog.Detail($"picture: event {s.PictureId} stream {s.StreamIndex} has no images in the store");
+            NotePictureHidden();
+            return;
+        }
+        overlay.Show(s.PictureId, picture, CurrentPictureFrame());
+        _pictureStream = s.StreamIndex;
+        if (AppLog.Detailed)
+        {
+            var rects = string.Join("; ", overlay.Placed.Select(r => string.Create(CultureInfo.InvariantCulture,
+                $"{r.X:0.##},{r.Y:0.##},{r.Width:0.##},{r.Height:0.##}")));
+            AppLog.Detail(string.Create(CultureInfo.InvariantCulture,
+                $"picture: shown event {s.PictureId} stream {s.StreamIndex} at {picture.Start.TotalSeconds:0.###} s: " +
+                $"{overlay.Placed.Count} image(s) [{rects}]"));
+        }
+    }
+
+    /// <summary>Logs the clear of the picture that was drawn, if one was (UI thread).</summary>
+    void NotePictureHidden()
+    {
+        if (_pictureStream is not { } stream) return;
+        _pictureStream = null;
+        AppLog.Detail($"picture: cleared (stream {stream})");
+    }
+
+    /// <summary>Hides the picture subtitle for a new item or a Retry (the old router can no longer clear it). UI thread.</summary>
+    void HidePicture()
+    {
+        _view.Pictures.Show(0, null, null);
+        _pictureStream = null;
+    }
+
+    /// <summary>
+    /// Where picture subtitles go now (UI thread): the window (<c>VideoHost</c>), the picture fitted in it from the natural
+    /// video size (as <see cref="PlaceVideo"/> fits it), the video's coded size, and the bar's controls height while the bar
+    /// shows (else 0). Null while the window, the video or the current item has no size.
+    /// </summary>
+    PictureFrame? CurrentPictureFrame()
+    {
+        if (_pipeline?.Source.Video is not { } video) return null;
+        double hostWidth = VideoHost.ActualWidth, hostHeight = VideoHost.ActualHeight;
+        double naturalWidth, naturalHeight;
+        try
+        {
+            var session = _player.PlaybackSession;
+            naturalWidth = session.NaturalVideoWidth;
+            naturalHeight = session.NaturalVideoHeight;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"picture placement: reading the video size failed: {ex.Message}");
+            return null;
+        }
+        if (PicturePlacement.PictureRect(hostWidth, hostHeight, naturalWidth, naturalHeight) is not { } picture) return null;
+        return new PictureFrame(picture, hostWidth, hostHeight, video.Width, video.Height,
+            _screen.State.BarVisible ? BottomBar.ControlsHeight : 0);
     }
 
     /// <summary>

@@ -462,7 +462,7 @@ public class CueRouterTests
     }
 
     [Fact]
-    public void Two_pictures_with_the_same_start_show_the_one_entered_last()
+    public void Two_pictures_with_the_same_start_show_the_higher_id()
     {
         var (router, _, _) = MakePictures();
         router.Show(A);
@@ -471,6 +471,36 @@ public class CueRouterTests
         Assert.Equal(new ShownPicture(A, 2), router.Picture);
         router.Exit(A, "y");
         Assert.Equal(new ShownPicture(A, 1), router.Picture);
+    }
+
+    [Fact]
+    public void An_equal_start_is_won_by_the_higher_id_whatever_the_entry_order()
+    {
+        var (router, _, _) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "y", S(2), 2, clear: false, replacedByNext: false);
+        router.EnterPicture(A, "x", S(2), 1, clear: false, replacedByNext: false); // entered last, read first
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+        router.Exit(A, "y");
+        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void An_event_and_its_clear_both_clamped_to_the_origin_show_nothing_in_either_entry_order(bool eventFirst)
+    {
+        // A PGS event open from -30 s (id 1) and its clear at -10 s (id 2, read later): both start at 0 after the clamp, and
+        // Media Foundation's enter order at equal times is unspecified. The clear wins by its higher id.
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        void Event() => router.EnterPicture(A, "0:0:1:pic1:open", S(0), 1, clear: false, replacedByNext: true);
+        void Clear() => router.EnterPicture(A, "0:0:2:clear2:open", S(0), 2, clear: true, replacedByNext: true);
+        if (eventFirst) { Event(); Clear(); }
+        else { Clear(); Event(); }
+
+        Assert.Null(router.Picture);
+        Assert.Equal(eventFirst ? new ShownPicture?[] { new(A, 1), null } : [], pictures);
     }
 
     [Fact]

@@ -46,6 +46,7 @@ sealed class MediaPipeline : IDisposable
     readonly Action<SubtitleCue> _cueHandler;
     SourceHandlers? _handlers;
     Action<string?>? _textShown;
+    Action<ShownPicture?>? _pictureShown;
     int _cueCount;
     int _disposed;
 
@@ -65,6 +66,8 @@ sealed class MediaPipeline : IDisposable
         _ui = ui;
         _isCurrent = isCurrent;
         _cueHandler = cue => AddCue(tracks, cue);
+        // The store's eviction follows the presented track (thread-safe): wired before the window's first Router.Show.
+        router.PresentedChanged += source.Pictures.SetPresented;
     }
 
     public MarqueeSource Source { get; }
@@ -267,9 +270,19 @@ sealed class MediaPipeline : IDisposable
     }
 
     /// <summary>
+    /// Draws the router's picture with <paramref name="show"/> (the window's store lookup and the picture overlay); unwired by
+    /// <see cref="Dispose"/>. Raised on the UI thread, as the text is.
+    /// </summary>
+    public void ShowPicturesWith(Action<ShownPicture?> show)
+    {
+        _pictureShown = show;
+        Router.PictureChanged += show;
+    }
+
+    /// <summary>
     /// Unsubscribes what this pipeline wired: the window's handlers but the log (so the source's teardown is still logged;
-    /// <see cref="Dispose"/> drops it after), the cue handler and the subtitle line. The source stays open
-    /// (<see cref="Dispose"/> closes it); a second call does nothing.
+    /// <see cref="Dispose"/> drops it after), the cue handler, the subtitle line, the picture overlay and the store's
+    /// presented track. The source stays open (<see cref="Dispose"/> closes it); a second call does nothing.
     /// </summary>
     public void Unsubscribe()
     {
@@ -288,6 +301,12 @@ sealed class MediaPipeline : IDisposable
             Router.TextChanged -= show;
             _textShown = null;
         }
+        if (_pictureShown is { } picture)
+        {
+            Router.PictureChanged -= picture;
+            _pictureShown = null;
+        }
+        Router.PresentedChanged -= Source.Pictures.SetPresented;
     }
 
     /// <summary>
@@ -340,7 +359,9 @@ sealed class MediaPipeline : IDisposable
         try
         {
             var timed = new TimedTextCue { Id = id, StartTime = cue.Start, Duration = cue.Duration };
-            foreach (var line in cue.Text.Split('\n')) timed.Lines.Add(new TimedTextLine { Text = line });
+            // A picture cue has no lines: its id names its event in Source.Pictures.
+            if (!cue.IsPicture)
+                foreach (var line in cue.Text.Split('\n')) timed.Lines.Add(new TimedTextLine { Text = line });
             track.AddCue(timed);
             if (detail) DetailLater($"subtitle cue added: {id} ({cue.Start.TotalSeconds:0.###} s +{cue.Duration.TotalSeconds:0.###} s)");
         }
@@ -350,15 +371,31 @@ sealed class MediaPipeline : IDisposable
         }
     }
 
-    /// <summary>On a Media Foundation thread: reads the cue here, then hands plain values to the UI thread (never waits for it).</summary>
+    /// <summary>
+    /// On a Media Foundation thread: reads the cue here, then hands plain values to the UI thread (never waits for it). A
+    /// picture cue (its id says so) moves the store's playhead to its start here (thread-safe), then enters the router as a
+    /// picture.
+    /// </summary>
     void OnCueEntered(int stream, IMediaCue cue)
     {
         var id = cue.Id;
+        var info = CueId.Parse(id);
+        if (info is { PictureId: { } pictureId } picture)
+        {
+            Source.Pictures.SetPlayhead(picture.Start);
+            _ui.TryEnqueue(() =>
+            {
+                if (!_isCurrent(this)) return;
+                Router.EnterPicture(stream, id, picture.Start, pictureId, picture.IsClear, picture.OpenEnded);
+                AppLog.Detail($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
+            });
+            return;
+        }
         var text = cue is TimedTextCue timed ? string.Join("\n", timed.Lines.Select(l => l.Text)) : "";
         _ui.TryEnqueue(() =>
         {
             if (!_isCurrent(this)) return;
-            Router.Enter(stream, id, text, replacedByNext: CueId.Parse(id)?.OpenEnded ?? false);
+            Router.Enter(stream, id, text, replacedByNext: info?.OpenEnded ?? false);
             AppLog.Detail($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
         });
     }

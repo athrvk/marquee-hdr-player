@@ -11,8 +11,9 @@ namespace Marquee.App;
 /// and its dim, the buffering line (or the opening line, in its place and look), the subtitle line's lift, the notice line,
 /// the bottom bar and its times (whole before an item opens: 0:00, no fill, "--:--"), and the cursor.
 /// It also feeds the model the pointer moves and the pointer over the bar. The views are created here in their z-order: the
-/// dim directly above the picture, then the buffering line and the subtitle line (z 0, in that order), the notice line (10),
-/// the bar (20), the card (30) and the first-run card (50, M5, with its own dim); the panel (100) is added after.
+/// dim directly above the picture, then the buffering line, the subtitle line and the picture subtitles (z 0, in that order),
+/// the notice line (10), the bar (20), the card (30) and the first-run card (50, M5, with its own dim); the panel (100) is
+/// added after.
 /// <para>
 /// The first-run card shows when the model says so (<see cref="ScreenState.SetupCard"/>: open, and no error card). While it
 /// shows, the Finished or Paused card is not drawn (it shares its corner), and the buffering line and the notice line move
@@ -25,9 +26,9 @@ namespace Marquee.App;
 /// a click on it is never lost to a rebuild.
 /// </para>
 /// <para>
-/// Not live (<c>--overlay-check</c>): only the subtitle overlay is made, for the check's own phases. The model is still fed and
-/// <see cref="ErrorShown"/> still raised, but nothing else is drawn and the cursor is left alone, so the DV check sees exactly
-/// one overlay kind at a time. UI thread only, apart from the model's events.
+/// Not live (<c>--overlay-check</c>): only the subtitle overlays are made (the line for the check's own phases; the picture
+/// overlay is never wired there). The model is still fed and <see cref="ErrorShown"/> still raised, but nothing else is
+/// drawn and the cursor is left alone, so the DV check sees exactly one overlay kind at a time. UI thread only, apart from the model's events.
 /// </para>
 /// <para>
 /// M7: while the stats panel shows at the top-right, the window passes its left edge less the gap
@@ -106,6 +107,7 @@ sealed class ScreenView
             root.Children.Add(_bufferingLine);
         }
         Subtitles = new SubtitleOverlay(root, queue); // above the buffering line (same z-index, added later)
+        Pictures = new PictureOverlay(root); // the picture subtitles: the subtitle line's layer, never both showing
         // Made in every mode, so the window can wire it; drawn only when live (never shown in a check mode).
         FirstRun = new FirstRunCard(root);
         FirstRun.SizeChanged += () =>
@@ -146,6 +148,12 @@ sealed class ScreenView
 
     /// <summary>The subtitle line (made here for its z-order; the window wires it to the cue router or the overlay check).</summary>
     public SubtitleOverlay Subtitles { get; }
+
+    /// <summary>
+    /// The picture subtitles (made here, right after the subtitle line, for its z-order; the window wires it to the cue router,
+    /// never in the overlay check).
+    /// </summary>
+    public PictureOverlay Pictures { get; }
 
     public event Action? PanelButtonClicked;
     public event Action? FullscreenButtonClicked;
@@ -211,6 +219,7 @@ sealed class ScreenView
         _model.Changed -= QueueRender;
         _tick.Stop();
         Subtitles.Close();
+        Pictures.Close();
     }
 
     void OnPointerMoved(object sender, PointerRoutedEventArgs e)
