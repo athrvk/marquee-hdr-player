@@ -49,6 +49,7 @@ What to look for in the log:
 | `state=` | Playback state changes |
 | `source:` | Network retries |
 | `starvation: on/off`, `buffering line: shown/hidden` | Starvation and the buffering line |
+| `opening line: Opening…`, `opening line: Waiting for the stream…`, `opening line: hidden` | The opening line: 1 s into an open that hasn't opened, the source stalled during it, and gone (MediaOpened, a card replaced it, or "Buffering…" took its place) |
 | `core: seek to …` | Seeks (`… retargeted to …` when a scrub moved a seek in flight) |
 | `skip -5 s`, `skip +10 s` | Skip-key presses (and `queued` while a seek or an audio switch is in flight) |
 | `scrub: seek to …`, `watch again: seek to …` | Scrubs on the bar's line and Watch again: set now, retargeted, or queued |

@@ -295,7 +295,33 @@ sequenceDiagram
   MF-->>S: Buffering, Paused, Playing (the pending Play ends here)
 ```
 
-All of these clocks (stall timeout, backoff, give-up, the 1 s rule) take an injected `TimeProvider`.
+**The opening line** (after M6 acceptance) is not the buffering line, but it shows in its place and look. While an item opens
+(the first launch, a replacement, a Retry's reopen) nothing plays yet, so a stall is the whole story. After 1 s without the item
+opening, the line reads "Opening…". Once the source reports a stall during that open, it reads "Waiting for the stream…". It
+goes at MediaOpened, or when a card replaces it (the error card at the give-up). The stall reaches the window during the
+open itself, before any pipeline exists:
+
+```mermaid
+sequenceDiagram
+  participant W as MainWindow (UI thread)
+  participant SM as ScreenModel
+  participant MP as MediaPipeline.Open (worker)
+  participant H as ResilientHttpSource
+  W->>SM: OpenStarted() (the 1 s timer starts)
+  W->>MP: Open(..., sourceState handler)
+  MP->>H: created; StateChanged subscribed before the first read
+  SM-->>W: after 1 s: "Opening…"
+  H-->>W: Retrying (the probe's first bytes stalled 8 s), queued to the UI thread
+  W->>SM: OpenStalled() (only if this open is still the latest)
+  SM-->>W: "Waiting for the stream…"
+  W->>SM: Opened() at MediaOpened: the line goes
+```
+
+While the Retry card shows "Reconnecting…", the card is the wait's line and the opening line never shows under it. When the card
+goes (the new pipeline attached) before the item opens, the opening line's 1 s starts again; a stall seen during the reopen
+still reads "Waiting for the stream…".
+
+All of these clocks (stall timeout, backoff, give-up, the 1 s rule, the opening line's 1 s) take an injected `TimeProvider`.
 
 ## 6. Seeking
 
@@ -406,12 +432,14 @@ is ticked (`PanelModel`). Audio rows are disabled while a switch or a skip seek 
 
 ## 8. The screen
 
-`ScreenModel` takes the inputs (player state, buffering line, errors, end, pointer, panel) and the clock, and says what is on
-screen. The views only draw it.
+`ScreenModel` takes the inputs (player state, buffering line, the opening phase, errors, end, pointer, panel) and the clock, and
+says what is on screen. The views only draw it.
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Playing
+  [*] --> Opening
+  Opening --> Playing: MediaOpened
+  Opening --> Error: gave up
   Playing --> Paused: Space or click
   Paused --> Playing: Space or click
   Playing --> Buffering: 1 s of real starvation
@@ -426,12 +454,14 @@ stateDiagram-v2
   Reconnecting --> Error: Retry failed
 ```
 
-**Precedence:** Error > Finished > Paused > buffering line. At most one card shows. The panel sits above everything.
+**Precedence:** Error > Finished > Paused > buffering line (or, in its place, the opening line; section 5). At most one card
+shows. The panel sits above everything.
 
 | Element | Behaviour |
 |---|---|
 | Bottom bar | Shows on pointer move; fades after 2 s still. Stays while paused, while the pointer is over it, or the panel is open. Hidden on the Finished and Error cards |
 | Bar contents | Progress line (thickens on hover, click or drag to seek, seeks on release), current time, panel button, remaining time (click for total) |
+| Bar before the length is known | Always whole: the full track with no fill, the current time (`0:00` while an item opens) and `--:--` on the right. Until the length is known (an item opening, or a stream with no known length) the track and `--:--` are inert: no hover highlight, no scrub, no toggle, and a click or double-click on them is swallowed (never the picture's pause or full screen) |
 | Cursor | Hides after 2 s still; always shown with a card or the panel |
 | Paused card | Dims the frame to about 45%; "PAUSED" plus chips: DOLBY VISION / HDR10 / HLG, ATMOS / 7.1 / 5.1 / STEREO, language and "· CC" (`CardModel`) |
 | Finished card | "Finished" with Watch again (a seek to 0, then Play) and Close. When the next episode is in the same folder: an "Up next: S1 · E5" line and **Play next** first (section 10) |

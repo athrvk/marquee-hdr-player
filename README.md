@@ -14,7 +14,8 @@ monitor switches to Dolby Vision and Atmos keeps its objects. It never freezes w
 - **Atmos with objects.** With Dolby's decoder installed, E-AC-3 Atmos goes to Windows compressed, and Dolby Atmos for Headphones
   renders the objects. Without it, FFmpeg decodes the 5.1 bed. TrueHD, DTS, FLAC and the rest are decoded by FFmpeg.
 - **Never freezes.** A stalled or dropped stream is retried in the background with a 64 MB read-ahead. "Buffering…" only shows
-  when playback really runs dry, and after 90 s of failure you get an error card with Retry.
+  when playback really runs dry, and after 90 s of failure you get an error card with Retry. A slow start says "Opening…", or
+  "Waiting for the stream…" when the server doesn't answer.
 - **Picks tracks for you.** The audio in your Windows language, the best format (Atmos with objects first), and subtitles only when
   the audio isn't in your language. One key switches when it guesses wrong.
 - **Text subtitles:** SubRip, ASS/SSA (as plain text), WebVTT and MP4 timed text, from inside the video or from a file next to it.
