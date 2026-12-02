@@ -97,11 +97,15 @@ sealed class MediaPipeline : IDisposable
     readonly IReadOnlyDictionary<int, string> _fileCodecs;
 
     /// <summary>
-    /// A subtitle file track's codec name (<c>subrip</c>, <c>ass</c>, <c>ssa</c>, <c>webvtt</c>), for the stats panel; null for
-    /// an embedded track (the source doesn't keep its codec) or none.
+    /// A subtitle track's codec name, for the stats panel: a file track's from its extension (<c>subrip</c>, <c>ass</c>,
+    /// <c>ssa</c>, <c>webvtt</c>), an embedded track's as the demuxer reported it; null for none or unknown.
     /// </summary>
-    public string? SubtitleCodec(SubtitleTrack? track) =>
-        track is { IsFile: true } && _fileCodecs.TryGetValue(track.StreamIndex, out var codec) ? codec : null;
+    public string? SubtitleCodec(SubtitleTrack? track) => track switch
+    {
+        null => null,
+        { IsFile: true } => _fileCodecs.TryGetValue(track.StreamIndex, out var codec) ? codec : null,
+        _ => Source.SubtitleCodec(track.StreamIndex),
+    };
 
     /// <summary>
     /// The media's size in bytes: the first response's length when known (&gt; 0) for http, the file's length for a file;

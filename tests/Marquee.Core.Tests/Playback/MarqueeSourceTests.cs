@@ -388,6 +388,20 @@ public class MarqueeSourceTests
     }
 
     [FfmpegFact]
+    public void Subtitle_codecs_come_from_the_demuxer()
+    {
+        // Video 0, audio 1-4, subtitles 5-8: SRT, SRT, ASS, SRT (see SyntheticClips.MultiLanguage).
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.MultiLanguageMkv()), new PlaybackEnvironment(false, false));
+
+        Assert.Equal("subrip", source.SubtitleCodec(5));
+        Assert.Equal("subrip", source.SubtitleCodec(6));
+        Assert.Equal("ass", source.SubtitleCodec(7));
+        Assert.Equal("subrip", source.SubtitleCodec(8));
+        Assert.Null(source.SubtitleCodec(0)); // the video stream
+        Assert.Null(source.SubtitleCodec(1000)); // no such stream (a subtitle file's index)
+    }
+
+    [FfmpegFact]
     public void The_audio_route_is_readable()
     {
         using (var pcm = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3Mkv()), new PlaybackEnvironment(false, false)))

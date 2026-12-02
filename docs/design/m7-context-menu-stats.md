@@ -29,7 +29,7 @@ Success: right-click shows the menu; `I` (or the menu) toggles a dim stats panel
 | Area | What M7 delivers |
 |---|---|
 | Menu | A dark context menu on right-click over the picture (and Shift+F10 / the Menu key), with the ruling-1 items; submenus list the same tracks as the panel, with ticks |
-| Stats panel | Top-left, dim, monospace rows refreshed once a second; a close button; toggled by `I` or the menu; stays across items until closed |
+| Stats panel | Top-right (24 px in from the top and right edges), dim, monospace rows refreshed once a second; a close button; toggled by `I` or the menu; stays across items until closed |
 | Graphs | The last 60 s of download speed and video buffer (seconds), as small dimmed sparklines |
 | Copy debug info | The panel's text plus the version and a timestamp, masked with the log's `LogMasker`, to the clipboard; a notice "Debug info copied" |
 
@@ -75,6 +75,9 @@ Position   0:42:10 / 1:50:41 · seeks 3
   player; otherwise the row shows the viewport alone (no invented number).
 - **Close**: `[×]`, `I` again, or the menu item. The panel isn't a card: it doesn't pause, dim, or take keys, and the bar, cards and
   panel (`T`) keep their own rules. It sits under the cards and the track panel.
+- **Place**: the top-right corner, 24 px in from the top and right edges, with `[×]` at its top-right. The top-left already holds
+  the buffering line, the notice line, the cards and the ready screen, none with a backing, so the panel there would print over
+  them (ruling at the Task 4 review, 2026-12-02). The track panel's sheet covers it while open.
 
 ## The menu
 

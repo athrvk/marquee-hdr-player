@@ -177,6 +177,9 @@ public sealed class MarqueeSource : IDisposable
         _openNotes = openNotes;
         Video = video;
         Tracks = tracks;
+        _subtitleCodecs = demuxer.Streams
+            .Where(s => s.Kind == StreamKind.Subtitle && !string.IsNullOrEmpty(s.CodecName))
+            .ToDictionary(s => s.Index, s => s.CodecName);
         DvCodecString = plan?.DvCodecString;
         DvLayersDropped = plan is not null && video?.Dovi is { Profile: 7 }; // as VideoFormatBuilder decides the drop
         var selected = audio.Count > 0 ? audio[0] : null;
@@ -306,6 +309,16 @@ public sealed class MarqueeSource : IDisposable
 
     /// <summary>True for Dolby Vision profile 7, whose enhancement layer and RPU (NAL 62/63) are dropped. Never changes.</summary>
     public bool DvLayersDropped { get; }
+
+    // Every subtitle stream's codec name (FFmpeg's: subrip, ass, webvtt, mov_text, hdmv_pgs_subtitle…), taken at construction.
+    private readonly Dictionary<int, string> _subtitleCodecs;
+
+    /// <summary>
+    /// The codec name of subtitle stream <paramref name="streamIndex"/> as the demuxer reported it at <see cref="Open"/>
+    /// (<c>subrip</c>, <c>ass</c>…), or null for an index that isn't a subtitle stream of this file. Never changes; safe to read
+    /// from any thread.
+    /// </summary>
+    public string? SubtitleCodec(int streamIndex) => _subtitleCodecs.GetValueOrDefault(streamIndex);
 
     /// <summary>
     /// True when the selected audio track (<see cref="SelectedAudio"/>) goes to Windows compressed, false when FFmpeg decodes

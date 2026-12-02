@@ -130,9 +130,10 @@ public sealed partial class MainWindow : Window
     bool _dragAccepted;
     // M7, stats for nerds (design "The panel"): the panel, its model (rows and the two 60-sample rings) and the 1 s timer,
     // which runs only while the panel shows (UI thread). The landed seeks of the current item (counted on the source's
-    // thread, reset by Replace). Whether Windows HDR was already on for the window's display when auto-HDR last prepared
-    // it: written by the HDR work on the thread pool, read by the stats tick, so the panel never queries the display on
-    // the UI thread (false while unknown).
+    // thread, reset by Replace). Whether the user's own Windows HDR was on for the window's display when auto-HDR last
+    // prepared it (on, and not this session's switch): written by the HDR work on the thread pool, read by the stats tick,
+    // so the panel never queries the display on the UI thread (false while unknown). A failing tick is logged once.
+    bool _statsFailing;
     readonly StatsPanel _stats;
     readonly StatsModel _statsModel = new(TimeProvider.System);
     readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _statsTimer;
@@ -1412,6 +1413,7 @@ public sealed partial class MainWindow : Window
             AppLog.Info($"stats: hidden ({why})");
             return;
         }
+        _statsModel.Reset(); // no speed averaged over the hidden time, no graph spliced across it
         _stats.Show(true);
         RenderStats();
         _statsTimer.Start();
@@ -1438,17 +1440,21 @@ public sealed partial class MainWindow : Window
             var rows = _statsModel.Rows;
             _stats.Render(rows, _statsModel.Speed, _statsModel.Buffer);
             if (AppLog.Detailed) AppLog.Detail("stats: " + string.Join(" | ", rows.Select(r => $"{r.Label}={r.Value}")));
+            if (_statsFailing) AppLog.Info("stats: the tick works again");
+            _statsFailing = false;
         }
         catch (Exception ex)
         {
-            AppLog.Warn($"stats: the tick failed: {ex.GetType().Name}: {ex.Message}");
+            // Once until a tick succeeds again, not every second.
+            if (!_statsFailing) AppLog.Warn($"stats: the tick failed: {ex.GetType().Name}: {ex.Message}");
+            _statsFailing = true;
         }
     }
 
     /// <summary>
     /// What the stats panel shows, read now on the UI thread: only snapshots Marquee already keeps (the source's and the
     /// http source's thread-safe probes, the selection, the player's agile session), never a display query or a read.
-    /// Windows HDR reads on while this session switched it on, or for HDR content when it was already on at the prepare.
+    /// Windows HDR reads on while this session has it switched on, or when the user's own setting had it on at the prepare.
     /// </summary>
     StatsInput StatsNow()
     {
@@ -1470,7 +1476,7 @@ public sealed partial class MainWindow : Window
             DvCodecString: source?.DvCodecString,
             DvLayersDropped: source?.DvLayersDropped ?? false,
             DolbyVisionInstalled: _env?.DolbyVisionInstalled ?? false,
-            HdrOn: switched || (_contentIsHdr == true && _hdrAlreadyOn),
+            HdrOn: switched || _hdrAlreadyOn,
             HdrSwitchedByMarquee: switched,
             ViewportWidth: viewWidth,
             ViewportHeight: viewHeight,
@@ -2521,9 +2527,10 @@ public sealed partial class MainWindow : Window
                 return false;
             }
             _hdrTarget = t;
-            // Read before PrepareFor (which may switch it): whether HDR was already on, for the stats panel's Colour row.
+            // Read before PrepareFor (which may switch it or restore this session's switch): whether the user's own HDR is on,
+            // for the stats panel's Colour row.
             bool enabled = _display.IsHdrEnabled(t);
-            _hdrAlreadyOn = enabled;
+            _hdrAlreadyOn = enabled && !_hdr.SwitchedOn;
             AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={enabled} " +
                 $"contentIsHdr={contentIsHdr} displayKind={displayKind} " +
                 $"(worker thread {Environment.CurrentManagedThreadId}, UI thread {uiThread})");

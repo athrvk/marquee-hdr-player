@@ -10,7 +10,8 @@ using Microsoft.UI.Xaml.Shapes;
 namespace Marquee.App;
 
 /// <summary>
-/// Stats for nerds (design M7 "The panel"): labelled rows at the top-left, in a monospace face at 13 px, white at the
+/// Stats for nerds (design M7 "The panel"): labelled rows at the top-right (the top-left is the cards', the notice's and
+/// the buffering line's, none of which has a backing), in a monospace face at 13 px, white at the
 /// controls' rest opacity with the subtitle line's soft dark shadow, and no backing (nothing bright over Dolby Vision). The
 /// <c>Speed</c> and <c>Buffer</c> rows carry a 120×18 sparkline of their last samples (white at 60%, 1 px, scaled to the
 /// ring's own maximum). Only the <c>[×]</c> button takes the pointer: the rest lets clicks through to the picture, and the
@@ -42,8 +43,8 @@ sealed class StatsPanel
         // No background: the host itself is never hit-testable, so a click anywhere but [×] reaches the picture.
         _host = new Grid
         {
-            Margin = new Thickness(24, 24, 0, 0),
-            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 24, 24, 0),
+            HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Top,
             RowSpacing = 2,
             Visibility = Visibility.Collapsed,
@@ -79,7 +80,7 @@ sealed class StatsPanel
         _close.DoubleTapped += (_, e) => e.Handled = true; // never the window's full-screen double-click
         _host.Children.Add(_close);
 
-        _rows = new Grid { ColumnSpacing = 12 };
+        _rows = new Grid { ColumnSpacing = 12, HorizontalAlignment = HorizontalAlignment.Left }; // columns read left to right
         _rows.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         _rows.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         Grid.SetRow(_rows, 1);
