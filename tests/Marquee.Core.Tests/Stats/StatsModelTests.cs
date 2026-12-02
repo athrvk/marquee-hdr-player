@@ -131,6 +131,13 @@ public class StatsModelTests
     }
 
     [Fact]
+    public void Audio_row_aac_to_windows_is_not_the_dolby_decoder()
+    {
+        var m = Tick(Blank with { Audio = Aud("aac", 2, 128_000), AudioTrack = null, AudioCompressed = true, DolbyDecoderPresent = true });
+        Assert.Equal("AAC 2.0 · 128 kb/s · to Windows", Row(m, "Audio"));
+    }
+
+    [Fact]
     public void Audio_row_decoded_to_pcm()
     {
         var m = Tick(Blank with { Audio = Aud("ac3", 2, 192_000), AudioTrack = null });

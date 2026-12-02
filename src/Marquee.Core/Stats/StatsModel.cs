@@ -195,8 +195,10 @@ public sealed class StatsModel(TimeProvider clock)
         var parts = new List<string> { string.Join(' ', head) };
         var bitRate = i.AudioTrack?.BitRate > 0 ? i.AudioTrack.BitRate : a.BitRate;
         if (bitRate > 0) parts.Add(string.Create(Inv, $"{bitRate / 1000} kb/s"));
+        // Only E-AC-3 and AC-3 go to Dolby's decoder; AAC and MP3 go to Windows' own.
+        var dolby = a.CodecName.Equals("eac3", StringComparison.OrdinalIgnoreCase) || a.CodecName.Equals("ac3", StringComparison.OrdinalIgnoreCase);
         parts.Add(i.AudioCompressed
-            ? (i.DolbyDecoderPresent ? "to Windows (Dolby decoder)" : "to Windows")
+            ? (i.DolbyDecoderPresent && dolby ? "to Windows (Dolby decoder)" : "to Windows")
             : "decoded to PCM");
         return string.Join(" · ", parts);
     }
