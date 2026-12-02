@@ -774,11 +774,15 @@ flowchart LR
   `—`. `Speed` and `Buffer` keep their last 60 samples for the sparklines. Position counts every landed seek (`SeekLanded`).
 - **Frames** shows the viewport only: Media Foundation doesn't report frame statistics to this player.
 - **Colour** is the user's own Windows HDR state, recorded off the UI thread when each item's display is prepared. A change in
-  Windows Settings mid-playback shows from the next item.
+  Windows Settings mid-playback shows from the next item; until a prepare records it (or with no display target) it reads
+  `Windows HDR —`. A stream presented as Dolby Vision whose transfer isn't PQ or HLG reads `Dolby Vision`, not `SDR`.
+- **Audio** names the route: E-AC-3 Atmos sent compressed to Windows is `Atmos (JOC)`; decoded to PCM by FFmpeg it is
+  `Atmos (JOC, bed only)` (the objects are lost).
 - **Source** is `Stremio` (the local server), `Web` or `File`.
 - **The panel** is dim text with no backing, at the top-right so it never prints over the Buffering or opening line, the notices or
   the cards (those use the top-left). It sits at z 25: over the bottom bar, under the cards and the track panel. It doesn't pause,
-  dim or take keys; only its `[×]` takes the pointer. `I`, the `[×]` and the menu toggle it, and it stays across items.
+  dim or take keys; only its `[×]` takes the pointer. `I`, the `[×]` and the menu toggle it, and it stays across items. On a
+  narrow window it keeps to 45 % of the window's width (at least 300 px): a longer value ends in `…`.
 - **Copy debug info** copies the panel's rows plus the version and time, each line through `LogMasker.Mask`. It never includes the
   stream link. The notice says "Debug info copied".
 
