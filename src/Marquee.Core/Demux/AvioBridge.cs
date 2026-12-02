@@ -11,7 +11,7 @@ namespace Marquee.Core.Demux;
 /// <list type="bullet">
 /// <item>A failed <c>Read</c> is permanent: the exception is kept and every later read fails at once.</item>
 /// <item>A failed <c>Seek</c> or <c>Length</c> is not permanent (FFmpeg may probe seeks on a non-seekable
-/// stream and carry on); it is kept as <see cref="LastSeekError"/> until <see cref="ClearSeekError"/>.</item>
+/// stream and carry on); it is kept (and rethrown by the managed API) until <see cref="ClearSeekError"/>.</item>
 /// <item>An interrupted <c>Read</c> (<see cref="ReadInterruptedException"/>) is neither: it is not recorded as an error,
 /// is not reported as EOF, and is latched until <see cref="TakeInterrupt"/>. While latched, every callback fails fast
 /// with <c>AVERROR_EXIT</c> without touching the source, so the FFmpeg call unwinds at once (a demuxer may resync,
@@ -64,9 +64,6 @@ internal sealed unsafe class AvioBridge : IDisposable
 
     /// <summary>The permanent read failure, if any.</summary>
     public Exception? ReadError => _readError?.SourceException;
-
-    /// <summary>The most recent seek or size failure since the last <see cref="ClearSeekError"/>.</summary>
-    public Exception? LastSeekError => _seekError?.SourceException;
 
     public void ClearSeekError() => _seekError = null;
 

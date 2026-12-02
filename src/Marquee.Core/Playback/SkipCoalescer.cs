@@ -69,17 +69,12 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
                     released = ClearExpiredSwitch();
                 else if (_inFlight is not null && clock.GetElapsedTime(_issuedAt) >= LandingTimeout)
                     released = Clear($"no landing within {LandingTimeout.TotalSeconds:0} s");
-                if (_switching)
+                if (_switching || _inFlight is not null)
                 {
+                    // A seek in flight or an audio switch: only the queued target moves, one clamped step at a time.
                     var from = _inFlight ?? position;
                     var next = Clamp((_queued ?? from) + delta, duration);
                     _queued = next == from ? null : next;
-                    return null;
-                }
-                if (_inFlight is { } flying)
-                {
-                    var next = Clamp((_queued ?? flying) + delta, duration);
-                    _queued = next == flying ? null : next;
                     return null;
                 }
                 var target = Clamp(position + delta, duration);

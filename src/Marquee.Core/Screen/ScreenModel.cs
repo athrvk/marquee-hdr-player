@@ -103,6 +103,7 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     {
         _ended = false;
         _started = true;
+        _userPaused = false; // the opening is over: _started alone says a Paused is a pause now
         _intent.OnPlaying();
     });
 

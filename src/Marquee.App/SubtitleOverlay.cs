@@ -33,7 +33,7 @@ sealed class SubtitleOverlay
         root.Children.Add(_host);
     }
 
-    /// <summary>Shows the text (lines separated by <c>\n</c>), or hides the line for null. From any thread.</summary>
+    /// <summary>Shows the text (lines separated by <c>\n</c>), or hides the line for null or empty text. From any thread; ignored once closed.</summary>
     public void Show(string? text)
     {
         if (_closed) return;

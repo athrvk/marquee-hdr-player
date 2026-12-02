@@ -98,14 +98,14 @@ public sealed unsafe class MediaDemuxer : IDisposable
     public string? Title { get; }
 
     /// <summary>The FFmpeg input format's name, e.g. <c>matroska,webm</c> or <c>mov,mp4,m4a,3gp,3g2,mj2</c>.</summary>
-    public string FormatName { get; }
+    internal string FormatName { get; }
 
     /// <summary>
     /// The container's seek index is read by the first <see cref="Seek"/>, not at <see cref="Open"/>: Matroska and WebM,
     /// whose Cues usually sit at the tail (FFmpeg defers reading them to the first seek). Interrupting that first seek can
     /// lose the index for the session, so a caller must not interrupt it on purpose (a retargeted seek waits for it).
     /// </summary>
-    public bool LoadsIndexOnFirstSeek { get; }
+    internal bool LoadsIndexOnFirstSeek { get; }
 
     public IReadOnlyList<StreamInfo> Streams { get; }
 

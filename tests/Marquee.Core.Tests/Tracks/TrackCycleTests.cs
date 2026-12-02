@@ -114,6 +114,16 @@ public class TrackCycleTests
     }
 
     [Fact]
+    public void A_press_with_one_track_that_cannot_switch_now_leaves_no_pending_track()
+    {
+        var one = Cat().Audio.Take(1).ToList();
+        var cycle = new AudioCycle();
+        var p = cycle.Press(one, one[0], canSwitchNow: false);
+        Assert.False(p.ApplyNow);
+        Assert.Null(cycle.Pending);
+    }
+
+    [Fact]
     public void Pressing_back_onto_the_selected_track_is_pending_and_taken_as_nothing()
     {
         var a = Cat().Audio;
