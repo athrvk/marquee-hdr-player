@@ -234,6 +234,7 @@ public sealed class StatsModel(TimeProvider clock)
 
     private static string SubtitleCodecName(string c) => c.ToLowerInvariant() switch
     {
-        "subrip" or "srt" => "SRT", "ass" or "ssa" => "ASS", "webvtt" => "WebVTT", "mov_text" => "mov_text", _ => c.ToUpperInvariant(),
+        "subrip" or "srt" => "SRT", "ass" or "ssa" => "ASS", "webvtt" => "WebVTT", "mov_text" => "mov_text",
+        "hdmv_pgs_subtitle" => "PGS", "dvd_subtitle" => "VobSub", _ => c.ToUpperInvariant(),
     };
 }

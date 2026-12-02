@@ -1,5 +1,3 @@
-using Marquee.Core.Tracks;
-
 namespace Marquee.Core.Tracks;
 
 /// <summary>Pure next-track choices for the A, S and C keys. The order is the catalog's (the panel's) order.</summary>
@@ -19,7 +17,8 @@ public static class TrackCycle
         if (tracks.Count == 0) return null;
         if (current is null) return tracks[0];
         var at = IndexOf(tracks, t => t.StreamIndex == current.StreamIndex);
-        return at < 0 || at + 1 >= tracks.Count ? (at < 0 ? tracks[0] : null) : tracks[at + 1];
+        if (at < 0) return tracks[0];
+        return at + 1 < tracks.Count ? tracks[at + 1] : null;
     }
 
     /// <summary>On goes to Off; Off goes to the last track shown, else the first. Null with no tracks.</summary>
@@ -60,7 +59,8 @@ public sealed class AudioCycle
             Pending = null;
             return new AudioPress(target, true);
         }
-        Pending = target;
+        // Pressing round onto the selected track queues nothing: a pending track equal to it would be applied as no switch.
+        Pending = target.StreamIndex == selected?.StreamIndex ? null : target;
         return new AudioPress(target, false);
     }
 

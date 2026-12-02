@@ -19,6 +19,7 @@ monitor switches to Dolby Vision and Atmos keeps its objects. It never freezes w
 - **Picks tracks for you.** The audio in your Windows language, the best format (Atmos with objects first), and subtitles only when
   the audio isn't in your language. One key switches when it guesses wrong.
 - **Text subtitles:** SubRip, ASS/SSA (as plain text), WebVTT and MP4 timed text, from inside the video or from a file next to it.
+- **Picture subtitles:** PGS (Blu-ray) and VobSub (DVD) tracks inside the video, drawn where the disc put them and lifted above the bar.
 - **Local files.** Double-click a video in Explorer, drop it on the window, or press `Ctrl+O`. Subtitle files next to it join the
   track list, and at the end of an episode the Finished card offers **Play next**.
 - **Knows what it's playing.** The pause and finished cards show the title, episode and synopsis, looked up from the stream's file
@@ -81,7 +82,7 @@ subtitle list, labelled with " · file" (for `Northbound.S01E03.mkv`: `Northboun
 Marquee picks one the way it does for subtitles inside the video: with audio in your language, none turn on (a forced track
 excepted); with foreign audio, a track in your language turns on. **A file with no language tag counts as your language**, so a foreign
 film with a plain `Film.srt` next to it shows subtitles, and an English show with `Show.en.srt` doesn't. When an embedded track and a file
-tie, the embedded one wins. `S` cycles through file tracks too. Picture subtitles (PGS, VobSub) are still not supported.
+tie, the embedded one wins. `S` cycles through file tracks too. Picture subtitles (PGS, VobSub) work from inside the video, not as files next to it.
 
 **Play next.** When an episode ends and the next one sits in the same folder, the Finished card says "Up next: S1 · E5" (with its name when
 Marquee knows it) and offers **Play next**, **Watch again** and **Close**. It is never automatic. Marquee offers it only when the file is
@@ -186,11 +187,13 @@ self-contained, and the LGPL FFmpeg 8 DLLs are copied next to it.
 
 ## Status
 
-Milestones 1 to 6 are built: the engine, resilience and seeking, tracks and subtitles, the screen states, launch, identity and
-release (registration, the first-run card, single instance, titles, resume, and the GitHub Actions release build), and local files
-(Open with and drop, subtitle files, Play next, always-on logs and Windows media keys). The first
-public release, [v0.5.0](https://github.com/athrvk/marquee-hdr-player/releases/tag/v0.5.0), is out. Still to come is on the
-[open items](docs/open-items.md) list; the big ones are picture subtitles and code signing.
+Milestones 1 to 8 are built: the engine, resilience and seeking, tracks and subtitles, the screen states, launch, identity and
+release (registration, the first-run card, single instance, titles, resume, and the GitHub Actions release build), local files
+(Open with and drop, subtitle files, Play next, always-on logs and Windows media keys), the right-click menu and stats for nerds,
+and picture subtitles (PGS and VobSub) with an engine sweep. M8's SDR checks have passed; its Dolby Vision and HDR10 checks are
+still to run. The first public release,
+[v0.5.0](https://github.com/athrvk/marquee-hdr-player/releases/tag/v0.5.0), is out. Still to come is on the
+[open items](docs/open-items.md) list; the big one is code signing.
 
 ## Documentation
 

@@ -89,7 +89,7 @@ sealed class SeekTest
         AppLog.Warn($"seek test aborted after {Math.Max(_n, 0)} of {Count} seeks: {why}");
     });
 
-    void OnSeekLanded(TimeSpan target, TimeSpan actual)
+    void OnSeekLanded(TimeSpan target, TimeSpan actual, TimeSpan? readTo)
     {
         lock (_gate)
         {

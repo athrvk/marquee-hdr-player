@@ -33,7 +33,7 @@ sealed class SubtitleOverlay
         root.Children.Add(_host);
     }
 
-    /// <summary>Shows the text (lines separated by <c>\n</c>), or hides the line for null. From any thread.</summary>
+    /// <summary>Shows the text (lines separated by <c>\n</c>), or hides the line for null or empty text. From any thread; ignored once closed.</summary>
     public void Show(string? text)
     {
         if (_closed) return;
@@ -46,6 +46,11 @@ sealed class SubtitleOverlay
     /// shows, 0 otherwise). UI thread only.
     /// </summary>
     public void SetBottomOffset(double offset) => _host.Margin = new Thickness(0, 0, 0, RestingBottom + Math.Max(0, offset));
+
+#if DEBUG
+    /// <summary>Debug builds only: the line's text as drawn now (null while hidden), for the dev script's state line. UI thread.</summary>
+    public string? Text => _host.Visibility == Visibility.Visible ? _text.Text : null;
+#endif
 
     public void Close()
     {

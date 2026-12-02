@@ -99,11 +99,11 @@ public class PanelModelTests
     }
 
     [FfmpegFact]
-    public void Picture_only_subtitles_give_off_and_one_disabled_row_that_focus_skips()
+    public void Picture_only_subtitles_are_choices()
     {
         using var source = Open(SyntheticClips.PgsOnlyMkv());
-        Assert.Empty(source.Tracks.Subtitles);
-        Assert.Equal(1, source.Tracks.ImageSubtitleCount);
+        Assert.Single(source.Tracks.Subtitles);
+        Assert.Equal(0, source.Tracks.UnsupportedSubtitleCount);
         var selection = new TrackSelection(source.Tracks, "en", source.SelectedAudio);
 
         var rows = Rows(source.Tracks, selection, canSwitchAudio: true);
@@ -112,13 +112,24 @@ public class PanelModelTests
         var subs = Section(rows, SubtitlesSection);
         Assert.Equal(2, subs.Length);
         Assert.Equal(new PanelRow(SubtitlesSection, OffLabel, true, true, null), subs[0]);
-        Assert.Equal(new PanelRow(SubtitlesSection, PictureSubtitlesLabel, false, false, null), subs[1]);
+        Assert.True(subs[1].Enabled);
+        Assert.True(Assert.IsType<SubtitleTrack>(subs[1].Choice).IsPicture);
+        Assert.Equal(rows.Count - 1, MoveFocus(rows.Count - 2, +1, rows));
+    }
 
-        int off = rows.Count - 2, picture = rows.Count - 1;
-        Assert.Equal(off, MoveFocus(off, +1, rows));
-        Assert.Equal(0, MoveFocus(off, -1, rows));
-        Assert.Equal(off, MoveFocus(0, +5, rows));
-        Assert.NotEqual(picture, InitialFocus(rows));
+    [Fact]
+    public void Only_unsupported_formats_give_off_and_the_muted_row()
+    {
+        var catalog = TrackCatalog.From([TrackTestData.Sub(1, "eng", "dvb_subtitle")], false);
+        Assert.Empty(catalog.Subtitles);
+        var rows = Rows(catalog, new TrackSelection(catalog, "en", null), canSwitchAudio: true);
+
+        Assert.Equal(
+            [new PanelRow(SubtitlesSection, OffLabel, true, true, null),
+             new PanelRow(SubtitlesSection, UnsupportedSubtitlesLabel, false, false, null)],
+            rows);
+        Assert.Equal(0, InitialFocus(rows));
+        Assert.Equal(0, MoveFocus(0, +1, rows));
     }
 
     [FfmpegFact]

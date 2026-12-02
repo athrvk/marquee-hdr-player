@@ -30,14 +30,14 @@ flowchart TB
     MW["MainWindow: keys, Retry, auto-HDR calls"]
     MPL["MediaPipeline: one open of the media"]
     MC["MediaControls: Windows media keys and flyout"]
-    V["Views: ScreenView, BottomBar, IntermissionCard, NoticeLine, StatusOverlay, SubtitleOverlay, TrackPanel"]
+    V["Views: ScreenView, BottomBar, IntermissionCard, NoticeLine, StatusOverlay, SubtitleOverlay, PictureOverlay, TrackPanel"]
   end
   subgraph Core["Marquee.Core (no UI)"]
     IO["IO: ResilientHttpSource, ReadAheadSource, FileByteSource"]
     DX["Demux: AvioBridge, MediaDemuxer"]
     PB["Playback: PacketPump, SeekGate, MarqueeSource"]
     VA["Video / Audio: VideoFormatBuilder, AudioRouter, PcmDecoder"]
-    TS["Tracks / Subtitles: TrackRanking, TrackSelection, CueRouter"]
+    TS["Tracks / Subtitles: TrackRanking, TrackSelection, CueRouter, ImageStore"]
     SC["Screen: ScreenModel, CardModel, PlaybackStatus"]
     DI["Display: HdrSession, WindowsHdrDisplay"]
     ID["Identity, Resume, Launch, AppData: TitleChain, ResumeTracker, Registration, AppPaths"]
@@ -68,7 +68,7 @@ The rule of thumb: **every decision lives in Core and is unit-tested**; the app 
 | `src/Marquee.Core/Audio` | `AudioRouter` (compressed or PCM), `PcmDecoder`, `DolbyDecoderProbe`, `ChannelMasks` |
 | `src/Marquee.Core/Playback` | `PacketPump`, `SeekGate`, `MarqueeSource`, `SkipCoalescer`, `PlaybackStatus`, `RetryPoint`, `ErrorMessages`, `MediaControlsModel`, `LocalSource` |
 | `src/Marquee.Core/Tracks` | `TrackCatalog`, `TrackRanking`, `TrackSelection`, `TrackCycle`, `PanelModel`, `LanguageTag` |
-| `src/Marquee.Core/Subtitles` | `SubtitleDecoder`, `SubtitleText` (plain text), `SubtitleCue`, `CueRouter`; the subtitle files next to a video: `SidecarFiles` (find and label), `SidecarReader`, `SubtitleEncoding` |
+| `src/Marquee.Core/Subtitles` | `SubtitleDecoder`, `SubtitleText` (plain text), `SubtitleCue`, `CueId`, `CueRouter`; picture subtitles: `PictureSubtitleDecoder`, `PictureEvent`, `ImageStore`, `PicturePlacement`; the subtitle files next to a video: `SidecarFiles` (find and label), `SidecarReader`, `SubtitleEncoding` |
 | `src/Marquee.Core/Screen` | `ScreenModel`, `CardModel`, `Notices`, `VolumeCurve`, `ContextMenuModel` |
 | `src/Marquee.Core/Stats` | `StatsInput` (one snapshot of the probes), `StatsModel` (rows and graphs), `SampleRing` (60 one-second samples), `Sparkline` (the graphs' points) |
 | `src/Marquee.Core/Display` | Auto-HDR: `HdrSession`, `HdrContent`, `WindowsHdrDisplay` |
@@ -175,11 +175,19 @@ flowchart TD
 | Codec string attribute `{8437d4b9-…}` | `VideoFormatBuilder` | `dvhe.08` or `dvhe.05`, two digits, no level suffix |
 | RPU NAL type attribute `{ed336efd-…}` | `VideoFormatBuilder` | `62` |
 | HDR10 colour (PQ streams only) | `VideoFormatBuilder` | transfer 15, primaries 9, matrix 4, nominal range 2 |
+| HDR10 static metadata (streams **without** DV tags only) | `VideoFormatBuilder`, `Hdr10Values` | four UINT32 attributes: max and min mastering luminance, MaxCLL, MaxFALL (from FFmpeg's side data) |
 | Parameter sets | `HevcBitstream`, `VideoFormatBuilder` | VPS/SPS/PPS as Annex-B, prefixed to each keyframe |
 | Profile and compatibility | `MediaDemuxer` | from FFmpeg's `AV_PKT_DATA_DOVI_CONF` side data (`DoviConfig`) |
 | "Is it DV?" (one source of truth) | `DolbyVisionSupport.CodecString` | shared by the video format, auto-HDR and the card's chip |
 
 H.264 and AV1 go to Windows compressed too, without DV tags.
+
+**HDR10 metadata (M8).** The mastering display luminance, MaxCLL and MaxFALL also reach Media Foundation as attributes on the video
+type, from FFmpeg's side data (`Hdr10Values`), so a player that reads the type, not the stream, sees them. Each is set only when it is
+known and above 0, and **never for a stream that gets a Dolby Vision codec string**: the DV recipe is untouched. The in-band prefix SEI
+stays. The log's open note reads `hdr10 metadata: mastering … nits, MaxCLL …, MaxFALL …`. In an MPEG-TS stream with empty extradata
+(FFmpeg found no parameter sets while probing), the VPS/SPS/PPS come from the first keyframe that carries them, and every keyframe
+gets them **after** its leading access unit delimiter (an AUD has to lead its access unit). This applies to DV streams too.
 
 ### Auto-HDR
 
@@ -235,7 +243,10 @@ flowchart TD
 - **PCM fallback:** `PcmDecoder` finds decoders by codec **id**, not name (DTS's decoder is `dca`), and outputs interleaved float
   with a WAVE channel mask (`ChannelMasks`).
 - **TrueHD Atmos** always goes through FFmpeg, so it plays its bed only. That is why the ranking prefers E-AC-3 Atmos when the
-  decoder is present (below).
+  decoder is present (below). A TrueHD track counts as Atmos when FFmpeg reports its Atmos profile (`AV_PROFILE_TRUEHD_ATMOS`, 30)
+  or the title says "Atmos"; the labels and the stats follow (`TrackCatalog`). E-AC-3 Atmos is read from FFmpeg's E-AC-3 profile
+  the same way. ADTS AAC is told from raw AAC by the 0xFFF sync word of its first packet (a bounded peek at open), not by empty
+  extradata.
 
 ## 5. Resilience: never freeze
 
@@ -417,12 +428,14 @@ media source. While paused, Media Foundation holds the switch until Play.
 
 ### Subtitles
 
-- All text subtitle streams stay active in the demuxer (SubRip, ASS/SSA, WebVTT, `mov_text`, plain text). Image subtitles (PGS,
-  VobSub) are only counted, and the panel says they aren't supported yet.
+- All text subtitle streams stay active in the demuxer (SubRip, ASS/SSA, WebVTT, `mov_text`, plain text), and so do the picture
+  tracks (PGS, VobSub): they are listed, picked and cued like text tracks, but drawn as images. See section 13. Any other subtitle
+  codec (DVB, teletext) is only counted, and the panel shows a muted "Some subtitle formats aren't supported" row.
 - `SubtitleDecoder` decodes them on the pump thread; `SubtitleText` strips styling to plain text.
 - Each cue goes to a `TimedMetadataTrack` in app-presented mode, so Windows handles the timing (seeks, pauses).
 - `CueRouter` (UI thread) decides what's on screen: the presented track's active cues, oldest first, at most two lines, never a cue
-  cut in half. Switching subtitles is just `CueRouter.Show`, with no seek.
+  cut in half. Switching subtitles is just `CueRouter.Show`, with no seek. For a picture track it names the one **event** on
+  screen instead of text lines.
 
 - **Subtitle files** next to a local video join the same list; see section 10.
 
@@ -813,3 +826,143 @@ flowchart TD
   `stats:` line per tick lists the rows.
 - **Debug hook:** a Debug build with `MARQUEE_DEV_STATS=1` in the environment shows the panel at startup and copies the debug info
   once after the item opens. It is for unattended runs that can't press keys. It doesn't exist in a Release build.
+
+## 13. Picture subtitles (M8)
+
+PGS (Blu-ray) and VobSub (DVD) tracks are listed, picked and shown like text tracks, but Marquee draws the pictures. The rule is
+**Marquee draws, Windows times**: each picture event becomes a cue with no pixels on the same app-presented track as text, so
+Windows keeps handling seeks, pauses and replays. The pixels wait in a bounded store until the cue enters.
+
+### The flow
+
+```mermaid
+flowchart LR
+  subgraph Pump["pump thread"]
+    PD["PictureSubtitleDecoder<br/>(FFmpeg, by codec id)"] --> EV["PictureEvent<br/>canvas, images, start, duration"]
+    EV -->|"images, under the event's id"| ST[("ImageStore<br/>cap 64 MB")]
+    EV -->|"cue: id, times, open-ended mark"| MS["MarqueeSource.RaiseCue"]
+  end
+  MS --> MF["app-presented TimedMetadataTrack<br/>(a cue with no pixels)"]
+  subgraph UI["UI thread"]
+    MF -->|"cue entered / exited"| CR["CueRouter<br/>which event is on screen"]
+    CR -->|"ShownPicture: stream, event id"| PO["PictureOverlay"]
+    ST -->|"TryGet(id)"| PO
+    PO -->|"PicturePlacement.Place"| SC["images over the video"]
+  end
+  ST -.->|"ImagesArrived(id), late images"| PO
+```
+
+- **Decoding.** `PictureSubtitleDecoder` opens FFmpeg's `hdmv_pgs_subtitle` or `dvd_subtitle` decoder by codec **id**, with the
+  stream's extradata (VobSub's palette lives there). A packet gives at most one `PictureEvent`: the start (shifted by
+  `-StartPosition`), the duration if the stream has one (VobSub does; PGS doesn't), the **canvas** the images were authored for
+  (often 1920×1080, even on a 4K video; 720×480 or 720×576 for DVD) and the images. An event with no images is a **clear**. Pixels
+  stay as palette indices plus the palette; they are expanded to premultiplied BGRA only when drawn, and are never brightened.
+- **Always decoded.** Like text tracks, every picture track is decoded all the time, so a switch to another picture track shows its
+  next event at once.
+- **Cues.** A picture cue (a clear too) is raised once per (track, start, event or clear). Its id is
+  `{stream}:{startTicks}:{serial}:pic{id}` (`:clear{id}` for a clear), plus `:open` when the stream gave no duration (`CueId`). An
+  open-ended event lasts until the next cue on its track, capped at **60 s** (`SubtitleCue.MaxOpenPictureDuration`; text keeps
+  10 s). A cue that began before the start of the file is clamped to 0 in Core (`SubtitleCue.ClampToOrigin`); one that ended before
+  it is never raised.
+- **The router.** For a picture track, `CueRouter.EnterPicture` keeps the track's active picture cues. The **latest start wins**
+  (Media Foundation can re-enter cues out of order after a seek), and on an equal start the **higher picture id** wins (ids follow
+  read order). A picture replaces the previous one, never joins it, and a winning clear shows nothing. A seek's `ClearCurrent`
+  blanks the screen; Media Foundation then re-enters the cues active at the landing.
+- **A landing past what was read.** `SeekLanded` carries the read position: the latest subtitle packet time the pump handed to a
+  decoder before the seek. When the landing is past it, a PGS event read before it may have its clear in the unread gap, so the
+  router skips that landing's re-entries of open-ended events that start at or before it (logged as `picture: skipped event …`): a
+  missed line until the next event, not a stale one. Clears, timed events and text are untouched. A skipped event with no picture
+  cue added on its track between its start and that landing (the router notes every added picture cue) is a **suspect**: its end
+  was never read, so it is skipped when a later seek's landing re-enters it too (`picture: skipped event … (its end was never
+  read)`), until a cue in that span is added, say after a seek back reads the gap. It is never skipped when playback reaches it
+  (it starts at or after the latest landing): what ends it is then on the track or read ahead of playback.
+
+### The image store
+
+```mermaid
+flowchart TD
+  P["Put(id, event)"] --> B{"event bigger than the cap?"}
+  B -- yes --> N["not stored (logged)"]
+  B -- no --> A["add it"]
+  A --> C{"over 64 MB?"}
+  C -- no --> D["raise ImagesArrived(id)"]
+  C -- yes --> T1{"an event that has ended?"}
+  T1 -- yes --> X1["drop the one that ended longest ago"]
+  T1 -- no --> T2{"an event on a track that isn't presented?"}
+  T2 -- yes --> X2["drop the one with the latest start"]
+  T2 -- no --> X3["drop the presented track's latest start"]
+  X1 --> C
+  X2 --> C
+  X3 --> C
+```
+
+- **Filled** on the pump thread, **read** on the UI thread, under the store's own lock. There is one store per opened item.
+- **Indexed.** One byte per pixel plus the event's palette. A typical dialogue image is about 150 KB, and the pump reads about half
+  a minute ahead, so the cap should hold every track's upcoming events even with 20 picture tracks (an estimate from those sizes,
+  not a measurement).
+- **The playhead and the presented track** come from the App: the playhead on each picture cue entered and each landed seek, the
+  presented track from `CueRouter.PresentedChanged`. "Ended" means the event's end (its duration, else the next start on its
+  track, at most 60 s) is at or before the playhead. Dropping an event that is **ahead** of the playhead is logged. Under that
+  pressure the cap wins over the instant switch.
+- **Refill.** After a backward seek the pump reads the packet again. The cue is a duplicate (dropped), but the images go back into
+  the store under the **original** id.
+- **Late images.** If an event's cue enters before its images are back, `ImagesArrived` fires (on the pump thread, so the App only
+  queues it to the UI thread). The event is drawn then, if it is still the router's picture and the overlay doesn't hold it.
+- The cue history keeps cues (ids, times), never pixels, because cues are never removed from Windows' track during playback.
+
+### Placement and the lift
+
+```mermaid
+flowchart TD
+  H["host: the VideoHost area"] --> PR["picture rectangle P:<br/>the host letterboxed to the video's natural size"]
+  PR --> Q{"canvas aspect within 1 % of<br/>the video's coded aspect?"}
+  Q -- yes --> M1["per axis: x' = P.left + x * P.width / W<br/>y' = P.top + y * P.height / H"]
+  Q -- no --> M2["one scale s = P.width / W,<br/>canvas centred vertically on P"]
+  M1 --> IN["move each image inside the window, never clip"]
+  M2 --> IN
+  IN --> BAR{"bar showing?"}
+  BAR -- no --> DRAW["draw"]
+  BAR -- yes --> LIFT["images whose canvas top is in the lower half<br/>move up together by what the lowest needs<br/>to clear the bar's top"]
+  LIFT --> DRAW
+```
+
+- `PicturePlacement` is pure maths (tested): `PictureRect`, then `Place(frame, canvas, images)`. A `PictureFrame` is the picture
+  rectangle, the host size, the video's coded size and the bar's height (0 when hidden).
+- **Different aspect** means a cropped encode (a 1920×1080 canvas on a 1920×800 video): images authored in the disc's black bars
+  then land in the window's letterbox, as on the disc.
+- **The lift** moves the lower-half images together by `lowest bottom - (host height - bar height)`, so stacked lines stay stacked.
+  Images in the upper half (signs) stay. When the bar hides, they go back. The bar height is the bar as drawn
+  (`ScreenView.BarShown`). The stats panel never moves pictures.
+- **A VobSub event is one merged bitmap.** The encoder joins an event's rectangles, so a sign at the top and dialogue at the bottom
+  arrive as one image. It is lifted only if its **top** is in the lower half; a merged bitmap that starts in the upper half is not
+  lifted, and the bar can cover its lower line.
+- **`PictureOverlay`** (UI thread) sits in `SubtitleOverlay`'s layer: a `Canvas`, not hit-testable, with one `Image` per bitmap (a
+  `WriteableBitmap` of premultiplied BGRA, stretched to its rectangle). The images are made once per event; `Place` only moves and
+  sizes them. With no frame (no video size yet) the event is held undrawn until one arrives.
+- **Re-placed** on a resize, full screen, a monitor or scale change, a change of the video's natural size, and each time the bar
+  shows or hides (`MainWindow.PlacePicture`).
+- **Brightness.** The pixels are ordinary SDR content, like the subtitle line, so their white is at most SDR reference white over
+  Dolby Vision. This is an owner check.
+
+### Tracks and picking
+
+- `TrackCatalog` lists `hdmv_pgs_subtitle` and `dvd_subtitle` as `SubtitleTrack`s with `IsPicture`. Every other subtitle codec is
+  counted (`UnsupportedSubtitleCount`) and shown as the muted row. Labels follow M3, with no picture marker.
+- Picking follows M3 unchanged. At an equal rank, a **text track comes before a picture track**.
+- Retry and a single-instance replace restore a picture pick by stream index, as for embedded text tracks.
+- The stats `Subtitles` row reads `PGS` or `VobSub`.
+
+### In the log
+
+- `subtitles: picture tracks=N` (Info, once per item).
+- With `--log`, `picture:` lines: `shown event … at … s: n image(s) [rects] in host WxH, bar B`; `re-placed event …` (on a resize, and
+  on each bar change as `for the bar (shown|hidden[, unmoved])`); `held event … (no video size yet)`;
+  `images arrived for event …, drawn late`; `event … has no images in the store`; and `cleared (stream n)`. Rectangles are in host
+  units. The store's own messages (`picture store: dropped event …`, `… not stored`) come through the `core:` lines.
+- Debug builds only: `MARQUEE_DEV_PICTURES=1` in the environment runs a short script (the bar held, a seek back, a seek forward,
+  one `S` press) and writes `dev pictures: <step>` lines, for runs that can't press keys. It is not a flag and not in a Release
+  build.
+
+### Not covered (see open items)
+
+Picture subtitle **files** next to a video (`.sup`, `.idx` + `.sub`), DVB and teletext, OCR, and a forced-only view of a full track.

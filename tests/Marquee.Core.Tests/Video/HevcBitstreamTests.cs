@@ -217,6 +217,56 @@ public class HevcBitstreamTests
     }
 
     [Fact]
+    public void ParameterSets_keeps_only_vps_sps_pps()
+    {
+        // HEVC: AUD (35), VPS (32), SPS (33), PPS (34), prefix SEI (39), IDR (19); mixed 3- and 4-byte start codes.
+        byte[] aud = [0x46, 0x01, 0x50];
+        byte[] vps = [0x40, 0x01, 0x0C];
+        byte[] sps = [0x42, 0x01, 0x01];
+        byte[] pps = [0x44, 0x01, 0xC1];
+        byte[] sei = [0x4E, 0x01, 0x11];
+        byte[] idr = [0x26, 0x01, 0xAA];
+        byte[] hevc = [0, 0, 1, .. aud, 0, 0, 0, 1, .. vps, 0, 0, 1, .. sps, 0, 0, 1, .. pps, 0, 0, 0, 1, .. sei, 0, 0, 1, .. idr];
+
+        Assert.Equal([0, 0, 0, 1, .. vps, 0, 0, 0, 1, .. sps, 0, 0, 0, 1, .. pps], HevcBitstream.ParameterSets(hevc, hevc: true));
+        Assert.Empty(HevcBitstream.ParameterSets([0, 0, 0, 1, .. idr], hevc: true));
+        Assert.Empty(HevcBitstream.ParameterSets([], hevc: true));
+
+        // H.264: AUD (9), SPS (7), PPS (8), SEI (6), IDR (5).
+        byte[] avcAud = [0x09, 0xF0];
+        byte[] avcSps = [0x67, 0x42, 0xC0, 0x0D];
+        byte[] avcPps = [0x68, 0xCE, 0x0F];
+        byte[] avcSei = [0x06, 0x05, 0x01];
+        byte[] avcIdr = [0x65, 0x88, 0x84];
+        byte[] h264 = [0, 0, 0, 1, .. avcAud, 0, 0, 1, .. avcSps, 0, 0, 0, 1, .. avcPps, 0, 0, 1, .. avcSei, 0, 0, 1, .. avcIdr];
+
+        Assert.Equal([0, 0, 0, 1, .. avcSps, 0, 0, 0, 1, .. avcPps], HevcBitstream.ParameterSets(h264, hevc: false));
+    }
+
+    [Fact]
+    public void AfterLeadingAud_is_zero_without_one()
+    {
+        byte[] idr = [0x26, 0x01, 0xAA];
+        byte[] aud = [0x46, 0x01, 0x50];
+        Assert.Equal(0, HevcBitstream.AfterLeadingAud([0, 0, 0, 1, .. idr], hevc: true));
+        Assert.Equal(0, HevcBitstream.AfterLeadingAud([], hevc: true));
+        Assert.Equal(0, HevcBitstream.AfterLeadingAud([0, 0, 0, 1, .. idr, 0, 0, 1, .. aud], hevc: true)); // not leading
+
+        // A leading AUD: the offset is where the next NAL's start code begins (3 or 4 bytes), or the end when it is alone.
+        Assert.Equal(7, HevcBitstream.AfterLeadingAud([0, 0, 0, 1, .. aud, 0, 0, 0, 1, .. idr], hevc: true));
+        Assert.Equal(6, HevcBitstream.AfterLeadingAud([0, 0, 1, .. aud, 0, 0, 1, .. idr], hevc: true));
+        Assert.Equal(7, HevcBitstream.AfterLeadingAud([0, 0, 0, 1, .. aud], hevc: true));
+
+        // H.264's AUD is NAL type 9; HEVC's AUD header read as H.264 is not one, and the reverse.
+        byte[] avcAud = [0x09, 0xF0];
+        byte[] avcIdr = [0x65, 0x88, 0x84];
+        Assert.Equal(6, HevcBitstream.AfterLeadingAud([0, 0, 0, 1, .. avcAud, 0, 0, 0, 1, .. avcIdr], hevc: false));
+        Assert.Equal(0, HevcBitstream.AfterLeadingAud([0, 0, 0, 1, .. avcIdr], hevc: false));
+        Assert.Equal(0, HevcBitstream.AfterLeadingAud([0, 0, 0, 1, .. aud, 0, 0, 0, 1, .. idr], hevc: false));
+        Assert.Equal(0, HevcBitstream.AfterLeadingAud([0, 0, 0, 1, .. avcAud, 0, 0, 0, 1, .. avcIdr], hevc: true));
+    }
+
+    [Fact]
     public void ToAnnexB_rejects_truncated_nal()
     {
         byte[] input = [0, 0, 0, 9, 0x26, 0x01];

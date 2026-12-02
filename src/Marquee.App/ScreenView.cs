@@ -11,8 +11,9 @@ namespace Marquee.App;
 /// and its dim, the buffering line (or the opening line, in its place and look), the subtitle line's lift, the notice line,
 /// the bottom bar and its times (whole before an item opens: 0:00, no fill, "--:--"), and the cursor.
 /// It also feeds the model the pointer moves and the pointer over the bar. The views are created here in their z-order: the
-/// dim directly above the picture, then the buffering line and the subtitle line (z 0, in that order), the notice line (10),
-/// the bar (20), the card (30) and the first-run card (50, M5, with its own dim); the panel (100) is added after.
+/// dim directly above the picture, then the buffering line, the subtitle line and the picture subtitles (z 0, in that order),
+/// the notice line (10), the bar (20), the card (30) and the first-run card (50, M5, with its own dim); the panel (100) is
+/// added after.
 /// <para>
 /// The first-run card shows when the model says so (<see cref="ScreenState.SetupCard"/>: open, and no error card). While it
 /// shows, the Finished or Paused card is not drawn (it shares its corner), and the buffering line and the notice line move
@@ -25,9 +26,9 @@ namespace Marquee.App;
 /// a click on it is never lost to a rebuild.
 /// </para>
 /// <para>
-/// Not live (<c>--overlay-check</c>): only the subtitle overlay is made, for the check's own phases. The model is still fed and
-/// <see cref="ErrorShown"/> still raised, but nothing else is drawn and the cursor is left alone, so the DV check sees exactly
-/// one overlay kind at a time. UI thread only, apart from the model's events.
+/// Not live (<c>--overlay-check</c>): only the subtitle overlays are made (the line for the check's own phases; the picture
+/// overlay is never wired there). The model is still fed and <see cref="ErrorShown"/> still raised, but nothing else is
+/// drawn and the cursor is left alone, so the DV check sees exactly one overlay kind at a time. UI thread only, apart from the model's events.
 /// </para>
 /// <para>
 /// M7: while the stats panel shows at the top-right, the window passes its left edge less the gap
@@ -106,6 +107,7 @@ sealed class ScreenView
             root.Children.Add(_bufferingLine);
         }
         Subtitles = new SubtitleOverlay(root, queue); // above the buffering line (same z-index, added later)
+        Pictures = new PictureOverlay(root); // the picture subtitles: the subtitle line's layer, never both showing
         // Made in every mode, so the window can wire it; drawn only when live (never shown in a check mode).
         FirstRun = new FirstRunCard(root);
         FirstRun.SizeChanged += () =>
@@ -146,6 +148,29 @@ sealed class ScreenView
 
     /// <summary>The subtitle line (made here for its z-order; the window wires it to the cue router or the overlay check).</summary>
     public SubtitleOverlay Subtitles { get; }
+
+    /// <summary>
+    /// The picture subtitles (made here, right after the subtitle line, for its z-order; the window wires it to the cue router,
+    /// never in the overlay check).
+    /// </summary>
+    public PictureOverlay Pictures { get; }
+
+    /// <summary>The bar as last drawn (live only; false before the first render and when not live). UI thread.</summary>
+    public bool BarShown => _barShown;
+
+    /// <summary>
+    /// The bar was just shown or hidden (<see cref="BarShown"/> changed; live only, UI thread): the window re-places the
+    /// picture subtitles above it or back down, as the subtitle line's lift follows it. Nothing else moves them here.
+    /// </summary>
+    public event Action? BarShownChanged;
+
+#if DEBUG
+    /// <summary>
+    /// Debug builds only: every tick of the bar's times (250 ms, live only; UI thread), shown or not, for the window's
+    /// <c>MARQUEE_DEV_PICTURES</c> script.
+    /// </summary>
+    public event Action? DevTick;
+#endif
 
     public event Action? PanelButtonClicked;
     public event Action? FullscreenButtonClicked;
@@ -211,6 +236,7 @@ sealed class ScreenView
         _model.Changed -= QueueRender;
         _tick.Stop();
         Subtitles.Close();
+        Pictures.Close();
     }
 
     void OnPointerMoved(object sender, PointerRoutedEventArgs e)
@@ -270,6 +296,8 @@ sealed class ScreenView
         Subtitles.SetBottomOffset(state.BarVisible ? BottomBar.ControlsHeight : 0);
         // The tick keeps running (the flyout's timeline): it updates the bar's times only while the bar shows.
         _barShown = state.BarVisible;
+        // The picture subtitles follow the bar as the line does: the window re-places them for the bar just drawn.
+        if (state.BarVisible != previous?.BarVisible) BarShownChanged?.Invoke();
         if (state.BarVisible && previous is not { BarVisible: true }) UpdateTimes();
 
         // The notice is not a card: with the first-run card up it shows below it (and below the buffering line there).
@@ -407,6 +435,9 @@ sealed class ScreenView
         if (_closed) return;
         if (_barShown) UpdateTimes();
         if (++_ticks % TimelineTicks == 0) TimelineTick?.Invoke();
+#if DEBUG
+        DevTick?.Invoke();
+#endif
     }
 
     /// <summary>The bar's times and line, from the window's position (a pending seek's target) and duration.</summary>

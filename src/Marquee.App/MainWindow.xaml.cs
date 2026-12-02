@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Marquee.Core;
 using Marquee.Core.AppData;
@@ -10,6 +11,7 @@ using Marquee.Core.Playback;
 using Marquee.Core.Resume;
 using Marquee.Core.Screen;
 using Marquee.Core.Stats;
+using Marquee.Core.Subtitles;
 using Marquee.Core.Tracks;
 using Microsoft.Graphics.Display;
 using Microsoft.UI.Windowing;
@@ -62,6 +64,8 @@ public sealed partial class MainWindow : Window
     readonly VolumeKeys _volume;
     PlaybackEnvironment? _env;
     readonly SubtitleOverlay _subtitleOverlay;
+    // The stream of the picture subtitle drawn now, for its "cleared" line; null while none is drawn (UI thread).
+    int? _pictureStream;
     readonly TrackPanel _panel;
     // Set (on the UI thread) the first time playback is Playing: audio picks are taken only from then on.
     bool _playedOnce;
@@ -111,6 +115,7 @@ public sealed partial class MainWindow : Window
     int _userSeeks;
     // M6 (design "Opening a file"): the item's last open failed in a way a Retry can't help (a file that can't be opened,
     // a dropped or picked playlist with nothing to play), so its error card has Close only. A replacement clears it (UI thread).
+    // FailedBeforeOpenLine also sets it from a Media Foundation thread (MediaFailed): written and read there with Volatile.
     bool _noRetry;
     // M6, Up next (design "Up next"): the next episode in the current local file's folder, found off the open path at the
     // item's first open (UI thread; null while unknown, for a stream, or when none is clearly next). The scan's token: a
@@ -155,6 +160,9 @@ public sealed partial class MainWindow : Window
 #if DEBUG
     // MARQUEE_DEV_STATS: Copy debug info runs once, at the first MediaOpened (UI thread).
     bool _devCopyPending;
+    // MARQUEE_DEV_PICTURES: the script's next step and the item it runs on (UI thread).
+    DevPicturesStep _devPictures;
+    MediaPipeline? _devPicturesPipeline;
 #endif
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
@@ -163,7 +171,7 @@ public sealed partial class MainWindow : Window
         _ui = DispatcherQueue;
         _services = services;
         _launch = launch;
-        if (launch is { IsCheckMode: false, Source: not null }) _resume = NewTracker();
+        if (launch is { Source: not null } && !NoResume(launch)) _resume = NewTracker();
         _display = display;
         _hdr = hdr;
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -184,9 +192,9 @@ public sealed partial class MainWindow : Window
         // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
         // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
-            () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !_noRetry);
+            () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !Volatile.Read(ref _noRetry));
         _subtitleOverlay = _view.Subtitles;
-        _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowError);
+        _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowPlaybackError);
         _panel = new TrackPanel(Root);
         _panel.Picked += OnPanelPicked;
         _stats = new StatsPanel(Root);
@@ -208,12 +216,9 @@ public sealed partial class MainWindow : Window
         _view.WatchAgainClicked += () => WatchAgain("the card's button");
         _view.PlayNextClicked += () => PlayNext("the card's button");
         _view.RetryClicked += () => Retry("the card's button");
-        _view.ScrubCommitted += target =>
-        {
-            if (!PlaybackReady) return;
-            UserSeek(); // ends the Home window and any late jump
-            SeekTo(target, "scrub");
-        };
+        _view.ScrubCommitted += target => ScrubTo(target, "scrub");
+        // The picture subtitles follow the bar as the subtitle line does (never the stats panel).
+        _view.BarShownChanged += () => PlacePicture(forTheBar: true);
         _view.CloseClicked += () =>
         {
             AppLog.Info("card: Close");
@@ -280,7 +285,17 @@ public sealed partial class MainWindow : Window
         if (_launch?.Source is not null) RefreshMediaControls();
 #if DEBUG
         DevStatsAtLaunch(launch);
+        DevPicturesAtLaunch(launch);
+        DevScriptAtLaunch(launch);
 #endif
+    }
+
+    /// <summary>A scrub on the bar's line (a click, or a drag's release), UI thread: ignored before an item has opened.</summary>
+    void ScrubTo(TimeSpan target, string why)
+    {
+        if (!PlaybackReady) return;
+        UserSeek(); // ends the Home window and any late jump
+        SeekTo(target, why);
     }
 
     /// <summary>
@@ -411,6 +426,7 @@ public sealed partial class MainWindow : Window
             _noRetry = false;
             _playedOnce = false;
             _subtitleOverlay.Show(null);
+            HidePicture();
             _carry = null;
             _ = _retryPoint.Take(); // a new epoch: a capture the old pipeline still makes is ignored
             _retryPoint.StartLanded(); // the new item starts from its own start, not the old failure's
@@ -436,7 +452,7 @@ public sealed partial class MainWindow : Window
             var opened = _firstOpened;
             _firstOpened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Interlocked.Exchange(ref _openedOnce, 0);
-            _resume = args.IsCheckMode ? null : NewTracker();
+            _resume = NoResume(args) ? null : NewTracker();
             opened.TrySetResult(); // a late-identity worker still waiting for the old item wakes and finds it replaced
             _launch = args;
             Title = "Marquee";
@@ -510,6 +526,16 @@ public sealed partial class MainWindow : Window
         ShowError(error ?? ErrorMessages.CantOpenFile);
         return null;
     }
+
+    /// <summary>
+    /// No resume for this launch (no tracker: nothing read, nothing saved): a check mode, or, in a Debug build, a dev script
+    /// run, which must not touch the owner's resume data.
+    /// </summary>
+    static bool NoResume(LaunchArgs launch) => launch.IsCheckMode
+#if DEBUG
+        || DevScriptSet
+#endif
+        ;
 
     /// <summary>A new tracker for the current item: its playback reads the bar's times only while it is the window's.</summary>
     ResumeTracker NewTracker()
@@ -1330,6 +1356,12 @@ public sealed partial class MainWindow : Window
     {
         if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
+        SkipPress(delta);
+    }
+
+    /// <summary>One ← / → press once the key is the player's (the Debug dev script presses here too).</summary>
+    void SkipPress(TimeSpan delta)
+    {
         if (_panel.IsOpen) return; // the panel swallows ← / →
         if (_closed || _pipeline is not { Source.Mss.CanSeek: true }) return;
         UserSeek(); // ends the Home window and any late jump
@@ -1360,25 +1392,31 @@ public sealed partial class MainWindow : Window
     /// <item>A Retry's start is no longer pending (<see cref="RetryPoint.StartLanded"/>).</item>
     /// <item>The current subtitle cues are cleared on the UI thread, so no stale line stays on screen; Media Foundation
     /// re-enters the cues active at the new start. The clear is queued here, synchronously: the source raises SeekLanded
-    /// before it completes the seek's deferral, so the clear is queued before Media Foundation can resume and re-enter a cue.</item>
+    /// before it completes the seek's deferral, so the clear is queued before Media Foundation can resume and re-enter a cue.
+    /// The same step arms the router's skip when the landing is past <paramref name="readTo"/> (the read position: a picture
+    /// event read before it may have its clear in the unread gap, see <see cref="CueRouter"/>), with that same ordering.</item>
     /// <item>The queued skip or scrub, if any and not the <paramref name="target"/> that just landed, is set on the UI thread.
     /// During an audio switch the coalescer ignores the landing (it is the switch's), and a queued one waits for
     /// <see cref="OnAudioSwitched"/>. When nothing follows, a queued <c>A</c> press goes now, and an open panel's audio rows
     /// are enabled again (<see cref="AfterSeekIdle"/>).</item>
     /// </list>
     /// </summary>
-    void OnSeekLanded(MediaPipeline pipeline, TimeSpan target, TimeSpan actual)
+    void OnSeekLanded(MediaPipeline pipeline, TimeSpan target, TimeSpan actual, TimeSpan? readTo)
     {
         Interlocked.Increment(ref _seeksLanded); // the stats panel's "seeks": every landed seek of the item
         _retryPoint.StartLanded(); // the player's position shows where playback is again (a Retry's start seek, say)
         ResumeLanded(); // a resumed open's start (or the scrub that moved it) is where playback is: saves may begin
+        // The picture store's eviction measures from here (thread-safe), before the router forgets the cues on the UI thread.
+        pipeline.Source.Pictures.SetPlayhead(actual);
         _ui.TryEnqueue(() =>
         {
             if (!IsCurrent(pipeline)) return;
             var router = pipeline.Router;
             bool showing = router.Text is not null;
-            router.ClearCurrent();
-            AppLog.Info($"subtitles: current cues cleared, the seek landed at {Fmt(actual)}{(showing ? " (a line was showing)" : "")}");
+            router.ClearCurrent(actual, readTo); // with the skip of a landing past the read position, in this one step
+            bool past = readTo is { } read && actual > read;
+            AppLog.Info($"subtitles: current cues cleared, the seek landed at {Fmt(actual)}" +
+                $"{(showing ? " (a line was showing)" : "")}{(past ? $", past the read position {Fmt(readTo!.Value)}" : "")}");
             UpdateMediaTimeline(); // the flyout's position after a seek
         });
         // A queued target equal to the landed one (a retargeted seek that landed before OnRetargeted) is not set again.
@@ -1798,6 +1836,71 @@ public sealed partial class MainWindow : Window
         RenderStats();
         OnMenuInvoked(MenuAction.CopyDebugInfo, null);
     }
+
+    /// <summary>
+    /// Debug builds only: <c>MARQUEE_DEV_PICTURES=1</c> in the environment (read once, here) runs a short script on the first
+    /// item for an agent's unattended picture-subtitle check (the planner's ruling; no flag). It is driven by the bar's 250 ms
+    /// tick reading the shown position (a pending seek's target), never by timers of its own:
+    /// the bar held up from 2.5 s to 4.5 s, one seek back to 0.5 s after the 5 s clear, then on that second pass one seek
+    /// forward to 3.2 s at 1.5 s, and one S press at 3.5 s. The seeks take the bar's scrub path and the press the S key's.
+    /// Each step logs <c>dev pictures: &lt;step&gt;</c>. Never in a check mode; it stops if the item changes.
+    /// </summary>
+    void DevPicturesAtLaunch(LaunchArgs? launch)
+    {
+        if (launch is { IsCheckMode: true } || Environment.GetEnvironmentVariable("MARQUEE_DEV_PICTURES") != "1") return;
+        _devPictures = DevPicturesStep.HoldBar;
+        _view.DevTick += DevPicturesTick;
+    }
+
+    void DevPicturesTick()
+    {
+        if (_closed || _devPictures == DevPicturesStep.Done) return;
+        var pipeline = _pipeline;
+        if (pipeline is null && _devPicturesPipeline is null) return; // the first item isn't open yet
+        _devPicturesPipeline ??= pipeline;
+        // Once it has its item, no pipeline (a replace's gap) is an item change too: a held bar is released at once.
+        if (!ReferenceEquals(pipeline, _devPicturesPipeline))
+        {
+            if (_devPictures == DevPicturesStep.ReleaseBar) _screen.SetPointerOverBar(false);
+            _devPictures = DevPicturesStep.Done;
+            AppLog.Info("dev pictures: stopped, the item changed");
+            return;
+        }
+        if (ShownTimes() is not { Position: var at }) return;
+        double s = at.TotalSeconds;
+        // A step advances even when its ScrubTo or S press is a no-op: the next one never waits for it.
+        switch (_devPictures)
+        {
+            case DevPicturesStep.HoldBar when s >= 2.5:
+                AppLog.Info("dev pictures: bar held");
+                _screen.SetPointerOverBar(true);
+                _devPictures = DevPicturesStep.ReleaseBar;
+                break;
+            case DevPicturesStep.ReleaseBar when s >= 4.5:
+                AppLog.Info("dev pictures: bar released");
+                _screen.SetPointerOverBar(false);
+                _devPictures = DevPicturesStep.SeekBack;
+                break;
+            case DevPicturesStep.SeekBack when s >= 5.5:
+                AppLog.Info("dev pictures: seek back to 0.5 s");
+                _devPictures = DevPicturesStep.SeekForward;
+                ScrubTo(TimeSpan.FromSeconds(0.5), "scrub");
+                break;
+            // The second pass: the position is the seek's target (0.5 s) at once, so a seek that never happened never matches.
+            case DevPicturesStep.SeekForward when s is >= 1.5 and < 3.2:
+                AppLog.Info("dev pictures: seek forward to 3.2 s");
+                _devPictures = DevPicturesStep.PressS;
+                ScrubTo(TimeSpan.FromSeconds(3.2), "scrub");
+                break;
+            case DevPicturesStep.PressS when s is >= 3.5 and < 5:
+                AppLog.Info("dev pictures: S");
+                _devPictures = DevPicturesStep.Done;
+                NextSubtitleKey();
+                break;
+        }
+    }
+
+    enum DevPicturesStep { Off, HoldBar, ReleaseBar, SeekBack, SeekForward, PressS, Done }
 #endif
 
     // ---- Track keys A, S, C (design "Track keys"). No-ops before the source opens, after teardown, and in the overlay check
@@ -1850,8 +1953,11 @@ public sealed partial class MainWindow : Window
     {
         if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
-        SubtitleKey("S", (tracks, sel) => TrackCycle.NextSubtitle(tracks, sel.Subtitle));
+        NextSubtitleKey();
     }
+
+    /// <summary>S: the next subtitle track, then Off, then wraps.</summary>
+    void NextSubtitleKey() => SubtitleKey("S", (tracks, sel) => TrackCycle.NextSubtitle(tracks, sel.Subtitle));
 
     void OnCaptionsKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
@@ -2020,13 +2126,18 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// A seek's start request failed (no landing will come): ← / → start afresh instead of waiting out the timeout, and a
-    /// queued <c>A</c> press goes now.
+    /// queued <c>A</c> press goes now. The router's skip of an earlier landing past the read position is disarmed: this seek
+    /// moved away from that landing, but has none of its own to judge.
     /// </summary>
-    void OnSeekFailed(TimeSpan requested)
+    void OnSeekFailed(MediaPipeline pipeline, TimeSpan requested)
     {
         ResumeLanded(); // no landing will come: the tracker would otherwise never hear of Playing
         _skips.Release($"the start request for {Fmt(requested)} failed");
-        _ui.TryEnqueue(AfterSeekIdle);
+        _ui.TryEnqueue(() =>
+        {
+            if (IsCurrent(pipeline)) pipeline.Router.DisarmSkip();
+            AfterSeekIdle();
+        });
     }
 
     static string Fmt(TimeSpan t) => t.ToString(@"hh\:mm\:ss\.f");
@@ -2072,11 +2183,20 @@ public sealed partial class MainWindow : Window
     /// Places the monitor-sized player in the window. Full screen: the identity. In a window: the picture inside the player
     /// (letterboxed there by Stretch=Uniform) is scaled uniformly and centred to fit the window, where Stretch=Uniform on a
     /// window-sized player would have put it; the player's own letterbox may reach past the window's edges. The overlays lay
-    /// out against the window, never against the player. UI thread.
+    /// out against the window, never against the player. Then the picture subtitles are re-placed for the window as it is
+    /// now (<see cref="PlacePicture"/>): this runs on a resize, full screen, another monitor or scale, and the video's natural
+    /// size arriving or changing. UI thread.
     /// </summary>
     void PlaceVideo()
     {
         if (_closed) return;
+        FitVideo();
+        PlacePicture(forTheBar: false);
+    }
+
+    /// <summary>The player's transform for <see cref="PlaceVideo"/>; nothing while the window or the player has no size.</summary>
+    void FitVideo()
+    {
         double mw = Player.Width, mh = Player.Height, ww = VideoHost.ActualWidth, wh = VideoHost.ActualHeight;
         if (!(mw > 0 && mh > 0 && ww > 0 && wh > 0)) return;
         if (AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen)
@@ -2353,6 +2473,7 @@ public sealed partial class MainWindow : Window
             _screen.OpenStarted();
             _playedOnce = false;
             _subtitleOverlay.Show(null);
+            HidePicture();
             // 3. The new pipeline, from the start.
             await OpenAsync(launch, ticket, start, _carry);
         }
@@ -2664,7 +2785,14 @@ public sealed partial class MainWindow : Window
                 }
                 AppLog.Info($"title: file name from {TitleChain.Describe(step)}");
                 // All of it here, off the UI thread: the cache's file is read before the lookup's first await.
+#if DEBUG
+                // A dev script run never touches the owner's Cinemeta cache (nor the network): the cleaned file name.
+                var found = DevScriptSet
+                    ? new IdentifiedTitle(TitleInfo.FromRelease(ReleaseName.Parse(name)), FromCinemeta: false)
+                    : await TitleIdentifier.ResolveAsync(name, _services.Cinemeta, token).ConfigureAwait(false);
+#else
                 var found = await TitleIdentifier.ResolveAsync(name, _services.Cinemeta, token).ConfigureAwait(false);
+#endif
                 if (found is null || token.IsCancellationRequested) return;
                 AppLog.Info(found.FromCinemeta ? "title: cinemeta match" : "title: no confident match (the cleaned file name)");
                 if (string.IsNullOrWhiteSpace(found.Info.Title)) return;
@@ -2724,13 +2852,13 @@ public sealed partial class MainWindow : Window
                 // Raised under the source's starvation lock on a Media Foundation thread: no file I/O here.
                 LogLater($"starvation: {(s ? "on" : "off")}");
             },
-            SeekLanded: (target, actual) =>
+            SeekLanded: (target, actual, readTo) =>
             {
-                if (Current()) OnSeekLanded(pipeline, target, actual);
+                if (Current()) OnSeekLanded(pipeline, target, actual, readTo);
             },
             SeekFailed: requested =>
             {
-                if (Current()) OnSeekFailed(requested);
+                if (Current()) OnSeekFailed(pipeline, requested);
             },
             AudioSwitched: track =>
             {
@@ -2766,16 +2894,141 @@ public sealed partial class MainWindow : Window
             // The overlay check ties a DV dropout to exactly one overlay kind: real subtitles stay off for the whole run.
             // The overlay is never wired to the router, so a later Show (the panel) can't draw them either.
             pipeline.Router.Show(null);
-            AppLog.Info($"subtitles: text tracks={pipeline.Tracks.Subtitles.Count} image tracks={pipeline.Tracks.ImageSubtitleCount} " +
+            AppLog.Info($"subtitles: subtitle tracks={pipeline.Tracks.Subtitles.Count} unsupported subtitle streams={pipeline.Tracks.UnsupportedSubtitleCount} " +
                 $"off (overlay check; the pick would be {selection.Subtitle?.Label ?? "off"})");
         }
         else
         {
             pipeline.ShowSubtitlesWith(_subtitleOverlay.Show);
+            pipeline.ShowPicturesWith(shown => ShowPicture(pipeline, shown), id => OnPictureImagesArrived(pipeline, id));
             pipeline.Router.Show(selection.Subtitle?.StreamIndex);
-            AppLog.Info($"subtitles: text tracks={pipeline.Tracks.Subtitles.Count} image tracks={pipeline.Tracks.ImageSubtitleCount} " +
+            AppLog.Info($"subtitles: subtitle tracks={pipeline.Tracks.Subtitles.Count} unsupported subtitle streams={pipeline.Tracks.UnsupportedSubtitleCount} " +
                 $"initial={selection.Subtitle?.Label ?? "off"} (audio {source.SelectedAudio?.Label ?? "none"})");
         }
+        AppLog.Info($"subtitles: picture tracks={pipeline.Tracks.Subtitles.Count(t => t.IsPicture)}");
+    }
+
+    /// <summary>
+    /// The router's picture changed (UI thread): its event's images from the pipeline's store, drawn by the picture overlay in
+    /// the window's current <see cref="PictureFrame"/>, or nothing for null (a clear, an exit, a seek, another track). An
+    /// event whose images are not in the store (dropped by its cap, or not back yet) draws nothing.
+    /// </summary>
+    void ShowPicture(MediaPipeline pipeline, ShownPicture? shown)
+    {
+        if (!IsCurrent(pipeline)) return;
+        var overlay = _view.Pictures;
+        if (shown is not { } s)
+        {
+            overlay.Show(0, null, null);
+            NotePictureHidden();
+            return;
+        }
+        if (!pipeline.Source.Pictures.TryGet(s.PictureId, out var picture))
+        {
+            overlay.Show(0, null, null);
+            AppLog.Detail($"picture: event {s.PictureId} stream {s.StreamIndex} has no images in the store");
+            NotePictureHidden();
+            return;
+        }
+        var frame = CurrentPictureFrame();
+        overlay.Show(s.PictureId, picture, frame);
+        _pictureStream = s.StreamIndex;
+        if (!AppLog.Detailed) return;
+        if (frame is null)
+        {
+            // Drawn by PlacePicture once the window and the video have a size (its re-placed line).
+            AppLog.Detail($"picture: held event {s.PictureId} stream {s.StreamIndex} (no video size yet)");
+            return;
+        }
+        // The cue timeline's start: an event that began before the origin entered at 0.
+        var start = picture.Start < TimeSpan.Zero ? TimeSpan.Zero : picture.Start;
+        AppLog.Detail(string.Create(CultureInfo.InvariantCulture,
+            $"picture: shown event {s.PictureId} stream {s.StreamIndex} at {start.TotalSeconds:0.###} s: ") +
+            DescribePlaced(overlay.Placed, frame.Value));
+    }
+
+    /// <summary>
+    /// Re-places the picture the overlay holds for the window as it is now (UI thread): the window's size, full screen, the
+    /// monitor, the video's size and the bar just drawn. A held event (no video size before) is drawn here. Logs a detail
+    /// line when the images moved (so a resize's many size changes write one line per new place), and on every bar change
+    /// (<paramref name="forTheBar"/>), moved or not.
+    /// </summary>
+    void PlacePicture(bool forTheBar)
+    {
+        if (_closed) return;
+        var overlay = _view.Pictures;
+        if (overlay.Id is not { } id) return;
+        var before = overlay.Placed;
+        var frame = CurrentPictureFrame();
+        overlay.Place(frame);
+        if (frame is not { } f || overlay.Placed.Count == 0) return;
+        bool moved = !overlay.Placed.SequenceEqual(before);
+        if (!moved && !forTheBar) return;
+        AppLog.Detail($"picture: re-placed event {id}{(forTheBar ? $" for the bar ({(_view.BarShown ? "shown" : "hidden")}" +
+            $"{(moved ? "" : ", unmoved")})" : "")}: {DescribePlaced(overlay.Placed, f)}");
+    }
+
+    /// <summary>
+    /// The images' late arrival in the store (UI thread, the pipeline still current): the router's picture is this event and
+    /// the overlay doesn't hold it (its images were not in the store when its cue entered), so it is drawn now.
+    /// </summary>
+    void OnPictureImagesArrived(MediaPipeline pipeline, long id)
+    {
+        if (!IsCurrent(pipeline) || pipeline.Router.Picture is not { } shown || shown.PictureId != id) return;
+        if (_view.Pictures.IsShowing(id)) return;
+        ShowPicture(pipeline, shown);
+        if (_view.Pictures.IsShowing(id)) AppLog.Detail($"picture: images arrived for event {id}, drawn late");
+    }
+
+    /// <summary>For the log: the placed host rectangles (DIPs, <c>0.##</c>), the host's size and the bar's lift height.</summary>
+    static string DescribePlaced(IReadOnlyList<PixelRect> placed, PictureFrame frame)
+    {
+        var rects = string.Join("; ", placed.Select(r => string.Create(CultureInfo.InvariantCulture,
+            $"{r.X:0.##},{r.Y:0.##},{r.Width:0.##},{r.Height:0.##}")));
+        return string.Create(CultureInfo.InvariantCulture,
+            $"{placed.Count} image(s) [{rects}] in host {frame.HostWidth:0.##}x{frame.HostHeight:0.##}, bar {frame.BarHeight:0.##}");
+    }
+
+    /// <summary>Logs the clear of the picture that was drawn, if one was (UI thread).</summary>
+    void NotePictureHidden()
+    {
+        if (_pictureStream is not { } stream) return;
+        _pictureStream = null;
+        AppLog.Detail($"picture: cleared (stream {stream})");
+    }
+
+    /// <summary>Hides the picture subtitle for a new item or a Retry (the old router can no longer clear it). UI thread.</summary>
+    void HidePicture()
+    {
+        _view.Pictures.Show(0, null, null);
+        _pictureStream = null;
+    }
+
+    /// <summary>
+    /// Where picture subtitles go now (UI thread): the window (<c>VideoHost</c>), the picture fitted in it from the natural
+    /// video size (as <see cref="PlaceVideo"/> fits it), the video's coded size, and the bar's controls height while the bar
+    /// shows (else 0). Null while the window, the video or the current item has no size.
+    /// </summary>
+    PictureFrame? CurrentPictureFrame()
+    {
+        if (_pipeline?.Source.Video is not { } video) return null;
+        double hostWidth = VideoHost.ActualWidth, hostHeight = VideoHost.ActualHeight;
+        double naturalWidth, naturalHeight;
+        try
+        {
+            var session = _player.PlaybackSession;
+            naturalWidth = session.NaturalVideoWidth;
+            naturalHeight = session.NaturalVideoHeight;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"picture placement: reading the video size failed: {ex.Message}");
+            return null;
+        }
+        if (PicturePlacement.PictureRect(hostWidth, hostHeight, naturalWidth, naturalHeight) is not { } picture) return null;
+        // The bar as the view last drew it, so the pictures lift with the bar on screen (as the subtitle line does).
+        return new PictureFrame(picture, hostWidth, hostHeight, video.Width, video.Height,
+            _view.BarShown ? BottomBar.ControlsHeight : 0);
     }
 
     /// <summary>
@@ -2970,7 +3223,7 @@ public sealed partial class MainWindow : Window
             AppLog.Error($"MediaFailed error={e.Error} hr=0x{e.ExtendedErrorCode?.HResult:X8} msg={e.ErrorMessage}");
             // The raw HRESULT text stays in the log. The model shows this after a second, unless a clean source error (which
             // usually follows within moments) replaces it first.
-            _screen.OnPlayerError("Playback failed");
+            _screen.OnPlayerError(FailedBeforeOpenLine($"MediaFailed hr=0x{e.ExtendedErrorCode?.HResult:X8}") ?? "Playback failed");
         };
         _player.MediaEnded += (_, _) =>
         {
@@ -3040,6 +3293,28 @@ public sealed partial class MainWindow : Window
 
     /// <summary>A failure's friendly line goes to the screen model (the error card; the view also puts it in the title).</summary>
     void ShowError(string message) => _screen.OnSourceError(message);
+
+    /// <summary>
+    /// A playback failure's line (the source's or Media Foundation's). A local item that fails before its first
+    /// <c>MediaOpened</c> never opened, so a Retry can't make it play: it reads <see cref="ErrorMessages.CantOpenFile"/> with no
+    /// Retry (planner ruling). After the item opened, the failure keeps its own line and Retry.
+    /// </summary>
+    void ShowPlaybackError(string message) => ShowError(FailedBeforeOpenLine($"source failed: {message}") ?? message);
+
+    /// <summary>
+    /// For a failure now: <see cref="ErrorMessages.CantOpenFile"/> (and no Retry from here on) when the current item is a local
+    /// file that has not yet had its <c>MediaOpened</c>; otherwise null. Logs the reason once per failure. Called on the UI
+    /// thread (a source failure) and on a Media Foundation thread (MediaFailed), so <c>_noRetry</c> is read and written with
+    /// <see cref="Volatile"/> here.
+    /// </summary>
+    string? FailedBeforeOpenLine(string reason)
+    {
+        if (_launch?.Source is not { } source || !LocalSource.IsLocal(source) || Volatile.Read(ref _openedOnce) != 0) return null;
+        if (!Volatile.Read(ref _noRetry))
+            AppLog.Info($"open: the file isn't playable media (failed before it opened): {reason}");
+        Volatile.Write(ref _noRetry, true);
+        return ErrorMessages.CantOpenFile;
+    }
 
     void OnClosed(object sender, WindowEventArgs args)
     {

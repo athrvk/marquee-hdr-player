@@ -42,8 +42,15 @@ public static class SidecarReader
     internal static IReadOnlyList<SubtitleCue> Read(byte[] content, int streamIndex, System.Text.Encoding fallback, Action<string>? log) =>
         ReadContent(content, streamIndex, fallback, log, null);
 
+    /// <summary>A test seam: packets are decoded by <paramref name="decode"/> instead of FFmpeg's decoder.</summary>
+    internal static IReadOnlyList<SubtitleCue> Read(
+        byte[] content, int streamIndex, Func<DemuxPacket, IEnumerable<(TimeSpan Start, TimeSpan? Duration, string Text)>> decode,
+        Action<string>? log) =>
+        ReadContent(content, streamIndex, SubtitleEncoding.SystemFallback, log, null, decode);
+
     private static IReadOnlyList<SubtitleCue> ReadContent(
-        byte[] content, int streamIndex, System.Text.Encoding fallback, Action<string>? log, string? name)
+        byte[] content, int streamIndex, System.Text.Encoding fallback, Action<string>? log, string? name,
+        Func<DemuxPacket, IEnumerable<(TimeSpan Start, TimeSpan? Duration, string Text)>>? decodeOverride = null)
     {
         var what = name is null ? "" : $": {name}";
         try
@@ -74,13 +81,22 @@ public static class SidecarReader
                 demuxer.SetActiveStreams(new HashSet<int> { stream.Index });
 
                 using var decoder = new SubtitleDecoder(stream);
+                var decode = decodeOverride ?? decoder.Decode;
                 var cues = new List<SubtitleCue>();
+                var skipped = 0;
                 while (demuxer.TryReadPacket(out var packet))
                 {
                     if (packet.StreamIndex != stream.Index) continue;
-                    foreach (var (start, duration, text) in decoder.Decode(packet))
-                        cues.Add(SubtitleCue.FromDecoded(streamIndex, start, duration, text));
+                    try
+                    {
+                        // Materialised inside the try: a lazy decode throws while it is enumerated. A packet adds all or none.
+                        var decoded = decode(packet).ToList();
+                        foreach (var (start, duration, text) in decoded)
+                            cues.Add(SubtitleCue.FromDecoded(streamIndex, start, duration, text));
+                    }
+                    catch (InvalidDataException) { skipped++; }
                 }
+                if (skipped > 0) log?.Invoke($"Subtitle file: skipped {skipped} bad packet(s){what}");
                 return cues.OrderBy(c => c.Start).ToList(); // stable: cues at the same time keep the file's order
             }
         }

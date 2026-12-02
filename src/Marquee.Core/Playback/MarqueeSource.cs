@@ -19,10 +19,16 @@ namespace Marquee.Core.Playback;
 /// <para>
 /// It plays the first video stream and one audio track: at open the best by <see cref="TrackRanking.RankAudio"/> among
 /// the playable ones (M3). Every playable audio track has its own descriptor (the one selected at open first), but the
-/// pump has one audio lane, the selected track's. Every text subtitle track is read too, through a pump sink lane (no queue,
-/// no back-pressure), and comes out as <see cref="SubtitleCueReady"/>; every other stream is turned off in the demuxer. A
-/// source failure is logged and ends every stream, so playback ends (null samples) rather than hanging. A bad packet is
-/// logged and skipped.
+/// pump has one audio lane, the selected track's. Every other stream is turned off in the demuxer. A source failure is logged
+/// and ends every stream, so playback ends (null samples) rather than hanging. A bad packet is logged and skipped.
+/// </para>
+/// <para>
+/// Subtitles: every listed subtitle track is read, whichever one the app shows, each through a pump sink lane (no queue, no
+/// back-pressure) whose packets its decoder turns into cues on the pump thread, raised as <see cref="SubtitleCueReady"/>. A
+/// text track (M3) gives text cues. A picture track (M8: PGS, VobSub) gives picture cues, which carry no pixels: each names
+/// its event by id, and the event's images go into <see cref="Pictures"/> under that id before the cue is raised (a clear is
+/// a cue with no images and no store entry). Each cue is raised once per playback; one read again after a seek back is
+/// dropped, but a picture event read again still refills the store under its first id (the cap may have dropped it).
 /// </para>
 /// <para>
 /// Switching audio (M3 recipe (b), docs/design/m3-audio-switch-spike.md): the app sets <c>AudioTracks.SelectedIndex</c> and Media
@@ -64,7 +70,7 @@ public sealed class MarqueeSource : IDisposable
     private Action<bool>? _starvationChanged;
     private readonly object _starveGate = new();
     private int _waiting; // requests waiting on the pump; guarded by _starveGate
-    private Action<TimeSpan, TimeSpan>? _seekLanded;
+    private Action<TimeSpan, TimeSpan, TimeSpan?>? _seekLanded;
     private Action<TimeSpan>? _seekFailed;
     private int _started;
     private int _videoSamplesServed;
@@ -145,12 +151,22 @@ public sealed class MarqueeSource : IDisposable
     private Action<AudioTrack>? _audioSwitched;
     private Action<ReportedStart>? _seekReported;
 
-    // Text subtitles (M3): one decoder per text track, created at Open, then used (and freed) by the pump thread only.
+    // Subtitles: one decoder per listed track (text since M3, picture since M8), created at Open, then used (and freed) by the
+    // pump thread only.
     private readonly IReadOnlyList<SubtitleDecoder> _subtitleDecoders;
+    private readonly IReadOnlyList<PictureSubtitleDecoder> _pictureDecoders;
 
-    // Serialises raising, replaying and subscribing to SubtitleCueReady; guards the two below and the handler.
+    /// <summary>
+    /// What a cue is raised once per: its track, its start (the 0-based timeline, before any clamp) and its text for a text cue;
+    /// for a picture cue no text, and whether it is a clear.
+    /// </summary>
+    private readonly record struct CueKey(int Stream, TimeSpan Start, string? Text, bool Clear);
+
+    // Serialises raising, replaying and subscribing to SubtitleCueReady; guards the three below and the handler. The keys map
+    // to the picture id (0 for a text cue). The history holds cues only, never pixels.
     private readonly object _cueGate = new();
-    private readonly HashSet<(int Stream, TimeSpan Start, string Text)> _cueKeys = [];
+    private readonly Dictionary<CueKey, long> _cueKeys = [];
+    private long _nextPictureId;
     private readonly List<SubtitleCue> _cueHistory = [];
     private Action<SubtitleCue>? _subtitleCueReady;
     private Action<DecodedCue>? _subtitleCueDecoded;
@@ -164,11 +180,13 @@ public sealed class MarqueeSource : IDisposable
 
     private MarqueeSource(
         IByteSource source, MediaDemuxer demuxer, StreamInfo? video, VideoPlan? plan, TrackCatalog tracks,
-        IReadOnlyList<AudioOption> audio, IReadOnlyList<SubtitleDecoder> subtitles, IReadOnlyList<string> openNotes,
-        long overflowLimitBytes, long overflowCeilingBytes)
+        IReadOnlyList<AudioOption> audio, IReadOnlyList<SubtitleDecoder> subtitles, IReadOnlyList<PictureSubtitleDecoder> pictures,
+        IReadOnlyList<string> openNotes, long overflowLimitBytes, long overflowCeilingBytes, long pictureStoreCapBytes)
     {
         _source = source;
         _subtitleDecoders = subtitles;
+        _pictureDecoders = pictures;
+        Pictures = new ImageStore(pictureStoreCapBytes, RaiseLog); // before the pump starts: its sinks fill it
         if (source is ISourceHealth health)
         {
             _health = health;
@@ -226,10 +244,12 @@ public sealed class MarqueeSource : IDisposable
             _audioLaneKey = entries[0].Lane.Index;
             lanes.Add(entries[0].Lane);
         }
-        // Every text subtitle track is read, whichever one is shown: each is a sink lane (no queue, no back-pressure, never
-        // starving), its packets decoded on the pump thread into cues.
+        // Every subtitle track is read, whichever one is shown: each is a sink lane (no queue, no back-pressure, never starving),
+        // its packets decoded on the pump thread into cues, with the generation the pump checked them in.
         foreach (var decoder in subtitles)
-            lanes.Add(new PumpStream(decoder.StreamIndex, 0, _ => []) { Sink = p => OnSubtitlePacket(decoder, p) });
+            lanes.Add(PumpStream.ForSink(decoder.StreamIndex, (p, generation) => OnSubtitlePacket(decoder, p, generation)));
+        foreach (var decoder in pictures)
+            lanes.Add(PumpStream.ForSink(decoder.StreamIndex, (p, generation) => OnPictureSubtitlePacket(decoder, p, generation)));
 
         demuxer.SetActiveStreams(lanes.Select(l => l.Index).ToHashSet());
 
@@ -258,6 +278,7 @@ public sealed class MarqueeSource : IDisposable
             {
                 foreach (var entry in _audioEntries) entry.Option.Pcm?.Dispose();
                 foreach (var decoder in _subtitleDecoders) decoder.Dispose();
+                foreach (var decoder in _pictureDecoders) decoder.Dispose();
                 demuxer.Dispose();
             },
             onEnded: RaiseEnded,
@@ -268,6 +289,7 @@ public sealed class MarqueeSource : IDisposable
                     _indexReady = true; // the index (if this seek had to read it) is loaded: a retarget may interrupt now
                     _pumpAudio?.Option.Pcm?.Flush(); // the track the lane plays now (after a swap, the new one)
                     foreach (var decoder in _subtitleDecoders) decoder.Flush();
+                    foreach (var decoder in _pictureDecoders) decoder.Flush();
                     videoDts?.Reset();
                     _pumpAudio?.Dts.Reset();
                 }
@@ -281,7 +303,8 @@ public sealed class MarqueeSource : IDisposable
                 _pumpAudio = entry;
                 var active = new HashSet<int> { lane.Index };
                 if (video is not null) active.Add(video.Index);
-                foreach (var decoder in _subtitleDecoders) active.Add(decoder.StreamIndex); // the text subtitles stay on
+                foreach (var decoder in _subtitleDecoders) active.Add(decoder.StreamIndex); // the subtitles stay on
+                foreach (var decoder in _pictureDecoders) active.Add(decoder.StreamIndex);
                 demuxer.SetActiveStreams(active);
             });
         _pump.Start();
@@ -345,10 +368,20 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>
     /// The file's tracks, with only the playable audio: tracks Windows takes compressed, or whose PCM decoder opened at
     /// <see cref="Open"/>. A source that can't seek lists only the selected track (switching needs a seek). In stream
-    /// order. The text subtitle tracks are the catalog's whose decoder opened (all of them, normally); image tracks are only
-    /// counted.
+    /// order. The subtitle tracks, text and picture (PGS, VobSub), are the catalog's whose decoder opened (all of them,
+    /// normally); any other subtitle format is only counted (<see cref="TrackCatalog.UnsupportedSubtitleCount"/>).
     /// </summary>
     public TrackCatalog Tracks { get; }
+
+    /// <summary>
+    /// The picture subtitle events' images, by the id their picture cues carry (<see cref="SubtitleCue.PictureId"/>): filled on
+    /// the pump thread as picture tracks are read (an event before its cue is raised; refilled when one is read again), read
+    /// by the app under the store's own lock. Size-capped (<see cref="ImageStore.CapBytes"/>), so an event's images may be
+    /// gone (or not back yet) when its cue enters. <see cref="ImageStore.ImagesArrived"/> is raised on the pump thread, from
+    /// the put: its handlers must be quick, must not throw (an exception is logged and swallowed; the other handlers still
+    /// get the event), and must hand the id to the UI thread rather than touch the UI.
+    /// </summary>
+    public ImageStore Pictures { get; }
 
     /// <summary>The container's own title tag, trimmed; null when absent or blank. Set at <see cref="Open(IByteSource, PlaybackEnvironment)"/>, never changes.</summary>
     public string? ContainerTitle { get; }
@@ -418,10 +451,14 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>
     /// Raised once per real seek (never for the initial start or a resume), right after the actual start was reported to
     /// Media Foundation, with the requested target (clamped to [0, Duration - 1 s]; after a <see cref="TryRetargetSeek"/>,
-    /// the retargeted one) and the actual start, both on Media Foundation's 0-based timeline. Raised on a background
-    /// thread; handlers must be quick, and exceptions they throw are swallowed.
+    /// the retargeted one), the actual start and the read position, all on Media Foundation's 0-based timeline (the cues'
+    /// timeline: the streams' timestamps minus <see cref="StartPosition"/>, clamped at 0). The read position (M8) is the
+    /// latest timestamp of a subtitle packet the subtitle decoders got before the seek, in the generation it left, or null
+    /// when they got none there (also for a file without subtitle tracks); see <see cref="PacketPump"/>'s class notes. A
+    /// landing past it may have left a picture event's clear unread. Raised on a background thread; handlers must be quick,
+    /// and exceptions they throw are swallowed.
     /// </summary>
-    public event Action<TimeSpan, TimeSpan>? SeekLanded
+    public event Action<TimeSpan, TimeSpan, TimeSpan?>? SeekLanded
     {
         add { lock (_logGate) _seekLanded += value; }
         remove { lock (_logGate) _seekLanded -= value; }
@@ -466,10 +503,19 @@ public sealed class MarqueeSource : IDisposable
     }
 
     /// <summary>
-    /// A text subtitle cue (M3), from any text subtitle track of <see cref="Tracks"/> (all of them are read, whichever one the
-    /// app shows): plain text, its start on Media Foundation's 0-based timeline, and its duration (one that came without a
-    /// duration gets <see cref="SubtitleCue.MaxOpenDuration"/>; the next cue on its track replaces it on screen). Each
-    /// (track, start, text) is raised once per playback: the cues read again after a seek back are dropped.
+    /// A subtitle cue from any subtitle track of <see cref="Tracks"/> (all of them are read, whichever one the app shows), its
+    /// start on Media Foundation's 0-based timeline:
+    /// <list type="bullet">
+    /// <item>a text cue (M3): plain text and its duration (one that came without a duration gets
+    /// <see cref="SubtitleCue.MaxOpenDuration"/>; the next cue on its track replaces it on screen);</item>
+    /// <item>a picture cue (M8, <see cref="SubtitleCue.IsPicture"/>): no text and no pixels, just the id of its event in
+    /// <see cref="Pictures"/> (put there before the cue is raised), or a clear (<see cref="SubtitleCue.IsClear"/>: nothing to
+    /// show, no store entry). One that came without a duration (PGS) gets <see cref="SubtitleCue.MaxOpenPictureDuration"/>.
+    /// An event that ended before the 0-based origin is never raised; one that began before it is raised from 0
+    /// (<see cref="SubtitleCue.ClampToOrigin"/>), with its id.</item>
+    /// </list>
+    /// Each cue is raised once per playback, by (track, start, text) for a text cue and (track, start, clear or not) for a picture
+    /// cue: the cues read again after a seek back are dropped (a picture event's images still go back into the store).
     /// <para>
     /// Raised on the pump thread as the demuxer reads ahead, so cues arrive before they are due. The pump starts reading at
     /// <see cref="Open"/>, before anyone can subscribe, so the cues raised so far are replayed, in order, to each new subscriber
@@ -496,12 +542,17 @@ public sealed class MarqueeSource : IDisposable
     }
 
     /// <summary>
-    /// A cue as decoded (for the test seam), before de-duplication: the pump generation it was read in and whether it was
-    /// dropped as already raised.
+    /// A cue as decoded (for the test seam), before de-duplication: the pump generation its packet was read in (the one the pump
+    /// checked it in, D4) and whether it was dropped as already raised. A picture duplicate carries the id first given to its
+    /// event.
     /// </summary>
     internal readonly record struct DecodedCue(SubtitleCue Cue, int Generation, bool Duplicate);
 
-    /// <summary>Test seam: called on the pump thread for each cue decoded, right after it was raised (or dropped as a duplicate).</summary>
+    /// <summary>
+    /// Test seam: called on the pump thread for each cue decoded, right after it was raised (or dropped as a duplicate); for a
+    /// picture cue, after its event was put in (or refilled into) <see cref="Pictures"/>. Not called for a picture event that
+    /// ended before the 0-based origin.
+    /// </summary>
     internal Action<DecodedCue>? SubtitleCueDecoded
     {
         get => Volatile.Read(ref _subtitleCueDecoded);
@@ -618,13 +669,15 @@ public sealed class MarqueeSource : IDisposable
 
     /// <summary>
     /// <see cref="Open(IByteSource, PlaybackEnvironment, int?)"/> with the PCM decoder factory and the pump's overflow budget
-    /// and ceiling replaceable, for tests (a small clip needs a small budget to reproduce what 64 MB does to a large one).
+    /// and ceiling replaceable, for tests (a small clip needs a small budget to reproduce what 64 MB does to a large one), and
+    /// the picture store's cap (<see cref="Pictures"/>).
     /// </summary>
     internal static MarqueeSource Open(
         IByteSource source, PlaybackEnvironment env, Func<StreamInfo, PcmDecoder> createPcmDecoder,
         long overflowLimitBytes = PacketPump.DefaultOverflowLimitBytes,
         long overflowCeilingBytes = PacketPump.DefaultOverflowCeilingBytes,
-        int? preferredAudioStream = null)
+        int? preferredAudioStream = null,
+        long pictureStoreCapBytes = ImageStore.DefaultCapBytes)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(env);
@@ -633,6 +686,7 @@ public sealed class MarqueeSource : IDisposable
         MediaDemuxer? demuxer = null;
         var decoders = new List<PcmDecoder>();
         var subtitleDecoders = new List<SubtitleDecoder>();
+        var pictureDecoders = new List<PictureSubtitleDecoder>();
         try
         {
             demuxer = MediaDemuxer.Open(source);
@@ -640,7 +694,7 @@ public sealed class MarqueeSource : IDisposable
             var video = streams.FirstOrDefault(s => s.Kind == StreamKind.Video && !s.IsAttachedPicture);
             var catalog = TrackCatalog.From(streams, env.DolbyDecoderPresent);
             if (video is null && catalog.Audio.Count == 0)
-                throw new UnsupportedMediaException("The file has no video or audio stream.");
+                throw new UnsupportedMediaException(UnsupportedMediaException.NoStreamsMessage);
 
             var plan = video is null ? null : VideoFormatBuilder.Build(video, env.DolbyVisionInstalled);
 
@@ -649,6 +703,7 @@ public sealed class MarqueeSource : IDisposable
             // so it takes only the first playable track.
             bool canSeek = CanSeekWith(source, demuxer);
             var notes = new List<string>();
+            if (plan is { DvCodecString: null } && Hdr10Values.From(video!) is { Any: true } hdr10) notes.Add(hdr10.Note());
             var playable = new List<AudioOption>();
             (StreamInfo Stream, Exception Error)? topFailure = null;
             var ranked = TrackRanking.RankAudio(catalog.Audio, env.PreferredLanguage);
@@ -660,7 +715,10 @@ public sealed class MarqueeSource : IDisposable
             {
                 if (!canSeek && playable.Count > 0) break;
                 var stream = streams.First(s => s.Index == track.StreamIndex);
-                var route = AudioRouter.Decide(stream, env.DolbyDecoderPresent);
+                // AAC is ADTS or raw by its first packet's bytes: read ahead (forward only, before the pump starts; the
+                // demuxer replays what it read). A read failure here fails the open, as one in the demuxer's open does.
+                var firstPacket = stream.CodecName == "aac" ? demuxer.PeekFirstPacket(stream.Index) : null;
+                var route = AudioRouter.Decide(stream, env.DolbyDecoderPresent, firstPacket);
                 if (route is AudioRoute.Compressed compressed)
                 {
                     playable.Add(new AudioOption(track, stream, route, compressed.Properties, null));
@@ -690,14 +748,16 @@ public sealed class MarqueeSource : IDisposable
                 notes.Add("audio routes: " + string.Join(", ", playable.Select(o =>
                     $"stream {o.Stream.Index} ({o.Stream.CodecName}) {(o.Pcm is null ? "compressed" : "PCM")}")));
 
-            // Every text subtitle track gets its decoder now (this thread; the pump thread owns them from then on). A track
-            // whose decoder can't open is left out.
+            // Every listed subtitle track gets its decoder now (this thread; the pump thread owns them from then on): a picture
+            // track's falls back to the video's size for a canvas its stream doesn't give. A track whose decoder can't open is
+            // left out.
             foreach (var track in catalog.Subtitles)
             {
                 var stream = streams.First(s => s.Index == track.StreamIndex);
                 try
                 {
-                    subtitleDecoders.Add(new SubtitleDecoder(stream));
+                    if (track.IsPicture) pictureDecoders.Add(new PictureSubtitleDecoder(stream, video?.Width ?? 0, video?.Height ?? 0));
+                    else subtitleDecoders.Add(new SubtitleDecoder(stream));
                 }
                 catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
                 {
@@ -706,19 +766,22 @@ public sealed class MarqueeSource : IDisposable
             }
 
             var playableIndices = playable.Select(o => o.Stream.Index).ToHashSet();
-            var decodableSubtitles = subtitleDecoders.Select(d => d.StreamIndex).ToHashSet();
+            var decodableSubtitles = subtitleDecoders.Select(d => d.StreamIndex)
+                .Concat(pictureDecoders.Select(d => d.StreamIndex)).ToHashSet();
             var tracks = catalog with
             {
                 Audio = catalog.Audio.Where(a => playableIndices.Contains(a.StreamIndex)).ToList(),
                 Subtitles = catalog.Subtitles.Where(s => decodableSubtitles.Contains(s.StreamIndex)).ToList(),
             };
             return new MarqueeSource(
-                source, demuxer, video, plan, tracks, playable, subtitleDecoders, notes, overflowLimitBytes, overflowCeilingBytes);
+                source, demuxer, video, plan, tracks, playable, subtitleDecoders, pictureDecoders, notes, overflowLimitBytes,
+                overflowCeilingBytes, pictureStoreCapBytes);
         }
         catch
         {
             foreach (var pcm in decoders) pcm.Dispose();
             foreach (var subtitle in subtitleDecoders) subtitle.Dispose();
+            foreach (var picture in pictureDecoders) picture.Dispose();
             demuxer?.Dispose();
             source.Dispose();
             throw;
@@ -775,14 +838,14 @@ public sealed class MarqueeSource : IDisposable
         }
     }
 
-    private void RaiseSeekLanded(TimeSpan target, TimeSpan actual)
+    private void RaiseSeekLanded(TimeSpan target, TimeSpan actual, TimeSpan? readTo)
     {
-        Action<TimeSpan, TimeSpan>? handlers;
+        Action<TimeSpan, TimeSpan, TimeSpan?>? handlers;
         lock (_logGate) handlers = _seekLanded;
         if (handlers is null) return;
-        foreach (Action<TimeSpan, TimeSpan> handler in handlers.GetInvocationList())
+        foreach (Action<TimeSpan, TimeSpan, TimeSpan?> handler in handlers.GetInvocationList())
         {
-            try { handler(target, actual); }
+            try { handler(target, actual, readTo); }
             catch { /* a subscriber must not break the seek */ }
         }
     }
@@ -835,24 +898,81 @@ public sealed class MarqueeSource : IDisposable
     /// A text subtitle track's sink (on the pump thread): decodes the packet and raises its cues, on the 0-based timeline (the
     /// shift samples get). A cue without a duration gets <see cref="SubtitleCue.MaxOpenDuration"/> and is raised at once: held
     /// for the next cue, it could be raised after its start. An exception from the decoder skips the packet (the pump logs it).
+    /// <paramref name="generation"/> is the one the pump checked the packet in (D4).
     /// </summary>
-    private void OnSubtitlePacket(SubtitleDecoder decoder, DemuxPacket packet)
+    private void OnSubtitlePacket(SubtitleDecoder decoder, DemuxPacket packet, int generation)
     {
-        int generation = _pump.Generation; // the pump hands on only packets read in the current generation
         foreach (var (start, duration, text) in decoder.Decode(packet))
         {
-            RaiseCue(SubtitleCue.FromDecoded(decoder.StreamIndex, start - StartPosition, duration, text), generation);
+            var cue = SubtitleCue.FromDecoded(decoder.StreamIndex, start - StartPosition, duration, text);
+            RaiseCue(new CueKey(cue.StreamIndex, cue.Start, cue.Text, Clear: false), _ => cue, generation);
         }
     }
 
-    /// <summary>Raises a cue once per (track, start, text), under the cue gate (see <see cref="SubtitleCueReady"/>).</summary>
-    private void RaiseCue(SubtitleCue cue, int generation)
+    /// <summary>
+    /// A picture subtitle track's sink (on the pump thread): decodes the packet and, per event (or clear), shifts it to the
+    /// 0-based timeline and keys it by (track, start, clear). The first time a key is seen it gets the next picture id; the
+    /// event goes into <see cref="Pictures"/> under its id (a clear only records its start there), then its cue is raised. Seen
+    /// before (read again after a seek back), the event is put again under the same id, refilling what the cap may have
+    /// dropped, and its cue is not raised again. An event that ended before the origin (<see cref="SubtitleCue.ClampToOrigin"/>)
+    /// is keyed, so it is never raised later, but neither stored nor raised; one that began before it is raised from 0. An
+    /// exception from the decoder skips the packet (the pump logs it).
+    /// </summary>
+    private void OnPictureSubtitlePacket(PictureSubtitleDecoder decoder, DemuxPacket packet, int generation)
     {
+        foreach (var decoded in decoder.Decode(packet))
+        {
+            var picture = decoded with { Start = decoded.Start - StartPosition };
+            RaiseCue(new CueKey(picture.StreamIndex, picture.Start, Text: null, picture.IsClear), id =>
+            {
+                var cue = SubtitleCue.ClampToOrigin(
+                    SubtitleCue.FromPicture(picture.StreamIndex, picture.Start, picture.Duration, id, picture.IsClear));
+                if (cue is not null) PutPicture(id, picture);
+                return cue;
+            }, generation);
+        }
+    }
+
+    /// <summary>
+    /// Puts a picture event in the store, unless disposed (as <see cref="RaiseCue"/> raises nothing then). The put raises
+    /// <see cref="ImageStore.ImagesArrived"/> on this thread (the store logs and swallows a handler's exception); anything
+    /// else the put throws is logged and swallowed too, so the event's cue is still raised.
+    /// </summary>
+    private void PutPicture(long id, PictureEvent picture)
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        try
+        {
+            Pictures.Put(id, picture);
+        }
+        catch (Exception ex)
+        {
+            RaiseLog($"putting picture event {id} in the store failed (the store or a handler): " +
+                $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Raises a cue once per <paramref name="key"/> (see <see cref="SubtitleCueReady"/>). The first time the key is seen it is
+    /// recorded with its id (the next picture id for a picture key, whose text is null; 0 for a text key). Then
+    /// <paramref name="make"/> builds the cue for that id, outside the cue gate (a picture's put raises the store's event), or
+    /// returns null for one never to be raised. A new cue is added to the history and handed to the handlers under the gate;
+    /// one seen before is dropped. Both go to the test seam. Pump thread only: it is the only one raising, so nothing comes
+    /// between the key and the delivery.
+    /// </summary>
+    private void RaiseCue(CueKey key, Func<long, SubtitleCue?> make, int generation)
+    {
+        long id;
         bool duplicate;
         lock (_cueGate)
         {
-            duplicate = !_cueKeys.Add((cue.StreamIndex, cue.Start, cue.Text));
-            if (!duplicate)
+            duplicate = _cueKeys.TryGetValue(key, out id);
+            if (!duplicate) _cueKeys.Add(key, id = key.Text is null ? ++_nextPictureId : 0);
+        }
+        if (make(id) is not { } cue) return;
+        if (!duplicate)
+        {
+            lock (_cueGate)
             {
                 _cueHistory.Add(cue);
                 if (_subtitleCueReady is { } handlers && Volatile.Read(ref _disposed) == 0)
@@ -1025,7 +1145,7 @@ public sealed class MarqueeSource : IDisposable
             // Media Foundation asks for no samples while this deferral is open: a seek stuck behind the network is starvation too.
             AdjustWaiting(+1);
             waiting = true;
-            Task<TimeSpan> seek;
+            Task<PumpStart> seek;
             OpenSeek open;
             AudioEntry? switching;
             lock (_serveGate)
@@ -1038,7 +1158,7 @@ public sealed class MarqueeSource : IDisposable
                     Volatile.Write(ref _selection, new AudioSelection(switching.Option.Track, switching.Option.Stream));
                 // From the generation bump on nothing older is served, and the new generation waits for `reported`.
                 _startReportedTask = reported.Task;
-                seek = _pump.SeekAsync(target);
+                seek = _pump.SeekToAsync(target);
                 // Only once the seek is under way: TryRetargetSeek may move it from now until its start is taken.
                 _openSeek = open = new OpenSeek(target, _pump.Generation, switches: switching is not null);
             }
@@ -1138,13 +1258,13 @@ public sealed class MarqueeSource : IDisposable
     /// </summary>
     private async Task ReportStartAsync(
         MediaStreamSourceStartingRequest request, MediaStreamSourceStartingRequestDeferral deferral, OpenSeek open,
-        Task<TimeSpan> seek, TaskCompletionSource reported, AudioTrack? switchedTo)
+        Task<PumpStart> seek, TaskCompletionSource reported, AudioTrack? switchedTo)
     {
         bool landed = false;
         TimeSpan target = default;
         try
         {
-            var actual = await seek.ConfigureAwait(false); // never faults (PacketPump.SeekAsync)
+            var (actual, readTo) = await seek.ConfigureAwait(false); // never faults (PacketPump.SeekToAsync)
             // The task has the start of the seek's latest target: a retarget that came too late found no start waiting.
             (target, int generation) = TakeOpenSeek(open);
             var onTimeline = actual - StartPosition;
@@ -1155,7 +1275,7 @@ public sealed class MarqueeSource : IDisposable
             Volatile.Read(ref _startReported)?.Invoke(actual);
             Volatile.Read(ref _seekReported)?.Invoke(new ReportedStart(actual, generation, switchedTo));
             landed = true;
-            RaiseSeekLanded(target - StartPosition, onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
+            RaiseSeekLanded(target - StartPosition, onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline, OnTimeline(readTo));
         }
         catch (Exception ex)
         {
@@ -1171,6 +1291,10 @@ public sealed class MarqueeSource : IDisposable
             if (switchedTo is not null) RaiseAudioSwitched(switchedTo); // the lane was swapped either way
         }
     }
+
+    /// <summary>A time in the streams' timestamps on Media Foundation's 0-based timeline, clamped at 0 like the cues.</summary>
+    private TimeSpan? OnTimeline(TimeSpan? streamTime) =>
+        streamTime is { } t ? (t - StartPosition < TimeSpan.Zero ? TimeSpan.Zero : t - StartPosition) : null;
 
     /// <summary>
     /// Takes an open seek's target and generation for its report, and closes it to <see cref="TryRetargetSeek"/>. Idempotent.

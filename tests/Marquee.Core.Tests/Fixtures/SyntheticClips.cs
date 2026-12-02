@@ -201,6 +201,28 @@ public static class SyntheticClips
         "-map 0:v -map \"[a0]\" -map 2:s " +
         $"{HevcEncoder} -c:a aac -b:a 128k -c:s copy -metadata:s:s:0 language=eng -t 4"));
 
+    // M8 picture subtitles: two PGS tracks on a 1920x1080 canvas (PgsSup.TrackA and TrackB) over a 320x180 video.
+    // French audio, so the subtitle rule picks track A (stream 2) with no key press. -copyts as PgsOnly: the .sup times stay.
+    private static readonly Lazy<string> PicturePgs = new(() =>
+    {
+        var trackA = SubFile("picture-a.sup");
+        var trackB = SubFile("picture-b.sup");
+        File.WriteAllBytes(trackA, PgsSup.TrackA());
+        File.WriteAllBytes(trackB, PgsSup.TrackB());
+        return Generate("picture-pgs.mkv", _ =>
+            $"-copyts -f lavfi -i testsrc2=size=320x180:rate=24:duration=8 {Sine440} " +
+            $"-copyts -i \"{trackA}\" -copyts -i \"{trackB}\" " +
+            "-map 0:v -map 1:a -map 2:s -map 3:s " +
+            $"{HevcEncoder} -c:a aac -b:a 128k -c:s copy " +
+            "-metadata:s:a:0 language=fre -metadata:s:s:0 language=eng -metadata:s:s:1 language=eng " +
+            "-metadata:s:s:1 \"title=English SDH\" -disposition:s:0 0 -disposition:s:1 0 -t 8");
+    });
+
+    // The same file with its PGS tracks re-encoded as VobSub: -fix_sub_duration ends each event at the next one (and drops
+    // the clears), -canvas_size gives the encoder its size.
+    private static readonly Lazy<string> PictureVobSub = new(() => Generate("picture-vobsub.mkv", _ =>
+        $"-fix_sub_duration -canvas_size 1920x1080 -i \"{PicturePgs.Value}\" -map 0 -c:v copy -c:a copy -c:s dvdsub"));
+
     /// <summary>The resolved ffmpeg executable, or null when none is available.</summary>
     public static string? FfmpegPath => FfmpegPathLazy.Value;
 
@@ -276,6 +298,19 @@ public static class SyntheticClips
 
     /// <summary>HEVC + AAC + one image subtitle track (PGS, <c>hdmv_pgs_subtitle</c>; one cue at 1-2 s), 4 s.</summary>
     public static string PgsOnlyMkv() => PgsOnly.Value;
+
+    /// <summary>
+    /// HEVC 320x180 + AAC fre + two eng PGS tracks on a 1920x1080 canvas, 8 s. Stream indices: video 0, audio 1, subtitles 2
+    /// (A: <see cref="PgsSup.Bottom"/> at 1 s, with <see cref="PgsSup.Top"/> at 3 s, cleared at 5 s) and 3 ("English SDH":
+    /// <see cref="PgsSup.Sdh"/> at 2 s, cleared at 4 s).
+    /// </summary>
+    public static string PicturePgsMkv() => PicturePgs.Value;
+
+    /// <summary>
+    /// <see cref="PicturePgsMkv"/> with both subtitle tracks as VobSub (<c>dvd_subtitle</c>, canvas 1920x1080): events with
+    /// durations (track A 1-3 s and 3-5 s, track B 2-4 s) and no clears. Same stream indices.
+    /// </summary>
+    public static string PictureVobSubMkv() => PictureVobSub.Value;
 
     /// <summary>
     /// Expected cues for subtitle track <paramref name="subtitleOrdinal"/> (0-3) of <see cref="MultiLanguageMkv"/>, at 1-2 s, 3-4 s

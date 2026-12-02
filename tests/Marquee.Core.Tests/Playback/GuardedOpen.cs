@@ -2,6 +2,7 @@ using Marquee.Core.Audio;
 using Marquee.Core.Demux;
 using Marquee.Core.IO;
 using Marquee.Core.Playback;
+using Marquee.Core.Subtitles;
 using Marquee.Core.Tests.IO;
 
 namespace Marquee.Core.Tests.Playback;
@@ -23,9 +24,11 @@ internal static class GuardedOpen
         IByteSource source, PlaybackEnvironment env, Func<StreamInfo, PcmDecoder> createPcmDecoder,
         long overflowLimitBytes = PacketPump.DefaultOverflowLimitBytes,
         long overflowCeilingBytes = PacketPump.DefaultOverflowCeilingBytes,
-        int? preferredAudioStream = null) =>
+        int? preferredAudioStream = null,
+        long pictureStoreCapBytes = ImageStore.DefaultCapBytes) =>
         Run(() => MarqueeSource.Open(
-            source, env, createPcmDecoder, overflowLimitBytes, overflowCeilingBytes, preferredAudioStream: preferredAudioStream));
+            source, env, createPcmDecoder, overflowLimitBytes, overflowCeilingBytes, preferredAudioStream: preferredAudioStream,
+            pictureStoreCapBytes: pictureStoreCapBytes));
 
     private static MarqueeSource Run(Func<MarqueeSource> open)
     {

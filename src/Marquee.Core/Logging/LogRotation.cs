@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace Marquee.Core.Logging;
 
@@ -9,7 +10,10 @@ public static class LogRotation
 
     private static string Prefix(bool dev) => dev ? "marquee-dev" : "marquee";
 
-    /// <summary><c>marquee_yyyyMMdd_HHmmss_&lt;pid&gt;.log</c>, or <c>marquee-dev_…</c> for a dev build. Uses the clock reading as given.</summary>
+    /// <summary>
+    /// <c>marquee_yyyyMMdd_HHmmss_&lt;pid&gt;.log</c>, or <c>marquee-dev_…</c> for a dev build. Uses the clock reading as
+    /// given.
+    /// </summary>
     public static string SessionFileName(DateTimeOffset now, int pid, bool dev) =>
         string.Create(CultureInfo.InvariantCulture, $"{Prefix(dev)}_{now:yyyyMMdd_HHmmss}_{pid}.log");
 
@@ -23,7 +27,9 @@ public static class LogRotation
         try
         {
             if (!Directory.Exists(folder)) return;
-            files = Directory.GetFiles(folder, Prefix(dev) + "_*.log");
+            // Exactly the two name shapes: with the pid, and 0.5.0's without it.
+            var shape = new Regex("^" + Prefix(dev) + @"_\d{8}_\d{6}(_\d+)?\.log$", RegexOptions.CultureInvariant);
+            files = Directory.GetFiles(folder, Prefix(dev) + "_*.log").Where(f => shape.IsMatch(Path.GetFileName(f))).ToArray();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

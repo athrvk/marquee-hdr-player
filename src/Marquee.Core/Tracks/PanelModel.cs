@@ -3,7 +3,7 @@ namespace Marquee.Core.Tracks;
 /// <summary>
 /// One row of the audio and subtitles panel. <see cref="Choice"/> is the <see cref="AudioTrack"/> or
 /// <see cref="SubtitleTrack"/> a pick selects; null on the subtitles' Off row (a pick means Off) and on the disabled
-/// picture-subtitles row.
+/// unsupported-formats row.
 /// </summary>
 public sealed record PanelRow(string Section, string Label, bool Ticked, bool Enabled, object? Choice);
 
@@ -15,13 +15,13 @@ public static class PanelModel
     public const string AudioSection = "AUDIO";
     public const string SubtitlesSection = "SUBTITLES";
     public const string OffLabel = "Off";
-    public const string PictureSubtitlesLabel = "Picture subtitles aren't supported yet";
+    public const string UnsupportedSubtitlesLabel = "Some subtitle formats aren't supported";
 
     /// <summary>
     /// AUDIO rows first, one per track of the catalog (a source that can't seek lists only its selected track), then
-    /// SUBTITLES: Off, one row per text track, and, when there are no text tracks but there are image ones, a disabled
-    /// "Picture subtitles aren't supported yet" row. The tick is on the selection's audio track and on its subtitle track
-    /// (Off when none). A file without audio has no AUDIO section.
+    /// SUBTITLES: Off, one row per subtitle track (text and picture), and, when there are no listed tracks but there
+    /// are unsupported-format ones, a disabled "Some subtitle formats aren't supported" row. The tick is on the
+    /// selection's audio track and on its subtitle track (Off when none). A file without audio has no AUDIO section.
     /// </summary>
     /// <param name="canSwitchAudio">
     /// False while an audio pick can't be acted on (the source can't seek, playback hasn't started yet, or a switch is in
@@ -36,8 +36,8 @@ public static class PanelModel
         rows.Add(new PanelRow(SubtitlesSection, OffLabel, selection.Subtitle is null, true, null));
         foreach (var s in catalog.Subtitles)
             rows.Add(new PanelRow(SubtitlesSection, s.Label, selection.Subtitle?.StreamIndex == s.StreamIndex, true, s));
-        if (catalog.Subtitles.Count == 0 && catalog.ImageSubtitleCount > 0)
-            rows.Add(new PanelRow(SubtitlesSection, PictureSubtitlesLabel, false, false, null));
+        if (catalog.Subtitles.Count == 0 && catalog.UnsupportedSubtitleCount > 0)
+            rows.Add(new PanelRow(SubtitlesSection, UnsupportedSubtitlesLabel, false, false, null));
         return rows;
     }
 

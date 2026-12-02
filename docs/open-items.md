@@ -1,6 +1,6 @@
 # Open items
 
-Known gaps and deferred work, collected from the milestone reviews (M1 to M6). None of them blocked a milestone. Each line is one
+Known gaps and deferred work, collected from the milestone reviews (M1 to M8). None of them blocked a milestone. Each line is one
 item; the code names point into `src/` and `tests/`.
 
 ## M5 follow-ups (launch and identity)
@@ -34,9 +34,6 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 
 ### Engine
 
-- HDR10 static metadata reaches Media Foundation only in-band: the keyframe prefix keeps a prefix SEI from hvcC when it holds only
-  mastering-display (137) and content-light-level (144) messages. Follow-up: also set Media Foundation's mastering-display and
-  content-light-level attributes from FFmpeg's side data.
 - A real forward timestamp discontinuity of more than 10 minutes that persists (a concatenated or broadcast `.ts`) freezes the pump's
   positions until a seek, and track ends then fall to the 256 MiB ceiling path. Fix later with a pump-wide baseline shift.
 - Jumped packets still reach `SeekGate` (which can fix a start without a keyframe), and `Served` follows a bogus sample, so a later failed
@@ -46,15 +43,10 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 
 ### Subtitle files
 
-- Two files with the same language get the same label.
 - A Retry restores a file track by its index only, so it shifts if the folder changes meanwhile.
-- One bad packet empties a file.
-- UTF-16 without a BOM and UTF-32 fail (safely). On a Windows set to a UTF-8 locale (code page 65001) the ANSI fallback is
-  UTF-8, so a legacy Windows-1252 file shows replacement characters.
 
 ### Opening and Play next
 
-- Picking a non-media file through "All files" shows "Playback stopped unexpectedly" with a Retry that can't help.
 - Play next: a scan result that lands after the Finished card is up adds Play next to it. The folder is listed for films too.
 
 ### Media controls
@@ -68,8 +60,6 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
   key. A failed HDR restore plus the early relaunch can leave HDR on until the next launch.
 - The Dolby decoder hint is deferred while another notice shows, and is not checked again after an audio switch.
 - Stall lines are kept at Info only for a pipeline's first stall, and a failed redirect leaves no trace without `--log`.
-- Log rotation counts only the new file names (`marquee_<date>_<time>_<pid>.log`). Logs written by 0.5.0 with `--log`
-  (`marquee_<date>_<time>.log`) are never pruned; count them with the Release kind (seen in the M6 acceptance).
 
 ### Tests
 
@@ -102,20 +92,20 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 
 ### Containers, codecs and tracks
 
-- MPEG-TS: HEVC/H.264 with empty extradata fails at open; H.264 in TS has unit coverage only; the parameter-set prefix lands before the AUD.
+- MPEG-TS: H.264 in TS has unit coverage only.
+- **MPEG-TS seeks land on the keyframe after the target, not before it** (found in the M8 agent runs; there since M1). FFmpeg's
+  `av_seek_frame` with `AVSEEK_FLAG_BACKWARD` on `mpegts` finds a byte position by timestamp, not a keyframe, and the seek gate then
+  reads forward to the next keyframe. With a 10 s GOP a seek to 30 s landed at 33.6 s (H.264) and at 38.8 s (HEVC). A back skip
+  (←) can then land at or after the current position. A fix: for formats without an index, step the seek point back until the
+  first keyframe read is at or before the target (bounded), on the pump thread.
 - AV1 has no av1C sequence header handling and no fixture; unverified.
-- ADTS detection uses the "empty extradata" heuristic; sniff the 0xFFF sync word instead.
 - The format whitelist limits the containers Marquee opens; extend it deliberately.
-- TrueHD Atmos is detected only from the track title; consider "TrueHD and (profile 30 or title)" (unverified with FFmpeg 8).
-- Norwegian language codes don't match each other (`nb`, `no`, `nn`; `nob`, `nor`); add a macrolanguage alias table.
 - When only some tracks in a colliding group have titles, the whole group falls back to `#n` labels (undocumented and untested).
 
 ### Subtitles
 
-- A forward seek into unread territory misses the cue that began before the landing keyframe (up to one line); a short subtitle-only read from before the keyframe would fix it.
-- Picture subtitles (PGS, VobSub) aren't supported yet; they are counted, not listed.
+- A forward seek into unread territory misses the cue that began before the landing keyframe (up to one line); a short subtitle-only read from before the keyframe would fix it. Since M8, after a seek that lands past the read position, a PGS event that starts at or before it is skipped when Media Foundation re-enters it, and one whose end was never read is skipped again when a later seek's landing re-enters it, until a cue in its gap is read, but never when playback reaches it: a missed line until the track's next event instead of a stale one. The read position can be optimistic in MPEG-TS (below), so there a stale line can still appear.
 - Styled ASS (positioning, signs, karaoke) is shown as plain text.
-- `DecodedCue.Generation` can be mislabelled because `OnSubtitlePacket` re-reads the pump generation; pass the generation `Feed` checked into the sink.
 - Cue replay holds the cue lock while it runs, `Dispose` waits for it, and it ignores `_disposed`.
 - After a seek, if Media Foundation re-enters cues out of order, a cue without a duration joins the next cue instead of being replaced (`CueRouter.Enter`).
 - A cue whose exit never arrives stays on screen until newer cues or a seek clear it (no path that loses an exit is known).
@@ -127,15 +117,6 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 - The in-flight landing timeout also ends a fresh switch hold (`SkipCoalescer.Clear` drops the switch).
 - `AudioSwitched` is raised even when the swap never ran (harmless: it ends the hold).
 - `PickAudio` is silent when `CanSwitchAudio` is false.
-
-### Tidy-ups
-
-- `MediaDemuxer.FormatName` and `LoadsIndexOnFirstSeek` could be internal; `AudioOption.Route` is never read.
-- Dead code: `AvioBridge.LastSeekError`, `AppLog.FilePath`, `LaunchArgs.Log`.
-- `VolumeCurve.Volume()` is unclamped (its callers clamp); `ScreenModel._userPaused` stays set until the next opening.
-- `AudioCycle` keeps an inert pending track on a one-track non-seekable source; `TrackCycle.NextSubtitle` has a nested ternary and `TrackCycle.cs` a redundant `using`.
-- `SkipCoalescer` has duplicated `Press` branches; `CueFeed` and the sink lane's dummy capacity want tidying.
-- `ClampToOrigin` belongs with the cue timing; `SubtitleOverlay.Show`'s doc says "any thread".
 
 ## App
 
@@ -209,6 +190,55 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 - The panel's width share is 47 % (raised from 45 % so a 49-character row fits a window about 1027 px wide); a longer value
   still ends in `…`.
 
+## M8 follow-ups (picture subtitles and the sweep)
+
+M8 landed: PGS and VobSub tracks, drawn by Marquee (`docs/design/m8-picture-subtitles-sweep.md`, architecture section 13), and the
+engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
+
+### Picture subtitles
+
+- Picture subtitle **files** next to a video (`.sup`, `.idx` + `.sub`) aren't read; M6's subtitle files stay text-only.
+- DVB and teletext subtitles, and OCR of pictures into text, aren't supported: those tracks are counted and the panel shows the muted
+  "Some subtitle formats aren't supported" row.
+- A "forced only" view of a full track isn't offered: every object of the picked track shows (forced tracks are found by their flags
+  and titles, as in M3).
+- A VobSub event is one merged bitmap, so its sign and its dialogue are lifted, or not, together. It is lifted only when its top is
+  in the lower half of the canvas, so a merged event that starts in the upper half is not lifted and the bar can cover its lower line.
+  Owner check pending.
+- After a seek into the middle of a PGS epoch, a re-read of an event whose images were evicted can come back with only some of its
+  objects.
+- Cue-entered events that arrive late after a seek can move the image store's eviction playhead back. This affects eviction order only.
+- A display set whose rectangles are all unusable gives no event, so a stale image can stay until the next one.
+- An event's duration is the packet's, so when a packet also has a display delay the end overshoots by that delay.
+- The read position behind the stale-line skip after a forward seek is the latest subtitle packet's time. In MPEG-TS a PGS packet can
+  sit in the file behind video with a later time, so the read position can be slightly optimistic, and in rare cases the stale line
+  can still appear.
+- On a seek back into a suspect's gap (a PGS event skipped after a forward seek, its end never read), the event can enter before
+  the cue in the gap is read and added, so it is skipped and the line is missed once.
+- A VobSub event that came open-ended (no duration) with a `start_display_time` above 0 starts after its packet's time, so it can
+  start after the read position and is not skipped after a forward seek past what was read: it can stay stale until the track's
+  next event. Rare: VobSub events normally come with a duration.
+- Placement uses the video's natural size, as `PlaceVideo` does; whether an anamorphic DVD lines up is an owner check.
+- The late-image draw and the held-until-sized path have no run-time check; the code was read, not run.
+- A local item whose decoder fails after `Open` but before its first frame also reads "can't open" with no Retry (`_openedOnce` counts
+  `MediaOpened`). A UNC path counts as local too, so a transient read failure on a network share before `MediaOpened` loses Retry.
+- **PGS fades:** a palette-only update (a fade step) rebuilds every bitmap of the event. A performance item; reusing the drawn
+  elements and changing only the palette would fix it.
+- **Upscaled anamorphic DVD:** an encode that keeps a 720×480 VobSub canvas on 1920×1080 video takes the cropped-encode branch of
+  `PicturePlacement` and is placed too low. An owner check.
+
+### The sweep
+
+- A TS stream whose SPS/PPS change mid-stream: D3's cache keeps the first parameter set.
+- A corrupt range inside the AAC peek at open now fails Open (the peek reads ahead at open to tell ADTS from raw AAC).
+- D3's prefix after the AUD applies to Dolby Vision streams too; a DV stream that played before is an owner check (an exact-bytes
+  DV profile 8.1 keyframe test covers the order: AUD, VPS/SPS/PPS, IDR, RPU).
+
+### Tests
+
+- `SyntheticClips` regenerates the clip cache in every test process, so parallel suite runs in several checkouts need a private
+  `TEMP` each (otherwise the cache races: `UnauthorizedAccessException` on the file move).
+
 ## Docs
 
 - Confirm that the Flaticon free licence's redistribution terms allow the app icon file in a public repository.
@@ -219,4 +249,9 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 
 - The full-screen toggle hitch (under investigation).
 - A stall while paused, never run in M2 because there was no pause key yet.
-- Not yet run: a PGS-only file, a file with 20+ subtitle tracks, `--overlay-check` with the panel open, and a non-seekable source.
+- Not yet run: a file with 20+ subtitle tracks, `--overlay-check` with the panel open, and a non-seekable source.
+- **M8, pending (the SDR checks were run by agents with the scripted driver; see `docs/acceptance/m8.md`).** What needs the owner,
+  because no local file is Dolby Vision or HDR10: picture subtitles over Dolby Vision (the DV logo stays on; brightness); an HDR10
+  (non-DV) file against the monitor's OSD (D2); a Dolby Vision stream that played before (D3's AUD change), and a disc remux whose
+  keyframes carry AUDs. No local file had these, so they are still open: a PGS fade; a VobSub event with top and bottom text in one
+  bitmap while the bar is up; an upscaled anamorphic DVD encode (placement).

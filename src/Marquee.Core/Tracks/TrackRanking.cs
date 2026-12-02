@@ -25,7 +25,8 @@ public static class TrackRanking
 
     /// <summary>
     /// Own-language audio (untagged counts as own): subtitles off, except a forced track in the user's language.
-    /// Otherwise a track in the user's language, regular over SDH, never forced-only; none means off.
+    /// Otherwise a track in the user's language, regular over SDH, never forced-only; none means off. At equal rank
+    /// a text track comes before a picture track.
     /// </summary>
     public static SubtitleTrack? PickSubtitle(AudioTrack? chosenAudio, IReadOnlyList<SubtitleTrack> subs, string userLanguage)
     {
@@ -37,10 +38,10 @@ public static class TrackRanking
             || LanguageTag.Same(chosenAudio.Language, userLanguage);
 
         if (audioIsOwn)
-            return mine.Where(s => s.IsForced).OrderBy(s => s.IsFile ? 1 : 0).ThenByDescending(s => s.IsDefault).ThenBy(s => s.StreamIndex).FirstOrDefault();
+            return mine.Where(s => s.IsForced).OrderBy(s => s.IsFile ? 1 : 0).ThenBy(s => s.IsPicture ? 1 : 0).ThenByDescending(s => s.IsDefault).ThenBy(s => s.StreamIndex).FirstOrDefault();
 
         return mine.Where(s => !s.IsForced)
-            .OrderBy(s => s.IsSdh ? 1 : 0).ThenBy(s => s.IsFile ? 1 : 0).ThenByDescending(s => s.IsDefault).ThenBy(s => s.StreamIndex)
+            .OrderBy(s => s.IsSdh ? 1 : 0).ThenBy(s => s.IsFile ? 1 : 0).ThenBy(s => s.IsPicture ? 1 : 0).ThenByDescending(s => s.IsDefault).ThenBy(s => s.StreamIndex)
             .FirstOrDefault();
     }
 }

@@ -203,6 +203,15 @@ public class StatsModelTests
     }
 
     [Theory]
+    [InlineData("hdmv_pgs_subtitle", "English · PGS · embedded")]
+    [InlineData("dvd_subtitle", "English · VobSub · embedded")]
+    public void Picture_subtitles_row(string codec, string expected)
+    {
+        var sub = new SubtitleTrack(2, "eng", "English", false, false, false, false, false, true);
+        Assert.Equal(expected, Row(Tick(Blank with { Subtitle = sub, SubtitleCodec = codec }), "Subtitles"));
+    }
+
+    [Theory]
     [InlineData("http://127.0.0.1:11470/stream", 0, "Stremio · 0 retries")]
     [InlineData("https://example.test/video.mkv", 2, "Web · 2 retries")]
     [InlineData("http://127.0.0.1:8080/video.mkv", 1, "Web · 1 retry")]

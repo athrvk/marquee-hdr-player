@@ -25,9 +25,6 @@ static class AppLog
 
     enum Level { Info, Warn, Error, Detail }
 
-    /// <summary>The session file, or "" before <see cref="Init"/> (and in a process that never writes one).</summary>
-    public static string FilePath => Volatile.Read(ref _session)?.FilePath ?? "";
-
     /// <summary>Whether <see cref="Detail"/> lines are written (<c>--log</c>). A caller can skip building or queuing one.</summary>
     public static bool Detailed => Volatile.Read(ref _session)?.Detailed ?? false;
 

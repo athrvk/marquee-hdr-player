@@ -27,7 +27,11 @@ public static class AudioRouter
     /// <summary>MF_MT_AAC_PAYLOAD_TYPE: 0 raw AAC, 1 ADTS.</summary>
     internal static readonly Guid AacPayloadTypeAttribute = new("bfbabe79-7434-4d1c-94f0-72a3b9e17188");
 
-    public static AudioRoute Decide(StreamInfo audio, bool dolbyDecoderPresent)
+    /// <summary>
+    /// Where <paramref name="audio"/> goes. <paramref name="firstPacket"/> is the stream's first packet when it was read
+    /// ahead (AAC only, <see cref="MediaDemuxer.PeekFirstPacket"/>): its first bytes tell ADTS from raw AAC.
+    /// </summary>
+    public static AudioRoute Decide(StreamInfo audio, bool dolbyDecoderPresent, byte[]? firstPacket = null)
     {
         switch (audio.CodecName)
         {
@@ -36,7 +40,7 @@ public static class AudioRouter
             case "ac3" when dolbyDecoderPresent:
                 return Compressed(audio, MediaEncodingSubtypes.Ac3, DefaultDolbyBitrate);
             case "aac":
-                return Aac(audio);
+                return Aac(audio, firstPacket);
             case "mp3":
                 return Compressed(audio, MediaEncodingSubtypes.Mp3, DefaultMp3Bitrate);
             default:
@@ -46,26 +50,32 @@ public static class AudioRouter
 
     /// <summary>
     /// Media Foundation's AAC decoder needs the payload type and, for raw AAC (MP4, MKV), the AudioSpecificConfig in
-    /// MF_MT_USER_DATA; without it the stream is silently dropped. No extradata means ADTS (e.g. MPEG-TS), whose
-    /// frames carry their own headers.
+    /// MF_MT_USER_DATA; without it the stream is silently dropped. ADTS (e.g. MPEG-TS) frames carry their own headers, so
+    /// it gets payload type 1 and the bare HEAACWAVEINFO tail. A first packet that starts with the ADTS sync word means
+    /// ADTS, and one that doesn't means raw AAC, whatever the extradata; without a first packet, no extradata means ADTS.
     /// </summary>
-    static AudioRoute.Compressed Aac(StreamInfo a)
+    static AudioRoute.Compressed Aac(StreamInfo a, byte[]? firstPacket)
     {
         var route = Compressed(a, MediaEncodingSubtypes.Aac, DefaultAacBitrate);
-        bool adts = a.ExtraData.Length == 0;
+        bool adts = firstPacket is null ? a.ExtraData.Length == 0 : IsAdts(firstPacket);
         ushort payloadType = adts ? (ushort)1 : (ushort)0;
+        byte[] config = adts ? [] : a.ExtraData;
 
         // HEAACWAVEINFO tail: wPayloadType, wAudioProfileLevelIndication (0xFE = unspecified), wStructType,
         // wReserved1, dwReserved2; all little-endian.
-        var userData = new byte[12 + a.ExtraData.Length];
+        var userData = new byte[12 + config.Length];
         BinaryPrimitives.WriteUInt16LittleEndian(userData, payloadType);
         BinaryPrimitives.WriteUInt16LittleEndian(userData.AsSpan(2), 0xFE);
-        a.ExtraData.CopyTo(userData, 12);
+        config.CopyTo(userData, 12);
 
         route.Properties.Properties[AacPayloadTypeAttribute] = (uint)payloadType;
         route.Properties.Properties[UserDataAttribute] = userData;
         return route;
     }
+
+    /// <summary>True when <paramref name="packet"/> starts with an ADTS header's 12-bit sync word (0xFFF).</summary>
+    internal static bool IsAdts(ReadOnlySpan<byte> packet) =>
+        packet.Length >= 2 && packet[0] == 0xFF && (packet[1] & 0xF0) == 0xF0;
 
     // Same minimal descriptor the DV spike proved: subtype, channels, rate, bitrate and nothing else.
     static AudioRoute.Compressed Compressed(StreamInfo a, string subtype, uint defaultBitrate) =>

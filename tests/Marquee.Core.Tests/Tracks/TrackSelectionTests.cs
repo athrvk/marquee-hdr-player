@@ -85,6 +85,31 @@ public class TrackSelectionTests
     }
 
     [Fact]
+    public void A_text_track_is_picked_before_a_picture_track_of_equal_rank()
+    {
+        const string pgs = "hdmv_pgs_subtitle";
+        var foreign = TrackCatalog.From([Aud(1, "rus"), Sub(2, "eng", pgs), Sub(5, "eng")], false);
+        Assert.Equal(5, new TrackSelection(foreign, "en", foreign.Audio[0]).Subtitle?.StreamIndex);
+
+        var own = TrackCatalog.From([Aud(1, "eng"), Sub(2, "eng", pgs, forced: true), Sub(5, "eng", forced: true)], false);
+        Assert.Equal(5, new TrackSelection(own, "en", own.Audio[0]).Subtitle?.StreamIndex);
+    }
+
+    [Fact]
+    public void A_regular_picture_track_beats_an_sdh_text_track()
+    {
+        var cat = TrackCatalog.From([Aud(1, "rus"), Sub(2, "eng", sdh: true), Sub(3, "eng", "hdmv_pgs_subtitle")], false);
+        Assert.Equal(3, new TrackSelection(cat, "en", cat.Audio[0]).Subtitle?.StreamIndex);
+    }
+
+    [Fact]
+    public void Norwegian_subtitles_match_a_Norwegian_user_in_any_code()
+    {
+        var cat = TrackCatalog.From([Aud(1, "rus"), Sub(2, "nob")], false);
+        Assert.Equal(2, new TrackSelection(cat, "no", cat.Audio[0]).Subtitle?.StreamIndex);
+    }
+
+    [Fact]
     public void Initial_subtitle_comes_from_the_rule()
     {
         var cat = TrackCatalog.From([Aud(1, "rus"), Sub(2, "eng")], false);
