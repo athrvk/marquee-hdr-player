@@ -147,6 +147,7 @@ try {
         if ((Get-Date) -gt $deadline) {
             $timedOut = $true
             Write-Host "dev-run: timed out after $TimeoutSec s, closing the window"
+            [void]$process.CloseMainWindow()
             break
         }
         Start-Sleep -Milliseconds 200

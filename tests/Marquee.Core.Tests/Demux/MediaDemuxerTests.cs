@@ -441,9 +441,11 @@ public class MediaDemuxerTests
         // The failed seek did not count as the seek the demuxer needs.
         Assert.Throws<ReadInterruptedException>(() => demuxer.TryReadPacket(out _));
 
+        // The clip's keyframes are 2 s apart from about 1.4 s, so the seek's probe takes the pass from 2 s (one step back
+        // from 4 s): it starts just before 2 s and reaches the keyframe at about 3.4 s.
         demuxer.Seek(TimeSpan.FromSeconds(4));
         Assert.True(demuxer.TryReadPacket(out var packet));
-        Assert.InRange(packet.Timestamp, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(6));
+        Assert.InRange(packet.Timestamp, TimeSpan.FromSeconds(1.5), TimeSpan.FromSeconds(4));
     }
 
     private static List<(int Stream, TimeSpan Timestamp, int Length)> Keys(IEnumerable<DemuxPacket> packets) =>
@@ -509,10 +511,11 @@ public class MediaDemuxerTests
             var aac = Assert.Single(demuxer.Streams, s => s.CodecName == "aac");
             Assert.NotNull(demuxer.PeekFirstPacket(aac.Index));
 
-            // The first packet is the demuxer's after the seek (near 4 s), not a kept one from the start.
+            // The first packet is the demuxer's after the seek (its probe's pass from 2 s, one step back from 4 s, starts
+            // just before 2 s), not a kept one from the start (about 1.4 s).
             demuxer.Seek(TimeSpan.FromSeconds(4));
             var read = ReadAll(demuxer);
-            Assert.InRange(read[0].Timestamp, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(6));
+            Assert.InRange(read[0].Timestamp, TimeSpan.FromSeconds(1.5), TimeSpan.FromSeconds(4));
             Assert.Equal(Keys(afterMidSeek), Keys(read));
         }
     }

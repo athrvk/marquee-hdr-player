@@ -23,8 +23,6 @@ release pipeline. Left over:
   Foundation's jump to the duration (the resume policy then refuses the point, so the next launch starts from 0), and the
   bar's times can read about 0 after its teardown seek.
 - Installer: the checkbox on the Inno Setup wizard's tasks page sits out of line with its label (owner screenshot).
-- Release workflow: pin the Inno Setup version on the runner (the version check only warns), and move `actions/checkout` and
-  `actions/setup-dotnet` off Node 20.
 - Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
 
 ## M6 follow-ups (local files and hardening)
@@ -93,11 +91,17 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 ### Containers, codecs and tracks
 
 - MPEG-TS: H.264 in TS has unit coverage only.
-- **MPEG-TS seeks land on the keyframe after the target, not before it** (found in the M8 agent runs; there since M1). FFmpeg's
-  `av_seek_frame` with `AVSEEK_FLAG_BACKWARD` on `mpegts` finds a byte position by timestamp, not a keyframe, and the seek gate then
-  reads forward to the next keyframe. With a 10 s GOP a seek to 30 s landed at 33.6 s (H.264) and at 38.8 s (HEVC). A back skip
-  (←) can then land at or after the current position. A fix: for formats without an index, step the seek point back until the
-  first keyframe read is at or before the target (bounded), on the pump thread.
+- MPEG-TS seeks landing on the keyframe after the target (found in the M8 agent runs, there since M1): **resolved in 0.8.1**
+  (`docs/design/fix-0.8.1.md`, F1, with its build notes). `MediaDemuxer.Seek` now probes ahead and steps the seek point back
+  until a pass meets a video keyframe at or before the target, and lands on the last such keyframe. What remains:
+  - Past the probe's bounds (6 passes, so about 62 s back; about 64 MiB read in one pass; data FFmpeg can't parse) the last pass
+    is taken as it is, so a TS whose GOP is longer than that, or whose keyframes are damaged, can still land after the target.
+  - Each retried pass is another FFmpeg seek (a timestamp search) plus a read up to about the target, so a TS seek over the network
+    makes more range requests than before, and each backward pass drops the read-ahead buffer. FFmpeg's seek lands just before
+    the target, so TS seeks often take two passes even with short GOPs. Owner check on real TS streams from the Stremio server
+    pending.
+  - Only `mpegts` probes. The other whitelisted formats that can lack a keyframe index (FLV, Ogg, an AVI without one) keep
+    FFmpeg's landing.
 - AV1 has no av1C sequence header handling and no fixture; unverified.
 - The format whitelist limits the containers Marquee opens; extend it deliberately.
 - When only some tracks in a colliding group have titles, the whole group falls back to `#n` labels (undocumented and untested).

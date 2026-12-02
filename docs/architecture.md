@@ -371,6 +371,12 @@ sequenceDiagram
   the scrub stays queued instead.
 - **Failed seek.** If a seek's demuxer call fails (not an interrupt), the pump logs it and does a resume seek to the old position,
   once. If that resume seek fails too, the pump ends with `SourceFailed` and the error card shows.
+- **MPEG-TS landing probe.** MPEG-TS has no keyframe index: FFmpeg's seek finds a byte position by timestamp, so the first
+  keyframe after it can be past the target. With an active video stream, `MediaDemuxer.Seek` reads ahead while the video decodes
+  at or before the target and lands on the last keyframe at or before it. A pass that meets none drops what it read and seeks
+  again from earlier (2 s, then doubling, down to the media's start; at most 6 passes and about 64 MiB a pass).
+  The accepted pass's packets are replayed first, like the AAC peek's, its video from the landing keyframe. An interrupted probe read behaves like an interrupted seek.
+  Other containers and audio-only TS take FFmpeg's seek alone. Flowchart: `docs/design/fix-0.8.1.md`, F1.
 
 ## 7. Tracks and subtitles
 
