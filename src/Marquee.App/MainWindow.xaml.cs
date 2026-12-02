@@ -171,7 +171,7 @@ public sealed partial class MainWindow : Window
         _ui = DispatcherQueue;
         _services = services;
         _launch = launch;
-        if (launch is { IsCheckMode: false, Source: not null }) _resume = NewTracker();
+        if (launch is { Source: not null } && !NoResume(launch)) _resume = NewTracker();
         _display = display;
         _hdr = hdr;
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -452,7 +452,7 @@ public sealed partial class MainWindow : Window
             var opened = _firstOpened;
             _firstOpened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Interlocked.Exchange(ref _openedOnce, 0);
-            _resume = args.IsCheckMode ? null : NewTracker();
+            _resume = NoResume(args) ? null : NewTracker();
             opened.TrySetResult(); // a late-identity worker still waiting for the old item wakes and finds it replaced
             _launch = args;
             Title = "Marquee";
@@ -526,6 +526,16 @@ public sealed partial class MainWindow : Window
         ShowError(error ?? ErrorMessages.CantOpenFile);
         return null;
     }
+
+    /// <summary>
+    /// No resume for this launch (no tracker: nothing read, nothing saved): a check mode, or, in a Debug build, a dev script
+    /// run, which must not touch the owner's resume data.
+    /// </summary>
+    static bool NoResume(LaunchArgs launch) => launch.IsCheckMode
+#if DEBUG
+        || DevScriptSet
+#endif
+        ;
 
     /// <summary>A new tracker for the current item: its playback reads the bar's times only while it is the window's.</summary>
     ResumeTracker NewTracker()
@@ -2775,7 +2785,14 @@ public sealed partial class MainWindow : Window
                 }
                 AppLog.Info($"title: file name from {TitleChain.Describe(step)}");
                 // All of it here, off the UI thread: the cache's file is read before the lookup's first await.
+#if DEBUG
+                // A dev script run never touches the owner's Cinemeta cache (nor the network): the cleaned file name.
+                var found = DevScriptSet
+                    ? new IdentifiedTitle(TitleInfo.FromRelease(ReleaseName.Parse(name)), FromCinemeta: false)
+                    : await TitleIdentifier.ResolveAsync(name, _services.Cinemeta, token).ConfigureAwait(false);
+#else
                 var found = await TitleIdentifier.ResolveAsync(name, _services.Cinemeta, token).ConfigureAwait(false);
+#endif
                 if (found is null || token.IsCancellationRequested) return;
                 AppLog.Info(found.FromCinemeta ? "title: cinemeta match" : "title: no confident match (the cleaned file name)");
                 if (string.IsNullOrWhiteSpace(found.Info.Title)) return;

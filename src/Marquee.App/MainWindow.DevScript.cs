@@ -23,7 +23,7 @@ namespace Marquee.App;
 /// <para>
 /// It is driven by the bar's 250 ms times tick (<see cref="ScreenView.DevTick"/>) and reads the bar's position (a pending
 /// seek's target), so <c>at</c> steps are deterministic with respect to the position. One step starts per tick at most, so
-/// what a step changed on screen (the bar, a resize) is drawn before the next one reads it. Only <c>wait</c> and the
+/// what a step changed on screen (the bar, a resize) is drawn before the next one reads it. Only <c>wait</c>, the <c>at</c> limit and the
 /// <c>snap</c> timeout use real time. Every step logs <c>dev script: &lt;n&gt; &lt;step text&gt;</c> as it starts, and an
 /// asynchronous one (seek, skip, snap, wait) logs its completion. It stops if the item changes.
 /// </para>
@@ -32,6 +32,15 @@ public sealed partial class MainWindow
 {
     /// <summary>How long a snap waits for the capturer's <c>&lt;name&gt;.done</c> file.</summary>
     static readonly TimeSpan DevSnapTimeout = TimeSpan.FromSeconds(20);
+
+    /// <summary>How long an <c>at</c> step waits, in real time while playing, before the script stops.</summary>
+    static readonly TimeSpan DevAtLimit = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// <c>MARQUEE_DEV_SCRIPT</c> is set (read once). Such a run never touches the owner's app data: no resume tracker (as in a
+    /// check mode: nothing read, nothing saved) and no Cinemeta lookup (so no cache write; the cards show the cleaned file name).
+    /// </summary>
+    static readonly bool DevScriptSet = Environment.GetEnvironmentVariable("MARQUEE_DEV_SCRIPT") is { Length: > 0 };
 
     DevScriptRun? _devScript;
 
@@ -50,12 +59,14 @@ public sealed partial class MainWindow
         public int LandingsBefore;
         public long Deadline;
         public bool SnapPaused, BarHeld, Done;
+        /// <summary>An <c>at</c> step's wait: real time counted while playing, and the tick it was last counted at.</summary>
+        public long AtWaitedMs, AtLastTick;
         public int Number => Index + 1;
     }
 
     void DevScriptAtLaunch(LaunchArgs? launch)
     {
-        if (launch is { IsCheckMode: true } || Environment.GetEnvironmentVariable("MARQUEE_DEV_SCRIPT") is not { Length: > 0 } path)
+        if (launch is { IsCheckMode: true } || !DevScriptSet || Environment.GetEnvironmentVariable("MARQUEE_DEV_SCRIPT") is not { } path)
             return;
         string text;
         try
@@ -79,9 +90,30 @@ public sealed partial class MainWindow
         _view.DevTick += DevScriptTick;
     }
 
+    /// <summary>The tick: one step's progress. The driver never takes the player down: a failure stops the script.</summary>
     void DevScriptTick()
     {
         if (_closed || _devScript is not { Done: false } run) return;
+        try { DevScriptAdvance(run); }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"dev script: {run.Number} failed: {ex.GetType().Name}: {ex.Message}");
+            DevStop(run);
+        }
+    }
+
+    /// <summary>Ends the script; a bar it holds is released.</summary>
+    void DevStop(DevScriptRun run)
+    {
+        run.Done = true;
+        if (!run.BarHeld) return;
+        run.BarHeld = false;
+        try { _screen.SetPointerOverBar(false); }
+        catch (Exception ex) { AppLog.Warn($"dev script: releasing the bar failed: {ex.GetType().Name}: {ex.Message}"); }
+    }
+
+    void DevScriptAdvance(DevScriptRun run)
+    {
         var pipeline = _pipeline;
         if (run.Pipeline is null)
         {
@@ -92,14 +124,13 @@ public sealed partial class MainWindow
         else if (!ReferenceEquals(pipeline, run.Pipeline))
         {
             // A replace's gap (no pipeline) is an item change too.
-            if (run.BarHeld) _screen.SetPointerOverBar(false);
-            run.Done = true;
+            DevStop(run);
             AppLog.Info("dev script: stopped, the item changed");
             return;
         }
         if (run.Index >= run.Steps.Count)
         {
-            run.Done = true;
+            DevStop(run); // a bar the script still holds is let go
             AppLog.Info("dev script: finished");
             return;
         }
@@ -107,7 +138,11 @@ public sealed partial class MainWindow
         bool complete;
         if (!run.Started)
         {
-            if (step.At is { } at && (ShownTimes() is not { Position: var position } || position < at)) return;
+            if (step.At is { } at && (ShownTimes() is not { Position: var position } || position < at))
+            {
+                DevAtWait(run, at);
+                return;
+            }
             run.Started = true;
             AppLog.Info($"dev script: {run.Number} {step.Text}");
             complete = DevStepBegin(run, step);
@@ -117,6 +152,25 @@ public sealed partial class MainWindow
         run.Index++;
         run.Started = false;
         run.Phase = 0;
+        run.AtWaitedMs = run.AtLastTick = 0;
+    }
+
+    /// <summary>
+    /// An <c>at</c> step not reached yet: the script stops when the Finished or Error card shows (the position won't get
+    /// there), or after <see cref="DevAtLimit"/> of real time spent playing (paused time doesn't count).
+    /// </summary>
+    void DevAtWait(DevScriptRun run, TimeSpan at)
+    {
+        var card = _screen.State.Card;
+        long now = Environment.TickCount64;
+        if (card == Card.None && run.AtLastTick != 0) run.AtWaitedMs += now - run.AtLastTick;
+        run.AtLastTick = now;
+        bool ended = card is Card.Finished or Card.Error;
+        if (!ended && run.AtWaitedMs < (long)DevAtLimit.TotalMilliseconds) return;
+        AppLog.Warn(string.Create(CultureInfo.InvariantCulture,
+            $"dev script: {run.Number} at {at.TotalSeconds:0.###} not reached " +
+            $"({(ended ? $"the {card} card shows" : $"{DevAtLimit.TotalSeconds:0} s of playing")}); the script stops"));
+        DevStop(run);
     }
 
     /// <summary>Starts a step; true when it completed at once.</summary>

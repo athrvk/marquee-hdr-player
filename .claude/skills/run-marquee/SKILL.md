@@ -108,7 +108,7 @@ or `hh:mm:ss[.fff]`.
 | Step | Effect | Completes when |
 |---|---|---|
 | `seek <time>` | The bar's scrub path | The seek has landed (logs `dev script: <n> landed, position <s>`) |
-| `skip +10` / `skip -10` | One → / ← press: the sign picks the key, so back is the key's 5 s | The seek has landed |
+| `skip +10` / `skip -10` | One → / ← press (only these two spellings): back is the key's own 5 s | The seek has landed |
 | `play` / `pause` | The play intent (as the media keys: never a second Play) | At once |
 | `audio <stream>` | The panel's pick of that audio track | At once (the switch may still be landing) |
 | `subtitle <stream>` / `subtitle off` | The panel's pick of that subtitle track, or Off | At once |
@@ -122,7 +122,12 @@ or `hh:mm:ss[.fff]`.
 | `quit` | The window's normal close | — |
 
 Each step logs `dev script: <n> <step text>` as it starts. A parse error logs `dev script: line <n>: <reason>` and nothing runs; the
-player keeps playing. A changed item stops the script. The state line has a fixed form:
+player keeps playing. A changed item stops the script, and so does a step that throws (`dev script: <n> failed: …`, a held bar is
+let go). An `at` time not reached after 120 s of playing, or once the Finished or Error card shows, logs
+`dev script: <n> at <time> not reached` and stops the script.
+
+A scripted run never touches the owner's app data: there is no resume (nothing read, nothing saved, as in a check mode) and no
+Cinemeta lookup (the cards show the cleaned file name, and the cache is not written). The state line has a fixed form:
 
 ```
 dev script: state pos=<s.fff> playing=<bool> picture=<none|event <id> stream <s> start <s.fff>> overlay=<none|<id> [x,y,w,h; …]> text=<none|"…"> bar=<bool> fullscreen=<bool> host=<w>x<h> video=<x,y,w,h|none> audio=<idx|none> subtitle=<idx|off>
@@ -156,8 +161,9 @@ quit
 .\.claude\skills\run-marquee\dev-run.ps1 -Exe $exe -Source $clip -Script $script
 ```
 
-A run on the same file can resume where the last one closed (past an `at` time): delete the resume entry or use a fresh copy of
-the clip. Delete the PNGs and logs afterwards; never commit them.
+If the run ends any other way than by the app exiting (the timeout, an error, Ctrl+C), `dev-run.ps1` closes the window; a Marquee
+that still won't exit is reported as `dev-run: WARNING Marquee pid <n> is still running`. Delete the PNGs and logs afterwards; never
+commit them.
 
 ## Single instance, registration and the `--` contract (M5)
 

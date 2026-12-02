@@ -140,22 +140,34 @@ function Invoke-Lines($lines) {
     }
 }
 
-while ($true) {
+try {
+    while ($true) {
+        Invoke-Lines (Read-NewLines)
+        if ($process.HasExited) { break }
+        if ((Get-Date) -gt $deadline) {
+            $timedOut = $true
+            Write-Host "dev-run: timed out after $TimeoutSec s, closing the window"
+            break
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    [void]$process.WaitForExit(15000)
     Invoke-Lines (Read-NewLines)
-    if ($process.HasExited) { break }
-    if ((Get-Date) -gt $deadline) {
-        $timedOut = $true
-        Write-Host "dev-run: timed out after $TimeoutSec s, closing the window"
+    if ($pending) { Invoke-Lines @($pending) }
+}
+finally {
+    # Whatever ended the loop (the timeout, an error, Ctrl+C): never leave a Marquee behind, or the next run refuses to start.
+    if (-not $process.HasExited) {
         [void]$process.CloseMainWindow()
         [void]$process.WaitForExit(15000)
-        break
     }
-    Start-Sleep -Milliseconds 200
+    if (-not $process.HasExited) {
+        Write-Host ''
+        Write-Host "dev-run: WARNING Marquee pid $($process.Id) is still running: close it before the next run" -ForegroundColor Red
+        Write-Host ''
+    }
+    if ($reader) { $reader.Dispose() }
 }
-[void]$process.WaitForExit(15000)
-Invoke-Lines (Read-NewLines)
-if ($pending) { Invoke-Lines @($pending) }
-if ($reader) { $reader.Dispose() }
 
 $logCopy = $null
 if ($log) {

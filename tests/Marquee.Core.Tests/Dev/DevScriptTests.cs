@@ -33,7 +33,20 @@ public class DevScriptTests
     {
         Assert.Equal(new DevStep(1, null, DevStepKind.Skip, "skip +10", Forward: true), One("skip +10"));
         Assert.Equal(new DevStep(1, null, DevStepKind.Skip, "skip -10", Forward: false), One("skip -10"));
-        Assert.False(One("skip -5").Forward);
+    }
+
+    [Theory]
+    [InlineData("skip -5")]
+    [InlineData("skip +5")]
+    [InlineData("skip +10.0")]
+    [InlineData("skip -010")]
+    [InlineData("skip +ten")]
+    [InlineData("skip +")]
+    public void Skip_takes_only_plus_10_or_minus_10(string line)
+    {
+        var error = Fails(line);
+        Assert.Equal(1, error.Line);
+        Assert.Contains("+10 or -10", error.Reason);
     }
 
     [Fact]
@@ -199,7 +212,6 @@ public class DevScriptTests
     [InlineData("seek -3")]
     [InlineData("at x state")]
     [InlineData("wait 1:60")]
-    [InlineData("skip +ten")]
     public void A_bad_time_is_an_error(string line)
     {
         var error = Fails(line);

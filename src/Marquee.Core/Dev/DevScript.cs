@@ -10,7 +10,7 @@ public enum DevStepKind { Seek, Skip, Play, Pause, Audio, Subtitle, Bar, Window,
 /// its kind, its text as written (trimmed; the driver logs it) and its arguments. Only the arguments of its kind are set:
 /// <list type="bullet">
 /// <item><see cref="Time"/>: <c>seek</c>'s target, <c>wait</c>'s length.</item>
-/// <item><see cref="Forward"/>: <c>skip</c>'s direction (the sign; one key press, so the key decides the size).</item>
+/// <item><see cref="Forward"/>: <c>skip</c>'s direction (<c>+10</c> or <c>-10</c>: one key press, so the key decides the size).</item>
 /// <item><see cref="Stream"/>: <c>audio</c>'s and <c>subtitle</c>'s stream index (null for <c>subtitle off</c>).</item>
 /// <item><see cref="On"/>: <c>bar hold</c>, <c>fullscreen on</c>.</item>
 /// <item><see cref="Width"/> x <see cref="Height"/>: <c>window</c>'s size in DIPs.</item>
@@ -31,7 +31,7 @@ public sealed record DevScriptParse(IReadOnlyList<DevStep> Steps, DevScriptError
 /// itself is inert). One step per line; blank lines and lines starting with <c>#</c> are skipped; keywords ignore case. A
 /// step may start with <c>at &lt;time&gt;</c>: it then waits until the playback position is at least that time.
 /// <para>
-/// Steps: <c>seek &lt;time&gt;</c>, <c>skip +N</c> / <c>skip -N</c>, <c>play</c>, <c>pause</c>, <c>audio &lt;stream&gt;</c>,
+/// Steps: <c>seek &lt;time&gt;</c>, <c>skip +10</c> / <c>skip -10</c>, <c>play</c>, <c>pause</c>, <c>audio &lt;stream&gt;</c>,
 /// <c>subtitle &lt;stream&gt;</c> / <c>subtitle off</c>, <c>bar hold</c> / <c>bar release</c>, <c>window &lt;w&gt;x&lt;h&gt;</c>,
 /// <c>fullscreen on</c> / <c>fullscreen off</c>, <c>state</c>, <c>stats</c>, <c>snap &lt;name&gt;</c>, <c>wait &lt;seconds&gt;</c>,
 /// <c>quit</c>.
@@ -100,10 +100,11 @@ public static class DevScript
             }
             case "skip":
             {
-                if (Arity(1, "+N or -N") is { } f) return f;
+                if (Arity(1, "+10 or -10") is { } f) return f;
                 var arg = args[0];
-                if (arg[0] is not ('+' or '-')) return Fail($"bad sign: skip needs +N or -N, not \"{arg}\"");
-                if (arg.Length == 1 || !TryParseTime(arg[1..], out _)) return Fail($"bad time \"{arg}\"");
+                if (arg[0] is not ('+' or '-')) return Fail($"bad sign: skip takes +10 or -10, not \"{arg}\"");
+                // One key press: the sign picks the key (back is the key's own 5 s), so only the one spelling of each.
+                if (arg is not ("+10" or "-10")) return Fail($"bad skip \"{arg}\": skip takes +10 or -10");
                 return Ok(step with { Kind = DevStepKind.Skip, Forward = arg[0] == '+' });
             }
             case "play" or "pause" or "state" or "stats" or "quit":
