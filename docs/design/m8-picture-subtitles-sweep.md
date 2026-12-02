@@ -131,7 +131,7 @@ pump thread                         Media Foundation              UI thread
   `CueRouter` gets picture tracks too, but for them it answers which **event** is on screen, not text lines: of the entered, not
   exited cues, the one with the **latest start** wins *(my call, builder check: Media Foundation can re-enter cues out of order after a
   seek, so entry order could leave an old image up)*; a picture event replaces the previous one, never joins it, and a winning clear
-  shows nothing.
+  shows nothing (see Build notes: equal starts, and a landing past what was read).
 - Picture tracks are added to `ExternalTimedMetadataTracks` with the text tracks, in stream order, before the item is built (the M3
   spike's rule).
 
@@ -173,11 +173,11 @@ pump thread                         Media Foundation              UI thread
 |---|---|---|
 | D1 | TrueHD Atmos is found from the title only | Atmos when the TrueHD stream's profile is FFmpeg's TrueHD Atmos profile (30), or the title says Atmos. Labels and stats follow; objects stay E-AC-3-only |
 | D2 | HDR10 static metadata reaches Media Foundation only in-band | Also set the mastering-display and content-light-level attributes on the video stream's media type from FFmpeg's side data. **Only for streams without Dolby Vision tags**; the DV recipe is untouched. The in-band SEI stays |
-| D3 | MPEG-TS HEVC/H.264 with empty extradata fails at open; the parameter-set prefix lands before the AUD | Take the parameter sets from the first keyframe's in-band NAL units when extradata is empty; put the prefix after the access unit delimiter |
+| D3 | MPEG-TS HEVC/H.264 with empty extradata fails at open; the parameter-set prefix lands before the AUD | Take the parameter sets from the first keyframe's in-band NAL units when extradata is empty; put the prefix after the access unit delimiter (see Build notes) |
 | D4 | `DecodedCue.Generation` can be mislabelled | Pass the generation `Feed` checked into the sink |
 | D5 | Subtitle files: two with the same language share a label; one bad packet empties a file; UTF-16 without a BOM and UTF-32 fail; Windows-1252 files read wrongly on a UTF-8 system locale | Labels get the file's distinguishing part; a bad packet is skipped, not fatal; detect BOM-less UTF-16 and UTF-32 from their zero bytes; fall back to Windows-1252 when the ANSI code page is UTF-8 |
 | D6 | A non-media file picked through "All files" shows "Playback stopped unexpectedly" | It shows "Marquee can't open this file", with Close and no Retry |
-| D7 | ADTS is detected by empty extradata; Norwegian codes don't match | Sniff the 0xFFF sync word; a macrolanguage alias table (`nb`/`nn`/`no`, `nob`/`nno`/`nor`) |
+| D7 | ADTS is detected by empty extradata; Norwegian codes don't match | Sniff the 0xFFF sync word; a macrolanguage alias table (`nb`/`nn`/`no`, `nob`/`nno`/`nor`) (see Build notes) |
 | D8 | Logs written by 0.5.0 (`marquee_<date>_<time>.log`) are never pruned | Rotation counts them too |
 | D9 | Tidy-ups and dead code | The "Tidy-ups" list under Engine (internal members, dead code, the unclamped `VolumeCurve`, `SkipCoalescer` duplicates, doc fixes) |
 

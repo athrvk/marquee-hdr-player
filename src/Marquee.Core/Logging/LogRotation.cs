@@ -10,7 +10,10 @@ public static class LogRotation
 
     private static string Prefix(bool dev) => dev ? "marquee-dev" : "marquee";
 
-    /// <summary><c>marquee_yyyyMMdd_HHmmss_&lt;pid&gt;.log</c>, or <c>marquee-dev_…</c> for a dev build. Uses the clock reading as given.</summary>
+    /// <summary>
+    /// <c>marquee_yyyyMMdd_HHmmss_&lt;pid&gt;.log</c>, or <c>marquee-dev_…</c> for a dev build. Uses the clock reading as
+    /// given.
+    /// </summary>
     public static string SessionFileName(DateTimeOffset now, int pid, bool dev) =>
         string.Create(CultureInfo.InvariantCulture, $"{Prefix(dev)}_{now:yyyyMMdd_HHmmss}_{pid}.log");
 

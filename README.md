@@ -187,10 +187,11 @@ self-contained, and the LGPL FFmpeg 8 DLLs are copied next to it.
 
 ## Status
 
-Milestones 1 to 6 are built: the engine, resilience and seeking, tracks and subtitles, the screen states, launch, identity and
-release (registration, the first-run card, single instance, titles, resume, and the GitHub Actions release build), and local files
-(Open with and drop, subtitle files, Play next, always-on logs and Windows media keys). The first
-public release, [v0.5.0](https://github.com/athrvk/marquee-hdr-player/releases/tag/v0.5.0), is out. Still to come is on the
+Milestones 1 to 8 are built: the engine, resilience and seeking, tracks and subtitles, the screen states, launch, identity and
+release (registration, the first-run card, single instance, titles, resume, and the GitHub Actions release build), local files
+(Open with and drop, subtitle files, Play next, always-on logs and Windows media keys), the right-click menu and stats for nerds,
+and picture subtitles (PGS and VobSub) with an engine sweep. M8 waits for the owner's acceptance run. The first public release,
+[v0.5.0](https://github.com/athrvk/marquee-hdr-player/releases/tag/v0.5.0), is out. Still to come is on the
 [open items](docs/open-items.md) list; the big one is code signing.
 
 ## Documentation

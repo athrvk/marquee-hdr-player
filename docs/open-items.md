@@ -209,13 +209,13 @@ engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
   sit in the file behind video with a later time, so the read position can be slightly optimistic, and in rare cases the stale line
   can still appear.
 - Placement uses the video's natural size, as `PlaceVideo` does; whether an anamorphic DVD lines up is an owner check.
-- `ImageStore.Put` invokes `ImagesArrived` as one delegate: a handler that throws skips the handlers after it for that event (the source
-  catches it, and the App's handler never throws).
 - The late-image draw and the held-until-sized path have no run-time check; the code was read, not run.
 - A local item whose decoder fails after `Open` but before its first frame also reads "can't open" with no Retry (`_openedOnce` counts
-  `MediaOpened`), and `_noRetry` is a plain bool written from a Media Foundation thread.
-- The `MARQUEE_DEV_PICTURES` hook (Debug only) treats a null pipeline as an item change, and its steps advance even when a scrub or `S`
-  does nothing.
+  `MediaOpened`). A UNC path counts as local too, so a transient read failure on a network share before `MediaOpened` loses Retry.
+- **PGS fades:** a palette-only update (a fade step) rebuilds every bitmap of the event. A performance item; reusing the drawn
+  elements and changing only the palette would fix it.
+- **Upscaled anamorphic DVD:** an encode that keeps a 720×480 VobSub canvas on 1920×1080 video takes the cropped-encode branch of
+  `PicturePlacement` and is placed too low. An owner check.
 
 ### The sweep
 
@@ -243,5 +243,6 @@ engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
 - **M8, pending (the owner has not run them; the checks are in the `acceptance-checks` skill, and results go in `docs/acceptance/m8.md`):**
   a PGS-only file over Dolby Vision (placement, colours, brightness, the lift, a switch, a backward seek, resize and full screen); a
   DVD-sourced file with VobSub; an HDR10 (non-DV) file against the monitor's OSD (D2); a TrueHD Atmos file without "Atmos" in its
-  title (D1); a `.ts` that failed before (D3); a Dolby Vision stream that played before (D3's AUD change); a windowed resize; and a
-  VobSub event with top and bottom text while the bar is up.
+  title (D1); a `.ts` that failed before (D3); a Dolby Vision stream that played before (D3's AUD change), and a disc remux whose
+  keyframes carry AUDs; a windowed resize; a VobSub event with top and bottom text while the bar is up; a 10 s forward skip during a
+  PGS line (no stale line); a PGS fade; and an upscaled anamorphic DVD encode (placement).

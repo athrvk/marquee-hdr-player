@@ -868,6 +868,10 @@ flowchart LR
   (Media Foundation can re-enter cues out of order after a seek), and on an equal start the **higher picture id** wins (ids follow
   read order). A picture replaces the previous one, never joins it, and a winning clear shows nothing. A seek's `ClearCurrent`
   blanks the screen; Media Foundation then re-enters the cues active at the landing.
+- **A landing past what was read.** `SeekLanded` carries the read position: the latest subtitle packet time the pump handed to a
+  decoder before the seek. When the landing is past it, a PGS event read before it may have its clear in the unread gap, so the
+  router skips that landing's re-entries of open-ended events that start before it (logged as `picture: skipped event …`): a
+  missed line until the next event, not a stale one. Clears, timed events and text are untouched.
 
 ### The image store
 
@@ -890,7 +894,8 @@ flowchart TD
 
 - **Filled** on the pump thread, **read** on the UI thread, under the store's own lock. There is one store per opened item.
 - **Indexed.** One byte per pixel plus the event's palette. A typical dialogue image is about 150 KB, and the pump reads about half
-  a minute ahead, so the cap holds every track's upcoming events even with 20 picture tracks.
+  a minute ahead, so the cap should hold every track's upcoming events even with 20 picture tracks (an estimate from those sizes,
+  not a measurement).
 - **The playhead and the presented track** come from the App: the playhead on each picture cue entered and each landed seek, the
   presented track from `CueRouter.PresentedChanged`. "Ended" means the event's end (its duration, else the next start on its
   track, at most 60 s) is at or before the playhead. Dropping an event that is **ahead** of the playhead is logged. Under that

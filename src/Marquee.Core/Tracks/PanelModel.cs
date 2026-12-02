@@ -20,8 +20,8 @@ public static class PanelModel
     /// <summary>
     /// AUDIO rows first, one per track of the catalog (a source that can't seek lists only its selected track), then
     /// SUBTITLES: Off, one row per subtitle track (text and picture), and, when there are no listed tracks but there
-    /// are unsupported-format ones, a disabled "Some subtitle formats aren't supported" row. The tick is on the selection's audio track and on its subtitle track
-    /// (Off when none). A file without audio has no AUDIO section.
+    /// are unsupported-format ones, a disabled "Some subtitle formats aren't supported" row. The tick is on the
+    /// selection's audio track and on its subtitle track (Off when none). A file without audio has no AUDIO section.
     /// </summary>
     /// <param name="canSwitchAudio">
     /// False while an audio pick can't be acted on (the source can't seek, playback hasn't started yet, or a switch is in

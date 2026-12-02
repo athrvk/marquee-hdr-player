@@ -53,6 +53,10 @@ they see and hear, and you record the result.
 | DV stream that played before (M8, D3's AUD change) | A DV stream (an MKV or MP4 that played before, and a `.ts` if there is one) | It still shows DV: the logo on the monitor and the stats `Dolby` row, as before M8 |
 | Windowed resize (M8) | With a picture subtitle showing, leave full screen (`F`) and drag the window's edges and corners | The images stay lined up with the video and keep their place on it while resizing |
 | VobSub with top and bottom text (M8) | A VobSub event that has text at the top and at the bottom, with the bar up | Record what happens: a merged bitmap that starts in the upper half is not lifted, so the bar may cover its lower line (an open item, not a fail) |
+| Forward skip during a PGS line (M8) | A real remux with PGS subtitles, `--log`: while a line shows, press → (10 s), a few times, at different lines | No stale line after the landing: the old image goes at once. A missed line until the track's next event is accepted. The log may show `picture: skipped event … after a seek past the read position` |
+| DV with AUDs (M8, D3) | A disc-remux DV file (a Blu-ray remux) whose keyframes carry access unit delimiters | DV logo on, and the stats `Dolby` row, as for the DV stream row |
+| PGS fade (M8), if the file has one | A PGS line that fades in or out | The fade shows; note any stutter (each fade step rebuilds the event's bitmaps, a known performance item) |
+| Upscaled anamorphic DVD (M8) | A DVD encode upscaled to 1920×1080 that keeps its 720×480 VobSub canvas | Record the placement: lined up with the picture, or too low (a known open item, not a fail) |
 | Error without media (M4) | Launch with no source, or with an `.m3u` with nothing playable (no http(s) entry and no local file that exists) | The error card has Close and no Retry |
 
 ### M3 panel and subtitle steps
