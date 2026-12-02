@@ -210,3 +210,36 @@ The picture decoder's FFmpeg plumbing; the image format in the store (BGRA or in
 WinUI element used to draw (`WriteableBitmap`, `SoftwareBitmapSource` or a composition surface); how the picture rectangle is
 computed from the element and the video's display aspect; the D4 read's length; the exact Media Foundation attribute names and units
 for D2.
+
+## Build notes (M8)
+
+Decisions made while building, each checked against the code. Where one differs from the text above, this list wins.
+
+- **Equal-start picture cues on one track: the higher `PictureId` wins** (`CueRouter.Winner`), not the one entered last. Ids follow
+  read order, and Media Foundation's enter order at equal times is unspecified. This covers an event and its clear when both are
+  clamped to 0 (a cue that began before the start of the file): the clear is read later, so it wins and nothing shows.
+- **`PictureOverlay.Show(long id, PictureEvent?, PictureFrame?)`.** The event carries no id, and the frame is null until the window
+  and the video have a size. With no frame the overlay holds the event undrawn; `Place` draws it when a frame arrives.
+  `IsShowing(id)` is true for a held event, which is what the late-image path tests.
+- **D6: a local item that fails before `MediaOpened` shows "Marquee can't open this file", with Close and no Retry** (`MainWindow`'s
+  `FailedBeforeOpenLine`). Files that fail in `MarqueeSource.Open` (text, random bytes, an archive, a PDF stub) take this path
+  already; the App check also covers a failure after `Open` and before the first `MediaOpened`. After `MediaOpened`, a failure keeps
+  its own line and Retry. Streams (http and https) keep Retry throughout.
+- **A VobSub event is one merged bitmap.** The DVD encoder merges an event's rectangles into one bitmap, so a sign at the top and
+  dialogue at the bottom are one image. `PicturePlacement` lifts an image only when its top is in the lower half of the canvas, so a
+  merged bitmap that starts in the upper half is never lifted, and the bar can cover its lower line. Accepted; recorded in
+  `open-items.md` and covered by an owner check.
+- **D3's prefix after a leading AUD applies to every keyframe**, Dolby Vision streams included: an access unit delimiter has to lead
+  its access unit, so the parameter sets go behind it. A DV stream that played before is an owner check. With empty extradata, the
+  parameter sets come from the first keyframe that carries any, and the first set is kept.
+- **D2 sets the four luminance attributes only** (max and min mastering luminance, MaxCLL, MaxFALL), **and only when the stream has no
+  Dolby Vision codec string.** The mastering primaries are not set: Media Foundation's primaries attribute describes the content, not
+  the mastering display. A value that is unknown or 0 is not set. The open note reads `hdr10 metadata: mastering … nits, MaxCLL …,
+  MaxFALL …`.
+- **D7's ADTS check** reads the first AAC packet (a bounded peek at open, 16 MiB at most, replayed so each packet is read once; it
+  works on a source that can't seek) and looks for the 0xFFF sync word. It runs only for AAC streams.
+- **D9 stale items:** `AudioOption.Route`, `LaunchArgs.Log`, `CueFeed` and the unclamped `VolumeCurve` were already fixed or in use
+  and were left alone.
+- **`MARQUEE_DEV_PICTURES=1` is a Debug-only hook**, read once at launch, for runs that can't press keys. It is not a flag and not in
+  a Release build. It runs one script on the first item: the bar held from 2.5 s to 4.5 s, a seek back to 0.5 s, a seek forward to
+  3.2 s, then one `S` press, each step logged as `dev pictures: <step>`.

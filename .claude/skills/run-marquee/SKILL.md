@@ -57,6 +57,9 @@ What to look for in the log:
 | `screen:` | The card, the bar, the cursor and the notice line |
 | `menu: opened (right-click)`, `menu: closed, <why>`, `menu: <action>` | The menu opening, closing and what was picked; `menu: not opened (...)` says why not; `menu: ... ignored` is a pick on a changed item |
 | `stats: shown (<why>)`, `stats: hidden (<why>)`, `stats: the tick failed` | The panel toggled (key, button or menu); a failed tick is logged once. With `--log`, a `stats:` line per second lists the rows |
+| `subtitles: picture tracks=N` | How many of the item's subtitle tracks are picture tracks (PGS, VobSub); written once per item |
+| `picture: shown event …`, `picture: re-placed event …`, `picture: held event …`, `picture: images arrived …`, `picture: cleared (stream n)` | **Only with `--log`.** The picture on screen: the images' host rectangles (`[x,y,w,h; …]`), the host size and the bar's height (`bar 0` hidden); `re-placed … for the bar (shown\|hidden[, unmoved])` is the lift; `held` means no video size yet; `no images in the store` means the store dropped the event |
+| `dev pictures: <step>` | The `MARQUEE_DEV_PICTURES=1` script's steps (Debug only, see below) |
 | `activation:` | A redirected launch (the running instance logs it), or one kept for a relaunch while closing |
 
 ## Keys and mouse (M4)
@@ -84,7 +87,7 @@ What to look for in the log:
 | Hover / click / drag on the bar's line | Thicker line with a time label; a click seeks at once; a drag seeks on release |
 | Click on the bar's right time | Remaining ↔ total |
 
-Unattended runs can't press keys or move the mouse (no input injection), so the stats panel has a Debug-only hook: set `MARQUEE_DEV_STATS=1` in the environment before launching a Debug build and it shows the panel at startup and copies the debug info once after the item opens (read the clipboard afterwards). It is not a flag and doesn't exist in Release. Everything else is an owner check: hover, clicks, drags and keys are owner checks.
+Unattended runs can't press keys or move the mouse (no input injection), so the stats panel has a Debug-only hook: set `MARQUEE_DEV_STATS=1` in the environment before launching a Debug build and it shows the panel at startup and copies the debug info once after the item opens (read the clipboard afterwards). It is not a flag and doesn't exist in Release. `MARQUEE_DEV_PICTURES=1` is the same kind of hook for picture subtitles (Debug only, not a flag): on the first item it holds the bar up from 2.5 s to 4.5 s, seeks back to 0.5 s, seeks forward to 3.2 s and presses `S` once, logging each step as `dev pictures: <step>` (run with `--log` to also get the `picture:` lines). Use it on an SDR clip with a picture subtitle track; it never runs in a check mode. Everything else is an owner check: hover, clicks, drags and keys are owner checks.
 
 When checking a log entry from the owner's run, redact `DISPLAY#…` monitor paths before quoting it.
 
