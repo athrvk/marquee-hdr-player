@@ -41,6 +41,17 @@ public static partial class SidecarFiles
             result.Add(Parse(System.IO.Path.Combine(dir, name), tags, length));
         }
 
+        // Files that would read the same get the file's tail (its name minus "<base name>.") before " · file".
+        var collide = result.GroupBy(f => f.Label, StringComparer.Ordinal).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
+        for (var i = 0; i < result.Count && collide.Count > 0; i++)
+        {
+            var f = result[i];
+            if (!collide.Contains(f.Label)) continue;
+            var fileName = System.IO.Path.GetFileName(f.Path);
+            var tail = fileName.Length > baseName.Length + 1 ? fileName[(baseName.Length + 1)..] : fileName;
+            result[i] = f with { Label = f.Label[..^" · file".Length] + " · " + tail + " · file" };
+        }
+
         if (extra > 0) log?.Invoke($"Subtitle files: kept {MaxFiles}, ignored {extra} more");
         return result;
     }

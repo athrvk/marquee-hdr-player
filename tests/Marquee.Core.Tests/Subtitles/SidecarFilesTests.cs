@@ -143,6 +143,22 @@ public class SidecarFilesTests
     }
 
     [Fact]
+    public void Two_files_with_the_same_language_get_distinct_labels()
+    {
+        var files = InEnglish(() => Find("Northbound.S01E03.en.srt", "Northbound.S01E03.eng.srt", "Northbound.S01E03.fr.srt"));
+        Assert.Equal(
+            ["English · en.srt · file", "English · eng.srt · file", "French · file"],
+            files.Select(f => f.Label));
+    }
+
+    [Fact]
+    public void Labels_that_do_not_collide_are_unchanged()
+    {
+        var files = InEnglish(() => Find("Northbound.S01E03.en.srt", "Northbound.S01E03.fr.srt"));
+        Assert.Equal(["English · file", "French · file"], files.Select(f => f.Label));
+    }
+
+    [Fact]
     public void FindOnDisk_lists_the_videos_folder()
     {
         var dir = Path.Combine(Path.GetTempPath(), "marquee-sidecar-" + Guid.NewGuid().ToString("N"));

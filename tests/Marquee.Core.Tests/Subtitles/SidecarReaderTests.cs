@@ -179,4 +179,26 @@ public class SidecarReaderTests
         Assert.Empty(SidecarReader.Read(file, Index, log.Add));
         Assert.Single(log);
     }
+
+    [Fact]
+    public void One_bad_packet_keeps_the_other_cues()
+    {
+        var calls = 0;
+        var log = new List<string>();
+        IEnumerable<(TimeSpan Start, TimeSpan? Duration, string Text)> Decode(DemuxPacket p)
+        {
+            calls++;
+            if (calls == 2) throw new InvalidDataException("bad");
+            return [(p.Timestamp, TimeSpan.FromSeconds(1), "cue " + calls)];
+        }
+
+        const string srt =
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\na\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nb\r\n\r\n" +
+            "3\r\n00:00:05,000 --> 00:00:06,000\r\nc\r\n";
+        var cues = SidecarReader.Read(Utf8(srt), Index, Decode, log.Add);
+
+        Assert.Equal(3, calls);
+        Assert.Equal(2, cues.Count);
+        Assert.Equal("Subtitle file: skipped 1 bad packet(s)", Assert.Single(log));
+    }
 }

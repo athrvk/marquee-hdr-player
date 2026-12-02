@@ -62,4 +62,48 @@ public class SubtitleEncodingTests
     {
         Assert.Empty(SubtitleEncoding.ToUtf8([]));
     }
+
+    private const string AsciiSrt = "1\r\n00:00:01,000 --> 00:00:03,000\r\nHello there\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nSecond\r\n";
+    private const string CyrillicSrt = "1\r\n00:00:01,000 --> 00:00:03,000\r\nПривет, мир\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nВторая строка\r\n";
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void UTF16_without_a_BOM_is_detected(bool bigEndian, bool cyrillic)
+    {
+        var text = cyrillic ? CyrillicSrt : AsciiSrt;
+        var enc = bigEndian ? Encoding.BigEndianUnicode : Encoding.Unicode;
+        Assert.Equal(new UTF8Encoding(false).GetBytes(text), SubtitleEncoding.ToUtf8(enc.GetBytes(text), SubtitleEncoding.Windows1252));
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void UTF32_with_and_without_a_BOM_is_detected(bool bigEndian, bool withBom)
+    {
+        var enc = new UTF32Encoding(bigEndian, false);
+        var body = enc.GetBytes(AsciiSrt);
+        var raw = withBom ? [.. enc.GetPreamble(), .. body] : body;
+        Assert.Equal(new UTF8Encoding(false).GetBytes(AsciiSrt), SubtitleEncoding.ToUtf8(raw, SubtitleEncoding.Windows1252));
+    }
+
+    [Fact]
+    public void A_UTF32_LE_BOM_is_not_taken_for_UTF16()
+    {
+        var enc = new UTF32Encoding(false, true);
+        var result = SubtitleEncoding.ToUtf8([.. enc.GetPreamble(), .. enc.GetBytes(AsciiSrt)], SubtitleEncoding.Windows1252);
+        Assert.DoesNotContain((byte)0, result);
+        Assert.Equal(new UTF8Encoding(false).GetBytes(AsciiSrt), result);
+    }
+
+    [Fact]
+    public void Plain_UTF8_with_no_zero_bytes_is_unchanged()
+    {
+        var raw = new UTF8Encoding(false).GetBytes(CyrillicSrt);
+        Assert.Equal(raw, SubtitleEncoding.ToUtf8(raw, SubtitleEncoding.Windows1252));
+    }
 }
