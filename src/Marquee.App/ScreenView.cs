@@ -8,7 +8,8 @@ namespace Marquee.App;
 
 /// <summary>
 /// Applies the <see cref="ScreenModel"/>'s <see cref="ScreenState"/> to the views (design "The screen"): the intermission card
-/// and its dim, the buffering line, the subtitle line's lift, the notice line, the bottom bar and its times, and the cursor.
+/// and its dim, the buffering line (or the opening line, in its place and look), the subtitle line's lift, the notice line,
+/// the bottom bar and its times (whole before an item opens: 0:00, no fill, "--:--"), and the cursor.
 /// It also feeds the model the pointer moves and the pointer over the bar. The views are created here in their z-order: the
 /// dim directly above the picture, then the buffering line and the subtitle line (z 0, in that order), the notice line (10),
 /// the bar (20), the card (30) and the first-run card (50, M5, with its own dim); the panel (100) is added after.
@@ -206,7 +207,8 @@ sealed class ScreenView
         if (!state.Retrying && state.ErrorMessage is { } error && error != previous?.ErrorMessage) ErrorShown?.Invoke(error);
         if (!_live) return;
 
-        if (state != previous)
+        // The opening line has its own log line (below): a change of it alone writes no "screen:" line.
+        if (previous is null || state with { OpeningLine = null } != previous with { OpeningLine = null })
             AppLog.Info($"screen: card={state.Card} bar={(state.BarVisible ? "shown" : "hidden")} " +
                 $"cursor={(state.CursorVisible ? "shown" : "hidden")} buffering={(state.BufferingLine ? "shown" : "hidden")}" +
                 $"{(state.Retrying ? " retrying (Retry disabled)" : "")}" +
@@ -216,10 +218,16 @@ sealed class ScreenView
         // One card at a time (Error > the first-run card > Finished and Paused; the model hides the first-run card under an
         // error). While it shows, the Finished or Paused card waits under it, undrawn; the model and the keys are unchanged.
         // The buffering line and the notice line (not cards) still show, below it.
+        if (state.OpeningLine != previous?.OpeningLine)
+            AppLog.Info($"opening line: {state.OpeningLine ?? "hidden"}");
+
         FirstRun.SetShown(state.SetupCard);
         RenderCard(state.SetupCard ? state with { Card = Card.None } : state);
-        PlaceBufferingLine(belowSetup: state.SetupCard && state.BufferingLine);
-        _bufferingLine!.Visibility = state.BufferingLine ? Visibility.Visible : Visibility.Collapsed;
+        // One line in that place: "Buffering…" (playback starved) or the opening line (an open waiting), never both.
+        var waitLine = state.WaitLine;
+        PlaceBufferingLine(belowSetup: state.SetupCard && waitLine is not null);
+        if (waitLine is not null) StatusOverlay.SetLineText(_bufferingLine!, waitLine);
+        _bufferingLine!.Visibility = waitLine is not null ? Visibility.Visible : Visibility.Collapsed;
 
         _bar!.Show(state.BarVisible);
         Subtitles.SetBottomOffset(state.BarVisible ? BottomBar.ControlsHeight : 0);
@@ -366,7 +374,13 @@ sealed class ScreenView
     /// <summary>The bar's times and line, from the window's position (a pending seek's target) and duration.</summary>
     void UpdateTimes()
     {
-        if (_closed || _bar is null || _times() is not { } t) return;
+        if (_closed || _bar is null) return;
+        if (_times() is not { } t)
+        {
+            // No item has opened yet: the bar is still whole, at 0:00 with an unknown length (no fill, "--:--", no scrub).
+            _bar.SetTimes(BottomBar.OpeningElapsed, null, double.NaN);
+            return;
+        }
         var (position, duration) = t;
         bool known = duration > TimeSpan.Zero;
         _bar.SetTimes(

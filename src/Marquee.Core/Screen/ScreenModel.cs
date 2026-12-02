@@ -14,9 +14,20 @@ public enum Card { None, Paused, Finished, Error }
 /// the Finished or Paused card and the notice; the buffering line still shows, placed below it. <see cref="Card"/> is
 /// unchanged by it: the keys still act on the card under it.
 /// </param>
+/// <param name="OpeningLine">
+/// The opening line (after M6 acceptance): <see cref="ScreenModel.OpeningText"/> once an open has waited
+/// <see cref="ScreenModel.OpeningLineDelay"/> without the item opening, <see cref="ScreenModel.WaitingForStreamText"/> once the
+/// source reported a stall during that open, else null. Drawn in the buffering line's place and look, never with it: null
+/// while <see cref="BufferingLine"/> shows, while any card shows (Error &gt; Finished &gt; Paused outrank it as they do the
+/// buffering line), and on the ready screen.
+/// </param>
 public sealed record ScreenState(
     Card Card, bool Dim, bool BarVisible, bool CursorVisible, bool BufferingLine, string? Notice, string? ErrorMessage,
-    bool Retrying = false, bool SetupCard = false);
+    bool Retrying = false, bool SetupCard = false, string? OpeningLine = null)
+{
+    /// <summary>The text in the buffering line's place: "Buffering…", an opening text, or null when the place is empty.</summary>
+    public string? WaitLine => BufferingLine ? ScreenModel.BufferingText : OpeningLine;
+}
 
 public enum TapResult { None, TogglePlay, ClosePanel }
 
@@ -40,13 +51,28 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     /// <summary>The error card's line while a Retry reopens the media (never the buffering line: that is for real starvation).</summary>
     public const string ReconnectingLine = "Reconnecting…";
 
+    /// <summary>The buffering line's text: playback is starved (the 1 s rule is in <see cref="PlaybackStatus"/>).</summary>
+    public const string BufferingText = "Buffering…";
+
+    /// <summary>The opening line: an open has waited <see cref="OpeningLineDelay"/> without the item opening.</summary>
+    public const string OpeningText = "Opening…";
+
+    /// <summary>The opening line once the source has reported a stall during the open.</summary>
+    public const string WaitingForStreamText = "Waiting for the stream…";
+
+    /// <summary>How long an open waits before the opening line shows (the buffering line's 1 s).</summary>
+    public static readonly TimeSpan OpeningLineDelay = TimeSpan.FromSeconds(1);
+
     private readonly object _gate = new();
     private bool _started, _userPaused, _buffering, _ended;
     private PlayIntent _intent; // paused: the player reports Paused and no Play is pending
     private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying, _ready, _setupCard;
+    // The opening phase: an open is under way (until the item opens, or an error card ends it); its second has passed; the
+    // source reported a stall during it.
+    private bool _opening, _openingDue, _openStalled;
     private string? _notice, _error, _pendingPlayerError;
-    private ITimer? _idleTimer, _noticeTimer, _errorTimer;
-    private int _idleEpoch, _noticeEpoch, _errorEpoch;
+    private ITimer? _idleTimer, _noticeTimer, _errorTimer, _openingTimer;
+    private int _idleEpoch, _noticeEpoch, _errorEpoch, _openingEpoch;
 
     public ScreenState State { get { lock (_gate) return Compute(); } }
 
@@ -127,6 +153,7 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
         CancelError();
         _error = message;
         _retrying = false;
+        EndOpening();
     });
 
     /// <summary>
@@ -153,6 +180,11 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     /// <see cref="ReconnectingLine"/> and its Retry disabled, however long the open takes (no timer). False when the new media
     /// has attached: the card goes, unless an error came first. It never touches an error: one that arrived (it ends the
     /// reconnecting state itself) stays.
+    /// <para>
+    /// While the card shows, its line is the wait's: the opening line never shows under it. When the card goes (false) while
+    /// the item has still to open, the opening line's second starts again and the stall it covered is forgotten, so no line
+    /// flashes between the card and the opened item; a slow open after it shows "Opening…" as a first open does.
+    /// </para>
     /// </summary>
     public void Retrying(bool retrying) => Update(() =>
     {
@@ -161,8 +193,32 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
             CancelError();
             _error = null;
         }
+        else if (_retrying && _opening) RestartOpening();
         _retrying = retrying;
     });
+
+    /// <summary>
+    /// An open starts (the first launch, a Retry's reopen, a replacement): the opening phase starts afresh. After
+    /// <see cref="OpeningLineDelay"/> without <see cref="Opened"/>, the opening line shows (<see cref="ScreenState.OpeningLine"/>).
+    /// </summary>
+    public void OpenStarted() => Update(() =>
+    {
+        _opening = true;
+        RestartOpening();
+    });
+
+    /// <summary>
+    /// The source reported a stall (a retry) during the open: the opening line reads <see cref="WaitingForStreamText"/>, at
+    /// once if its second has passed, else when it does. Nothing while no open is under way: a stall while the item plays is
+    /// the buffering rule's, and network retries alone never show a line.
+    /// </summary>
+    public void OpenStalled() => Update(() =>
+    {
+        if (_opening) _openStalled = true;
+    });
+
+    /// <summary>The item opened (Media Foundation's MediaOpened for the current item): the opening phase and its line end.</summary>
+    public void Opened() => Update(EndOpening);
 
     /// <summary>
     /// A new item is opening on the player (Retry): its opening passes through Paused before the first Playing again, which
@@ -242,10 +298,12 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
             _idleEpoch++;
             _noticeEpoch++;
             _errorEpoch++;
+            _openingEpoch++;
             _idleTimer?.Dispose();
             _noticeTimer?.Dispose();
             _errorTimer?.Dispose();
-            _idleTimer = _noticeTimer = _errorTimer = null;
+            _openingTimer?.Dispose();
+            _idleTimer = _noticeTimer = _errorTimer = _openingTimer = null;
         }
     }
 
@@ -262,8 +320,13 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
         // The cursor shows wherever there is something to click: the cards' buttons, the open panel, the bar under the pointer,
         // the ready screen and the first-run card.
         bool cursor = _pointerActive || card != Card.None || _panelOpen || _overBar || _ready || _setupCard;
-        return new ScreenState(card, card != Card.None, bar, cursor, _buffering && card == Card.None, _notice,
-            _retrying ? ReconnectingLine : _error, _retrying, SetupCard: _setupCard && card != Card.Error);
+        bool buffering = _buffering && card == Card.None;
+        // The opening line: in the buffering line's place, never with it, and under any card (as the buffering line is).
+        string? opening = _opening && _openingDue && !buffering && card == Card.None && !_ready
+            ? _openStalled ? WaitingForStreamText : OpeningText
+            : null;
+        return new ScreenState(card, card != Card.None, bar, cursor, buffering, _notice,
+            _retrying ? ReconnectingLine : _error, _retrying, SetupCard: _setupCard && card != Card.Error, OpeningLine: opening);
     }
 
     private void Update(Action apply)
@@ -286,6 +349,23 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
         timer = clock.CreateTimer(_ => onElapsed(mine), null, due, Timeout.InfiniteTimeSpan);
     }
 
+    /// <summary>The opening's second starts again, with no stall seen yet (an open's start, or the Retry card leaving).</summary>
+    private void RestartOpening()
+    {
+        _openingDue = false;
+        _openStalled = false;
+        Restart(ref _openingTimer, ref _openingEpoch, OpeningLineDelay, OnOpeningElapsed);
+    }
+
+    /// <summary>The opening phase is over (the item opened, or an error card ended it): its timer, if any, does nothing.</summary>
+    private void EndOpening()
+    {
+        _opening = _openingDue = _openStalled = false;
+        _openingEpoch++;
+        _openingTimer?.Dispose();
+        _openingTimer = null;
+    }
+
     private void CancelError()
     {
         _errorEpoch++;
@@ -298,12 +378,15 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     private void OnNoticeElapsed(int epoch) => Fire(() => epoch == _noticeEpoch, () => _notice = null);
 
+    private void OnOpeningElapsed(int epoch) => Fire(() => epoch == _openingEpoch && _opening, () => _openingDue = true);
+
     private void OnPlayerErrorDelayElapsed(int epoch) =>
         Fire(() => epoch == _errorEpoch && _pendingPlayerError is not null, () =>
         {
             _error = _pendingPlayerError;
             _pendingPlayerError = null;
             _retrying = false;
+            EndOpening();
         });
 
     private void Fire(Func<bool> current, Action apply)

@@ -125,9 +125,15 @@ sealed class MediaPipeline : IDisposable
     /// <see cref="ErrorMessages.UnsupportedStreamType"/>: by the URL before any request, or by the first response's media type
     /// when the open fails (the original failure is logged first).
     /// </para>
+    /// <para>
+    /// <paramref name="sourceState"/> hears an HTTP source's every state change from its creation, before any pipeline exists
+    /// (the demuxer's probe reading the first bytes can stall inside this call), and for the source's life after. It is
+    /// raised on the source's threads: the handler must be quick and marshal to the UI itself. A local file raises nothing.
+    /// </para>
     /// </summary>
     public static MediaPipeline Open(
-        string location, PlaybackEnvironment env, TrackCarry? carry, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent)
+        string location, PlaybackEnvironment env, TrackCarry? carry, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent,
+        Action<SourceState>? sourceState = null)
     {
         if (AdaptiveStreams.IsAdaptive(location, null))
         {
@@ -137,7 +143,7 @@ sealed class MediaPipeline : IDisposable
         // A file that is missing, a folder, empty or unreadable fails here with its own line ("Marquee can't open this file",
         // no Retry), before the byte source (whose full-path step would otherwise fail as "unexpected").
         if (LocalSource.IsLocal(location)) LocalSource.Check(location);
-        var (bytes, http, file) = CreateByteSource(location);
+        var (bytes, http, file) = CreateByteSource(location, sourceState);
         MarqueeSource source;
         try
         {
@@ -419,7 +425,8 @@ sealed class MediaPipeline : IDisposable
     }
 
     /// <summary>The byte source for <paramref name="source"/>, with the http source under its read-ahead, or the file's full path.</summary>
-    static (IByteSource Bytes, ResilientHttpSource? Http, string? File) CreateByteSource(string source)
+    static (IByteSource Bytes, ResilientHttpSource? Http, string? File) CreateByteSource(
+        string source, Action<SourceState>? sourceState)
     {
         if (!Uri.TryCreate(source, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
         {
@@ -430,6 +437,8 @@ sealed class MediaPipeline : IDisposable
         var http = new ResilientHttpSource(uri, ResilienceOptions.Default);
         // Raised on the read-ahead thread: AppLog is lock-protected, and the source swallows a throwing handler.
         http.StateChanged += state => AppLog.Info($"source: {Describe(state)}");
+        // Subscribed before the first read: a stall during the open (inside MarqueeSource.Open) reaches the window too.
+        if (sourceState is not null) http.StateChanged += sourceState;
         return (new ReadAheadSource(http, ResilienceOptions.Default.ReadAheadBytes), http, null);
     }
 

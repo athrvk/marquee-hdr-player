@@ -22,7 +22,8 @@ namespace Marquee.App;
 /// the gradient never does, so a click on the rest of the strip still reaches the picture. <see cref="PointerOverChanged"/>
 /// reports the pointer over those controls. The type is the M1 overlay check's (14 px semi-bold caption, white no brighter
 /// than SDR reference white); the polish is opacity, spacing and easing only, and the scrim and the thumb's halo only darken.
-/// UI thread only.
+/// The bar is always whole: until the duration is known (an item opening, a stream with no known length) it shows the full
+/// track with no fill and "--:--" on the right, and neither takes the pointer (see <see cref="SetTimes"/>). UI thread only.
 /// </summary>
 sealed class BottomBar
 {
@@ -199,7 +200,7 @@ sealed class BottomBar
         _rightButton.Tapped += (_, e) =>
         {
             e.Handled = true;
-            if (_visible) RightTimeClicked?.Invoke();
+            if (_visible && Known) RightTimeClicked?.Invoke(); // "--:--" (no length yet) toggles nothing
         };
         TrackHover(_rightButton);
         Grid.SetColumn(_rightButton, 3);
@@ -238,8 +239,15 @@ sealed class BottomBar
         {
             if (!_visible) _host.Visibility = Visibility.Collapsed;
         };
-        Layout();
+        // Whole from the start: before any times are given (no item has opened), the unknown-length bar.
+        SetTimes(OpeningElapsed, null, double.NaN);
     }
+
+    /// <summary>The current time before an item has opened.</summary>
+    public const string OpeningElapsed = "0:00";
+
+    /// <summary>The right-hand time while the length is unknown.</summary>
+    public const string UnknownRight = "--:--";
 
     /// <summary>The panel button was clicked.</summary>
     public event Action? PanelButtonClicked;
@@ -320,24 +328,30 @@ sealed class BottomBar
     }
 
     /// <summary>
-    /// The times and the played fraction (0..1). A null <paramref name="right"/> and a NaN <paramref name="fraction"/> mean
-    /// an unknown duration: only the current time shows, with no line.
+    /// The times and the played fraction (0..1). A null <paramref name="right"/> or a NaN <paramref name="fraction"/> mean
+    /// an unknown duration (an item still opening, or a stream with no known length): the bar stays whole, with the full
+    /// track and no fill, and <see cref="UnknownRight"/> on the right, but neither the line nor the right time takes the
+    /// pointer (no hover, no scrub, no toggle) until the duration is known.
     /// </summary>
     public void SetTimes(string elapsed, string? right, double fraction)
     {
+        bool known = right is not null && !double.IsNaN(fraction);
         _elapsed.Text = elapsed;
-        _right.Text = right ?? "";
-        if (right is null && _rightButton.Visibility == Visibility.Visible)
+        _right.Text = known ? right! : UnknownRight;
+        if (!known && _rightButton.IsHitTestVisible)
         {
-            // Collapsing it under the pointer raises no exit: drop its over-bar state and highlight here.
+            // It stops taking the pointer under it with no exit: drop its over-bar state and highlight here.
             SetHover(_rightButton, false);
             HoverStyle.Reset(_rightButton);
         }
-        _rightButton.Visibility = right is null ? Visibility.Collapsed : Visibility.Visible;
-        _fraction = double.IsNaN(fraction) ? double.NaN : Math.Clamp(fraction, 0, 1);
-        if (double.IsNaN(_fraction)) ResetLine(); // the line collapses (unknown duration): no scrubbing, no preview
+        _rightButton.IsHitTestVisible = known;
+        _fraction = known ? Math.Clamp(fraction, 0, 1) : double.NaN;
+        if (!known) ResetLine(); // the line takes no pointer (unknown duration): no scrubbing, no preview
         Layout();
     }
+
+    /// <summary>The duration is known: the line and the right time take the pointer.</summary>
+    bool Known => !double.IsNaN(_fraction);
 
     /// <summary>The scrub preview: the line thickens to 6 px with a thumb at <paramref name="fraction"/> and the label above it; null ends it.</summary>
     public void SetScrubPreview(double? fraction, string? label)
@@ -350,14 +364,14 @@ sealed class BottomBar
     /// <summary>Lays out the line from the stored values (also on a size change: while collapsed the width is 0).</summary>
     void Layout()
     {
-        bool known = !double.IsNaN(_fraction);
-        _lineArea.Visibility = known ? Visibility.Visible : Visibility.Collapsed;
-        if (!known) return;
+        bool known = Known;
+        // Always laid out (the whole bar): with an unknown duration the full track shows with no fill, and takes no pointer.
+        _lineArea.IsHitTestVisible = known;
 
         double width = _lineArea.ActualWidth;
         double height = _lineArea.ActualHeight > 0 ? _lineArea.ActualHeight : LineHitHeight;
-        bool scrubbing = _preview is not null;
-        _fill.Width = width * _fraction;
+        bool scrubbing = known && _preview is not null;
+        _fill.Width = known ? width * _fraction : 0;
         if (scrubbing != _thick)
         {
             // Eased: the line grows from 3 to 6 px about its centre, and the thumb, its halo and the label fade in.
@@ -369,7 +383,7 @@ sealed class BottomBar
             _thumb.Opacity = _halo.Opacity = scrubbing ? 1 : 0;
         }
         _label.Opacity = scrubbing && !string.IsNullOrEmpty(_labelText.Text) ? 1 : 0;
-        if (_preview is not { } preview) return;
+        if (!scrubbing || _preview is not { } preview) return;
         double x = width * preview;
         Canvas.SetLeft(_thumb, x - ThumbSize / 2);
         Canvas.SetTop(_thumb, (height - ThumbSize) / 2);

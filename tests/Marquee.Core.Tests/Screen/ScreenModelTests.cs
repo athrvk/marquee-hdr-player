@@ -754,6 +754,246 @@ public class ScreenModelTests
         Assert.Equal(Card.None, m.State.Card);
     }
 
+    // ---- the opening line (after M6 acceptance) ----
+
+    [Fact]
+    public void No_opening_line_before_a_second_then_Opening()
+    {
+        var (m, c, _) = Create(started: false);
+        m.OpenStarted();
+        Assert.Null(m.State.OpeningLine);
+        c.Advance(ScreenModel.OpeningLineDelay - TimeSpan.FromTicks(1));
+        Assert.Null(m.State.OpeningLine);
+        c.Advance(TimeSpan.FromTicks(1));
+        Assert.Equal(ScreenModel.OpeningText, m.State.OpeningLine);
+        Assert.Equal(ScreenModel.OpeningText, m.State.WaitLine);
+        Assert.False(m.State.BufferingLine); // it is not the Buffering… line
+    }
+
+    [Fact]
+    public void A_stall_before_the_second_shows_Waiting_for_the_stream_at_the_second()
+    {
+        var (m, c, _) = Create(started: false);
+        m.OpenStarted();
+        c.Advance(S(0.5));
+        m.OpenStalled();
+        Assert.Null(m.State.OpeningLine); // the 1 s still holds
+        c.Advance(S(0.5));
+        Assert.Equal(ScreenModel.WaitingForStreamText, m.State.OpeningLine);
+    }
+
+    [Fact]
+    public void A_stall_after_the_second_switches_the_text_at_once()
+    {
+        var (m, c, _) = Create(started: false);
+        m.OpenStarted();
+        c.Advance(S(5));
+        Assert.Equal(ScreenModel.OpeningText, m.State.OpeningLine);
+        m.OpenStalled();
+        Assert.Equal(ScreenModel.WaitingForStreamText, m.State.OpeningLine);
+    }
+
+    [Fact]
+    public void Opened_clears_the_line_and_a_later_stall_shows_nothing()
+    {
+        var (m, c, _) = Create(started: false);
+        m.OpenStarted();
+        c.Advance(S(2));
+        m.OpenStalled();
+        m.Opened();
+        Assert.Null(m.State.OpeningLine);
+        Assert.Null(m.State.WaitLine);
+        m.OpenStalled(); // a retry while it plays is no opening (and never the Buffering… line on its own)
+        c.Advance(S(5));
+        Assert.Null(m.State.OpeningLine);
+        Assert.False(m.State.BufferingLine);
+    }
+
+    [Fact]
+    public void Opened_before_the_second_never_shows_the_line()
+    {
+        var (m, c, seen) = Create(started: false);
+        m.OpenStarted();
+        c.Advance(S(0.5));
+        m.Opened();
+        c.Advance(S(5));
+        Assert.Null(m.State.OpeningLine);
+        Assert.DoesNotContain(seen, s => s.OpeningLine is not null);
+    }
+
+    [Fact]
+    public void A_stall_with_no_open_under_way_shows_nothing()
+    {
+        var (m, c, seen) = Create();
+        m.OpenStalled();
+        c.Advance(S(5));
+        Assert.Null(m.State.OpeningLine);
+        Assert.Empty(seen);
+    }
+
+    [Fact]
+    public void A_source_error_outranks_the_opening_line_and_ends_the_opening()
+    {
+        var (m, c, _) = Create(started: false);
+        m.OpenStarted();
+        c.Advance(S(2));
+        m.OpenStalled();
+        m.OnSourceError("The stream stopped");
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.Null(m.State.OpeningLine);
+        m.ClearError(); // the open is over: the line doesn't come back under it
+        Assert.Null(m.State.OpeningLine);
+    }
+
+    [Fact]
+    public void A_player_error_ends_the_opening_once_it_shows()
+    {
+        var (m, c, _) = Create(started: false);
+        m.OpenStarted();
+        c.Advance(S(2));
+        m.OnPlayerError("Playback failed");
+        Assert.Equal(ScreenModel.OpeningText, m.State.OpeningLine); // pending: not shown yet
+        c.Advance(ScreenModel.PlayerErrorDelay);
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.Null(m.State.OpeningLine);
+        m.ClearError();
+        Assert.Null(m.State.OpeningLine);
+    }
+
+    [Fact]
+    public void The_paused_card_outranks_the_opening_line()
+    {
+        var (m, c, _) = Create(started: false);
+        m.OpenStarted();
+        c.Advance(S(2));
+        m.UserPaused();
+        m.SetPaused(true);
+        Assert.Equal(Card.Paused, m.State.Card);
+        Assert.Null(m.State.OpeningLine);
+        m.SetPaused(false);
+        Assert.Equal(ScreenModel.OpeningText, m.State.OpeningLine); // still opening: back when the card goes
+    }
+
+    [Fact]
+    public void A_new_open_restarts_the_phase_and_a_stale_timer_does_nothing()
+    {
+        var (m, c, _) = Create(started: false);
+        m.OpenStarted();
+        c.Advance(S(0.5));
+        m.OpenStalled();
+        m.OpenStarted(); // a replacement: afresh, the stall was the old item's
+        c.Advance(S(0.6)); // the first open's second has passed: its timer must not show the line
+        Assert.Null(m.State.OpeningLine);
+        c.Advance(S(0.4));
+        Assert.Equal(ScreenModel.OpeningText, m.State.OpeningLine);
+    }
+
+    [Fact]
+    public void A_replacement_after_the_item_opened_shows_the_line_again()
+    {
+        var (m, c, _) = Create();
+        m.OpenStarted();
+        m.Opened();
+        m.Reopening();
+        m.OpenStarted();
+        c.Advance(S(1));
+        Assert.Equal(ScreenModel.OpeningText, m.State.OpeningLine);
+    }
+
+    [Fact]
+    public void A_Retrys_reopen_keeps_the_Reconnecting_line_and_never_shows_Opening_under_it()
+    {
+        var (m, c, seen) = Create();
+        m.OnSourceError("The stream stopped");
+        m.Retrying(true);
+        m.Reopening();
+        m.OpenStarted();
+        c.Advance(S(3));
+        m.OpenStalled();
+        Assert.Equal(Card.Error, m.State.Card);
+        Assert.Equal(ScreenModel.ReconnectingLine, m.State.ErrorMessage);
+        Assert.True(m.State.Retrying);
+        Assert.Null(m.State.OpeningLine);
+        Assert.DoesNotContain(seen, s => s.OpeningLine is not null);
+    }
+
+    [Fact]
+    public void When_the_Retry_card_leaves_before_the_item_opens_the_second_starts_again()
+    {
+        var (m, c, seen) = Create();
+        m.OnSourceError("The stream stopped");
+        m.Retrying(true);
+        m.Reopening();
+        m.OpenStarted();
+        c.Advance(S(3));
+        m.OpenStalled();
+        m.Retrying(false); // the new pipeline attached: the card goes, the item is not opened yet
+        Assert.Equal(Card.None, m.State.Card);
+        Assert.Null(m.State.OpeningLine); // no flash of a line between the card and the opened item
+        m.Opened();
+        c.Advance(S(5));
+        Assert.DoesNotContain(seen, s => s.OpeningLine is not null);
+    }
+
+    [Fact]
+    public void After_the_Retry_card_leaves_a_slow_open_shows_Opening_after_a_second()
+    {
+        var (m, c, _) = Create();
+        m.OnSourceError("The stream stopped");
+        m.Retrying(true);
+        m.OpenStarted();
+        c.Advance(S(3));
+        m.OpenStalled(); // the stall the card's line covered
+        m.Retrying(false);
+        c.Advance(S(1));
+        Assert.Equal(ScreenModel.OpeningText, m.State.OpeningLine);
+    }
+
+    [Fact]
+    public void The_Buffering_line_outranks_the_opening_line_and_keeps_its_rule()
+    {
+        var (m, c, _) = Create(started: false);
+        m.OpenStarted();
+        c.Advance(S(2));
+        m.SetBufferingLine(true);
+        Assert.True(m.State.BufferingLine);
+        Assert.Null(m.State.OpeningLine); // never both
+        Assert.Equal(ScreenModel.BufferingText, m.State.WaitLine);
+        m.SetBufferingLine(false);
+        Assert.Equal(ScreenModel.OpeningText, m.State.WaitLine);
+    }
+
+    [Fact]
+    public void The_ready_screen_shows_no_opening_line()
+    {
+        var (m, c, _) = Create(started: false);
+        m.SetReady(true);
+        m.OpenStarted();
+        c.Advance(S(2));
+        Assert.Null(m.State.OpeningLine);
+    }
+
+    [Fact]
+    public void The_notice_sits_under_the_opening_line()
+    {
+        var (m, c, _) = Create(started: false);
+        m.OpenStarted();
+        c.Advance(S(2));
+        m.ShowNotice("n");
+        Assert.Equal(NoticeSpot.BelowBuffering, NoticePlacement.For(m.State));
+    }
+
+    [Fact]
+    public void Opening_timers_after_dispose_do_nothing()
+    {
+        var (m, c, seen) = Create(started: false);
+        m.OpenStarted();
+        m.Dispose();
+        c.Advance(S(5));
+        Assert.Null(m.State.OpeningLine);
+        Assert.Empty(seen);
+    }
+
     // ---- clicks ----
 
     [Fact]

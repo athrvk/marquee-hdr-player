@@ -72,7 +72,7 @@ sealed class StatusOverlay
             VerticalAlignment = VerticalAlignment.Top,
             IsHitTestVisible = false,
         };
-        panel.Children.Add(new TextBlock { Text = "Buffering…", FontSize = 18, Foreground = new SolidColorBrush(Colors.White) });
+        panel.Children.Add(new TextBlock { Text = ScreenModel.BufferingText, FontSize = 18, Foreground = new SolidColorBrush(Colors.White) });
         panel.Children.Add(new ProgressBar
         {
             IsIndeterminate = true,
@@ -85,5 +85,15 @@ sealed class StatusOverlay
             IsHitTestVisible = false,
         });
         return panel;
+    }
+
+    /// <summary>
+    /// The line's text (a line from <see cref="BuildBufferingLine"/>): "Buffering…", or the opening line's text, which shows
+    /// in the same place and look (<see cref="ScreenState.WaitLine"/>).
+    /// </summary>
+    internal static void SetLineText(FrameworkElement line, string text)
+    {
+        if (line is StackPanel panel && panel.Children.Count > 0 && panel.Children[0] is TextBlock label && label.Text != text)
+            label.Text = text;
     }
 }

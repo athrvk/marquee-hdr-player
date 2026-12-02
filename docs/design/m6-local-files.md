@@ -354,6 +354,12 @@ only its two buttons and an empty, highlightable right-time box, and a stalled o
   the "Buffering…" line, which is already accepted over DV. This is not the "Buffering…" line: AGENTS.md's rule that network
   retries alone never show "Buffering…" still holds while an item plays; while it opens nothing is playing, so a stall is the
   whole story.
+- **Decisions during the build.** The rule lives in `ScreenModel` (`OpenStarted`, `OpenStalled`, `Opened`; the 1 s on the
+  injected clock). A stall is the HTTP source's `Retrying`, heard from inside `MediaPipeline.Open` (the probe's first read) and
+  queued to the UI thread; once seen it keeps "Waiting for the stream…" until the open ends, even if bytes flow again. While the
+  Retry card shows, its "Reconnecting…" is the wait's line; when the card goes (the new pipeline attached) before the item opens,
+  the 1 s starts again, so no line flashes between the card and the opened item. The "Buffering…" line, if it ever comes during
+  an open, wins the place. Each change logs `opening line: <text>` or `opening line: hidden` at Info.
 
 ## Open questions for the owner
 

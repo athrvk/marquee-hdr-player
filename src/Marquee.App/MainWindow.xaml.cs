@@ -350,6 +350,7 @@ public sealed partial class MainWindow : Window
             _screen.Retrying(false);
             _screen.ClearError();
             _screen.Reopening();
+            _screen.OpenStarted(); // the opening line's second counts from here (the teardown and a playlist's read count too)
             _noRetry = false;
             _playedOnce = false;
             _subtitleOverlay.Show(null);
@@ -1679,6 +1680,7 @@ public sealed partial class MainWindow : Window
         // path is made full first: a relative or forward-slash path would otherwise escape the log's path masking.
         AppLog.Info($"opening \"{LoggedSource(launch.Source!)}\" (overlayCheck={launch.OverlayCheck} volumeCheck={launch.VolumeCheck})");
         _opening = true;
+        _screen.OpenStarted(); // after a second without the item opening, the opening line shows
         try { await OpenAsync(launch, ticket, TimeSpan.Zero, carry: null); }
         finally
         {
@@ -1742,7 +1744,7 @@ public sealed partial class MainWindow : Window
             ResumeDecision resume = default;
             var pipeline = await Task.Run(() =>
             {
-                var opened = MediaPipeline.Open(launch.Source!, env, carry, _ui, IsCurrent);
+                var opened = MediaPipeline.Open(launch.Source!, env, carry, _ui, IsCurrent, state => OnOpenSourceState(state, ticket));
                 if (firstOpen) resume = DecideResume(tracker, opened, localName);
                 return opened;
             });
@@ -1825,6 +1827,21 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
+    /// An HTTP source's state, from its creation (inside <see cref="MediaPipeline.Open"/>, before any pipeline exists) on the
+    /// source's threads. A retry is a stall: queued to the UI thread, and if <paramref name="ticket"/> is still the latest
+    /// open's, the screen hears of it (the opening line reads "Waiting for the stream…"). The model ignores it once the item
+    /// has opened, so a stall while it plays shows nothing here (the buffering rule decides that).
+    /// </summary>
+    void OnOpenSourceState(Marquee.Core.IO.SourceState state, int ticket)
+    {
+        if (state is not Marquee.Core.IO.SourceState.Retrying) return;
+        _ui.TryEnqueue(() =>
+        {
+            if (!_closed && _tickets.IsLatest(ticket)) _screen.OpenStalled();
+        });
+    }
+
+    /// <summary>
     /// The error card's Retry (its button, Enter or Space; UI thread). It rebuilds the media pipeline below the player: the
     /// old one is unsubscribed, taken off the player and disposed, the status and the error are cleared, and a new one is
     /// opened from where playback failed (or the seek in flight's target) with the same track choice. The player, the window
@@ -1890,6 +1907,9 @@ public sealed partial class MainWindow : Window
             _resume?.OnRetry(); // the one unfreeze of the resume tracker (the failed item's own Playing never does)
             _statusOverlay.Reset();
             _screen.Reopening();
+            // The opening phase starts again; its line stays under the reconnecting card, which is the wait's line until the
+            // new pipeline attaches (the second then counts again: see ScreenModel.Retrying).
+            _screen.OpenStarted();
             _playedOnce = false;
             _subtitleOverlay.Show(null);
             // 3. The new pipeline, from the start.
@@ -2443,11 +2463,14 @@ public sealed partial class MainWindow : Window
             AppLog.Info($"MediaOpened natural={ps.NaturalVideoWidth}x{ps.NaturalVideoHeight} duration={ps.NaturalDuration} canSeek={ps.CanSeek}");
             var pipeline = _pipeline;
             pipeline?.PresentSubtitleTracks();
-            // The media controls with the opened item: its status and, now that the duration is known, its timeline.
+            // The media controls with the opened item: its status and, now that the duration is known, its timeline. The
+            // opening line goes (not while a replacement has no pipeline yet: that opening was the replaced item's).
             if (pipeline is not null)
                 _ui.TryEnqueue(() =>
                 {
-                    if (IsCurrent(pipeline)) RefreshMediaControls();
+                    if (!IsCurrent(pipeline)) return;
+                    _screen.Opened();
+                    RefreshMediaControls();
                 });
             // The item's first opening: a late identity's 30 s count from here. The tracker records it before the late-identity
             // worker (which awaits _firstOpened) can run, or its answer would come before the opening and be lost. Not while a
