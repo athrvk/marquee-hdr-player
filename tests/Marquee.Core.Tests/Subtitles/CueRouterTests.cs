@@ -690,7 +690,9 @@ public class CueRouterTests
     {
         var (router, _, _) = MakePictures();
         router.Show(A);
-        router.NotePictureAdded(A, S(103)); // l1's clear was read: l1 is no suspect (see the suspect tests below)
+        // l1's clear was read, so l1 is no suspect: the seek back below lands at 100, after l1's start, so l1's entry there is a
+        // re-entry, which would skip a suspect (see the suspect tests below).
+        router.NotePictureAdded(A, S(103));
         router.ClearCurrent(landing: S(110), readPosition: S(104));
         Assert.Equal(PictureEntry.SkippedPastRead, router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
 
@@ -717,7 +719,9 @@ public class CueRouterTests
     // A skipped event stays on Media Foundation's track with its 60 s window and re-enters on later landings, which may arm
     // nothing (no subtitle packet read: R is none; or read past the landing: landing <= R). So an event skipped by the rule
     // above with no picture cue added on its track in (its start, the landing] is a suspect: its end lies in a gap that was
-    // never read. A suspect is skipped on every later entry until a cue in that span is added.
+    // never read. Until a cue in that span is added, a suspect is skipped when a later seek's landing re-enters it (it started
+    // before that landing), never when playback reaches it (that generation reads from at or before its start, so what ends it
+    // is on the track or read ahead of playback).
 
     /// <summary>The skip at landing 110 with R = 104 of L2 at 104 (its clear unread): it becomes a suspect.</summary>
     private static CueRouter SkipL2(out List<ShownPicture?> pictures)
@@ -762,9 +766,10 @@ public class CueRouterTests
     {
         var router = SkipL2(out _);
 
-        // A seek back reads the gap: L2's clear at 107 is added, so L2's end is known again.
+        // A seek back read the gap: L2's clear at 107 was added, so L2's end is known again, and a landing at 105 (L2 already
+        // started: a re-entry) lets it in.
         router.NotePictureAdded(A, S(107));
-        router.ClearCurrent(landing: S(100), readPosition: S(120));
+        router.ClearCurrent(landing: S(105), readPosition: S(120));
 
         Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
         Assert.Equal(new ShownPicture(A, 2), router.Picture);
@@ -801,6 +806,65 @@ public class CueRouterTests
 
         Assert.Equal(PictureEntry.SkippedEndUnread, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
         Assert.Null(router.Picture);
+
+        // Unresolved, but a seek back to before its start lets playback reach it: it shows, and the cue past the landing (its
+        // clear at 112) ends it.
+        router.ClearCurrent(landing: S(100), readPosition: S(125));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "c2", S(112), 3, clear: true, replacedByNext: true));
+        Assert.Null(router.Picture);
+    }
+
+    [Fact]
+    public void A_suspect_whose_end_lies_past_the_landing_shows_when_playback_reaches_it()
+    {
+        // The re-review's trace: E at 104 read (R = 104), its clear C at 115 unread; → lands at 110, so E is a suspect. C is read
+        // later (past the landing: it resolves nothing). A seek back to 100 then plays into E: it shows, and C clears it.
+        var router = SkipL2(out _);
+        router.NotePictureAdded(A, S(115)); // read by the generation after the skip
+
+        router.ClearCurrent(landing: S(100), readPosition: S(116));
+
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "c2", S(115), 3, clear: true, replacedByNext: true));
+        Assert.Null(router.Picture);
+    }
+
+    [Fact]
+    public void A_suspect_shows_on_a_rewind_whose_reread_is_all_duplicates()
+    {
+        // An earlier pass played through: E at 104 and its clear C at 115 were added then. A seek back to 50 re-reads up to 104
+        // (duplicates: nothing is added again), and → lands at 110 with R = 104. Nothing on the track lies in (104, 110], so E is
+        // a suspect though C is on the track. A seek back to 100 re-reads only duplicates (no note arrives), yet E shows when
+        // playback reaches it, and C clears it.
+        var (router, _, _) = MakePictures();
+        router.Show(A);
+        router.NotePictureAdded(A, S(104));
+        router.NotePictureAdded(A, S(115));
+        router.ClearCurrent(landing: S(50), readPosition: S(120));
+        router.ClearCurrent(landing: S(110), readPosition: S(104));
+        Assert.Equal(PictureEntry.SkippedPastRead, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+
+        router.ClearCurrent(landing: S(100), readPosition: S(104));
+
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "c2", S(115), 3, clear: true, replacedByNext: true));
+        Assert.Null(router.Picture);
+    }
+
+    [Fact]
+    public void A_suspect_entered_at_a_landing_on_its_start_is_a_playback_entry()
+    {
+        var router = SkipL2(out _);
+
+        // A landing exactly at its start: it had not started yet, so playback reaches it.
+        router.ClearCurrent(landing: S(104), readPosition: S(125));
+
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
     }
 
     [Fact]

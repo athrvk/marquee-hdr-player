@@ -263,8 +263,15 @@ Decisions made while building, each checked against the code. Where one differs 
     it read past the next landing (`actual <= R`). So the router also learns every added picture cue's start
     (`MediaPipeline.AddCue` queues `CueRouter.NotePictureAdded(stream, start)` to the UI thread). When the rule above skips an
     event E at landing L and no picture cue on E's track with a start in (E.start, L] has been added, E's end lies in a gap that
-    was never read: E becomes a suspect, skipped on every later entry, logged as `picture: skipped event <id> (its end was never
-    read)`. Adding a cue (event or clear) on its track with a start in (E.start, L] resolves it, typically after a seek back
-    reads the gap; a cue past L does not. With such a cue already added, E's successor is known: E is skipped that once and is no
-    suspect. Suspects and the added starts (each cue is raised once, so bounded by the track's cues) live as long as the router;
-    replace and Retry build a new one, and a landing never clears them. With no suspect, nothing changes.
+    was never read: E becomes a suspect. Adding a cue (event or clear) on its track with a start in (E.start, L] resolves it,
+    typically after a seek back reads the gap; a cue past L does not. With such a cue already added, E's successor is known: E is
+    skipped that once and is no suspect. Suspects and the added starts (each cue is raised once, so bounded by the track's cues)
+    live as long as the router; replace and Retry build a new one, and a landing never clears them. With no suspect, nothing
+    changes.
+  - **A suspect is skipped only on a landing re-entry** (re-review, controller's ruling). The router keeps the latest landing's
+    `actual`, set at every landing, armed or not, in the same `ClearCurrent(actual, R)` step (none before the first). A suspect
+    entry with `E.start < latest landing` started before that landing, so Media Foundation re-entered it for the seek: it is
+    skipped, logged as `picture: skipped event <id> (its end was never read)`. An entry with `E.start >= latest landing` (or with
+    no landing yet) is playback reaching it and goes through: that generation reads from at or before E.start, so E's successor
+    is already on the track or read ahead of playback. Without this, a suspect whose real successor starts past L (never a
+    resolver) would be lost for the session, even after a seek back.

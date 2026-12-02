@@ -99,7 +99,7 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 
 ### Subtitles
 
-- A forward seek into unread territory misses the cue that began before the landing keyframe (up to one line); a short subtitle-only read from before the keyframe would fix it. Since M8, after a seek that lands past the read position, a PGS event that starts at or before it is skipped when Media Foundation re-enters it, and one whose end was never read stays skipped on later landings until a cue in its gap is read: a missed line until the track's next event instead of a stale one. The read position can be optimistic in MPEG-TS (below), so there a stale line can still appear.
+- A forward seek into unread territory misses the cue that began before the landing keyframe (up to one line); a short subtitle-only read from before the keyframe would fix it. Since M8, after a seek that lands past the read position, a PGS event that starts at or before it is skipped when Media Foundation re-enters it, and one whose end was never read is skipped again when a later seek's landing re-enters it, until a cue in its gap is read, but never when playback reaches it: a missed line until the track's next event instead of a stale one. The read position can be optimistic in MPEG-TS (below), so there a stale line can still appear.
 - Styled ASS (positioning, signs, karaoke) is shown as plain text.
 - Cue replay holds the cue lock while it runs, `Dispose` waits for it, and it ignores `_disposed`.
 - After a seek, if Media Foundation re-enters cues out of order, a cue without a duration joins the next cue instead of being replaced (`CueRouter.Enter`).
@@ -208,6 +208,8 @@ engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
 - The read position behind the stale-line skip after a forward seek is the latest subtitle packet's time. In MPEG-TS a PGS packet can
   sit in the file behind video with a later time, so the read position can be slightly optimistic, and in rare cases the stale line
   can still appear.
+- On a seek back into a suspect's gap (a PGS event skipped after a forward seek, its end never read), the event can enter before
+  the cue in the gap is read and added, so it is skipped and the line is missed once.
 - A VobSub event that came open-ended (no duration) with a `start_display_time` above 0 starts after its packet's time, so it can
   start after the read position and is not skipped after a forward seek past what was read: it can stay stale until the track's
   next event. Rare: VobSub events normally come with a duration.

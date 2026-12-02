@@ -54,9 +54,12 @@ public enum PictureEntry
 /// <b>Suspects</b> (<see cref="NotePictureAdded"/>): a skipped event stays on Media Foundation's track with its 60 s window and
 /// re-enters on later landings, which may arm nothing (no subtitle packet was read before them, or they land within what was
 /// read). So when the rule above skips an event and no picture cue on its track with a start in (its start, the landing] has
-/// been added, its end lies in a gap that was never read: it becomes a suspect, skipped on every later entry
-/// (<see cref="PictureEntry.SkippedEndUnread"/>) until such a cue is added (a later read of the gap, say after a seek back),
-/// which resolves it. With a cue in that span already added its successor is known: it is skipped this once, no suspect.
+/// been added, its end lies in a gap that was never read: it becomes a suspect until such a cue is added (a later read of the
+/// gap, say after a seek back), which resolves it. A suspect is skipped (<see cref="PictureEntry.SkippedEndUnread"/>) only
+/// when a later seek's landing re-enters it, that is when it starts before the latest landing; never when playback reaches
+/// it (it starts at or after the latest landing, or there was none), since that generation reads from at or before its start,
+/// so what ends it is already on the track or read ahead of playback. With a cue in that span already added its successor
+/// is known: it is skipped this once, no suspect.
 /// Suspects and the added starts live as long as the router (replace and Retry build a new one); a landing never clears
 /// them. With no suspect, nothing changes.
 /// </para>
@@ -83,6 +86,8 @@ public sealed class CueRouter
     private TimeSpan? _skipReadBefore;
     // The landing that armed it.
     private TimeSpan _skipLanding;
+    // The latest landing, armed or not (null before the first): a suspect that starts before it is a re-entry, skipped.
+    private TimeSpan? _latestLanding;
     // Per track: the start of every picture cue added to its timed track. The source raises each cue once, so this is bounded
     // by the track's cues (a few thousand for a feature).
     private readonly Dictionary<int, SortedSet<TimeSpan>> _added = [];
@@ -162,7 +167,7 @@ public sealed class CueRouter
     public PictureEntry EnterPicture(int streamIndex, string id, TimeSpan start, long pictureId, bool clear, bool replacedByNext)
     {
         if (!_ordinals.ContainsKey(streamIndex)) return PictureEntry.Entered;
-        if (_suspects.ContainsKey(id)) return PictureEntry.SkippedEndUnread;
+        if (_suspects.ContainsKey(id) && _latestLanding is { } landed && start < landed) return PictureEntry.SkippedEndUnread;
         if (!clear && replacedByNext && ReadBeforeTheSeek(start))
         {
             if (!AddedAfter(streamIndex, start, _skipLanding)) _suspects[id] = new Suspect(streamIndex, start, _skipLanding);
@@ -200,7 +205,8 @@ public sealed class CueRouter
 
     /// <summary>
     /// A seek landed at <paramref name="landing"/>: <see cref="ClearCurrent()"/>, then, when the landing is past
-    /// <paramref name="readPosition"/>, the skip for this landing is armed (see the class notes). Both are on the cue timeline
+    /// <paramref name="readPosition"/>, the skip for this landing is armed (see the class notes). The landing is also the
+    /// latest one, which tells a suspect's re-entry from its playback entry. Both are on the cue timeline
     /// (Media Foundation's 0-based one, the cues' <c>start</c>). <paramref name="readPosition"/> is the latest subtitle packet
     /// time read before the seek (<see cref="Playback.MarqueeSource.SeekLanded"/>), or null when none was: nothing is skipped
     /// then.
@@ -208,6 +214,7 @@ public sealed class CueRouter
     public void ClearCurrent(TimeSpan landing, TimeSpan? readPosition)
     {
         ClearCurrent();
+        _latestLanding = landing;
         if (readPosition is { } read && landing > read) (_skipReadBefore, _skipLanding) = (read, landing);
     }
 
