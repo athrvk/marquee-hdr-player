@@ -10,9 +10,9 @@ jobs:
   test:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -43,9 +43,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -78,18 +78,26 @@ jobs:
         run: |
           $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found on the runner' }
-          # ISCC.exe itself carries no version resource (it reads 0.0.0.0), so take the first real version from Inno's files.
-          $dir = Split-Path $iscc
-          $pv = @('ISCC.exe', 'ISCmplr.dll', 'Compil32.exe') | ForEach-Object {
-            $f = Join-Path $dir $_
-            if (Test-Path $f) { (Get-Item $f).VersionInfo.FileVersion }
-          } | Where-Object { $_ -and $_ -notmatch '^0\.0' } | Select-Object -First 1
-          if ($pv) {
-            Write-Host "Inno Setup version: $pv"
-            if (-not $pv.StartsWith('6.7')) { throw "Inno Setup is $pv, expected 6.7.x" }
-          } else {
-            Write-Warning 'Inno Setup version could not be read; continuing with the installed ISCC'
+          # The installed version comes from Inno's uninstall entry; ISCC.exe itself carries no version resource (it reads 0.0.0.0).
+          $pv = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1',
+            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1',
+            'HKCU:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1'
+          ) | ForEach-Object {
+            if (Test-Path $_) { (Get-ItemProperty $_).DisplayVersion }
+          } | Where-Object { $_ } | Select-Object -First 1
+          if (-not $pv) {
+            # Fall back to the first real file version.
+            $dir = Split-Path $iscc
+            $pv = @('ISCC.exe', 'ISCmplr.dll', 'Compil32.exe') | ForEach-Object {
+              $f = Join-Path $dir $_
+              if (Test-Path $f) { (Get-Item $f).VersionInfo.FileVersion }
+            } | Where-Object { $_ -and $_ -notmatch '^0\.0' } | Select-Object -First 1
           }
+          if (-not $pv) { throw 'Inno Setup version could not be read' }
+          Write-Host "Inno Setup version: $pv"
+          if (-not $pv.StartsWith('6.7')) { throw "Inno Setup is $pv, expected 6.7.x" }
           $src = (Resolve-Path publish/Marquee).Path
           $out = (Resolve-Path dist).Path
           & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=$src" "/O$out" installer/Marquee.iss

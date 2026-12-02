@@ -23,8 +23,6 @@ release pipeline. Left over:
   Foundation's jump to the duration (the resume policy then refuses the point, so the next launch starts from 0), and the
   bar's times can read about 0 after its teardown seek.
 - Installer: the checkbox on the Inno Setup wizard's tasks page sits out of line with its label (owner screenshot).
-- Release workflow: pin the Inno Setup version on the runner (the version check only warns), and move `actions/checkout` and
-  `actions/setup-dotnet` off Node 20.
 - Later, as its own milestone: thumbnails while scrubbing (network cost of fetching keyframes ahead, a software decoder kept apart from the DV path, previews from already-downloaded parts first).
 
 ## M6 follow-ups (local files and hardening)
