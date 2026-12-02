@@ -649,6 +649,7 @@ public sealed class MarqueeSource : IDisposable
             // so it takes only the first playable track.
             bool canSeek = CanSeekWith(source, demuxer);
             var notes = new List<string>();
+            if (plan is { DvCodecString: null } && Hdr10Values.From(video!) is { Any: true } hdr10) notes.Add(hdr10.Note());
             var playable = new List<AudioOption>();
             (StreamInfo Stream, Exception Error)? topFailure = null;
             var ranked = TrackRanking.RankAudio(catalog.Audio, env.PreferredLanguage);
@@ -660,7 +661,10 @@ public sealed class MarqueeSource : IDisposable
             {
                 if (!canSeek && playable.Count > 0) break;
                 var stream = streams.First(s => s.Index == track.StreamIndex);
-                var route = AudioRouter.Decide(stream, env.DolbyDecoderPresent);
+                // AAC is ADTS or raw by its first packet's bytes: read ahead (forward only, before the pump starts; the
+                // demuxer replays what it read). A read failure here fails the open, as one in the demuxer's open does.
+                var firstPacket = stream.CodecName == "aac" ? demuxer.PeekFirstPacket(stream.Index) : null;
+                var route = AudioRouter.Decide(stream, env.DolbyDecoderPresent, firstPacket);
                 if (route is AudioRoute.Compressed compressed)
                 {
                     playable.Add(new AudioOption(track, stream, route, compressed.Properties, null));

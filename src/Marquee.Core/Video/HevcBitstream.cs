@@ -120,8 +120,56 @@ public static class HevcBitstream
         return output.AsSpan(0, o).ToArray();
     }
 
+    /// <summary>The H.264 NAL unit types of the parameter sets: SPS and PPS.</summary>
+    private static readonly HashSet<int> AvcParameterSetTypes = [7, 8];
+
+    /// <summary>The access unit delimiter's NAL unit type: 35 in HEVC, 9 in H.264.</summary>
+    private const int HevcAudType = 35, AvcAudType = 9;
+
+    /// <summary>
+    /// The parameter sets an Annex-B access unit carries in-band, in their order, each behind a 4-byte start code: VPS, SPS
+    /// and PPS (HEVC NAL types 32, 33, 34) or SPS and PPS (H.264 types 7, 8). Empty when it carries none (or isn't Annex-B).
+    /// </summary>
+    internal static byte[] ParameterSets(ReadOnlySpan<byte> annexB, bool hevc)
+    {
+        var types = hevc ? ParameterSetTypes : AvcParameterSetTypes;
+        using var ms = new MemoryStream();
+        int start = NextStartCode(annexB, 0, out int codeLength);
+        while (start >= 0)
+        {
+            int payload = start + codeLength;
+            int next = NextStartCode(annexB, payload, out int nextCodeLength);
+            int end = next < 0 ? annexB.Length : next;
+            if (payload < end && types.Contains(NalType(annexB[payload], hevc)))
+            {
+                ms.Write(StartCode);
+                ms.Write(annexB[payload..end]);
+            }
+            start = next;
+            codeLength = nextCodeLength;
+        }
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// Where a header may go in an Annex-B access unit: the offset just past its first NAL unit when that is an access unit
+    /// delimiter (HEVC type 35, H.264 type 9), which must stay first; else 0. The offset is where the next start code
+    /// begins, or the end when the delimiter is alone.
+    /// </summary>
+    internal static int AfterLeadingAud(ReadOnlySpan<byte> annexB, bool hevc)
+    {
+        int start = NextStartCode(annexB, 0, out int codeLength);
+        if (start != 0) return 0; // not Annex-B, or something before the first start code
+        int payload = codeLength;
+        if (payload >= annexB.Length || NalType(annexB[payload], hevc) != (hevc ? HevcAudType : AvcAudType)) return 0;
+        int next = NextStartCode(annexB, payload, out _);
+        return next < 0 ? annexB.Length : next;
+    }
+
+    private static int NalType(byte header, bool hevc) => hevc ? (header >> 1) & 0x3F : header & 0x1F;
+
     /// <summary>Offset of the next start code at or after <paramref name="from"/> (a 4-byte one counts from its first zero), or -1.</summary>
-    private static int NextStartCode(byte[] data, int from, out int length)
+    private static int NextStartCode(ReadOnlySpan<byte> data, int from, out int length)
     {
         for (int i = from; i + 2 < data.Length; i++)
         {

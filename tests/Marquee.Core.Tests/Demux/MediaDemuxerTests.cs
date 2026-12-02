@@ -446,6 +446,127 @@ public class MediaDemuxerTests
         Assert.InRange(packet.Timestamp, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(6));
     }
 
+    private static List<(int Stream, TimeSpan Timestamp, int Length)> Keys(IEnumerable<DemuxPacket> packets) =>
+        packets.Select(p => (p.StreamIndex, p.Timestamp, p.Data.Length)).ToList();
+
+    /// <summary>Every packet of the TS clip, read straight through by a fresh demuxer (no peek).</summary>
+    private static List<DemuxPacket> TsBaseline(bool seekable = true)
+    {
+        IByteSource file = new FileByteSource(SyntheticClips.HevcAacTs());
+        using var source = seekable ? file : new Playback.NonSeekableSource(file);
+        using var demuxer = MediaDemuxer.Open(source);
+        return ReadAll(demuxer);
+    }
+
+    [FfmpegFact]
+    public void PeekFirstPacket_returns_the_first_aac_packet_and_every_packet_is_still_read_once_in_order()
+    {
+        var baseline = TsBaseline();
+        using var source = new FileByteSource(SyntheticClips.HevcAacTs());
+        using var demuxer = MediaDemuxer.Open(source);
+        var aac = Assert.Single(demuxer.Streams, s => s.CodecName == "aac");
+
+        var peeked = demuxer.PeekFirstPacket(aac.Index);
+
+        Assert.NotNull(peeked);
+        Assert.Equal(baseline.First(p => p.StreamIndex == aac.Index).Data, peeked);
+        Assert.True(Marquee.Core.Audio.AudioRouter.IsAdts(peeked), "FFmpeg's MPEG-TS AAC packets keep their ADTS headers");
+
+        // A second peek of the same stream finds the kept packet; it reads nothing more.
+        Assert.Equal(peeked, demuxer.PeekFirstPacket(aac.Index));
+
+        Assert.Equal(Keys(baseline), Keys(ReadAll(demuxer)));
+        Assert.False(demuxer.TryReadPacket(out _));
+    }
+
+    [FfmpegFact]
+    public void A_seek_drops_the_peeked_packets()
+    {
+        List<DemuxPacket> afterSeek, afterMidSeek;
+        using (var plain = new FileByteSource(SyntheticClips.HevcAacTs()))
+        using (var reference = MediaDemuxer.Open(plain))
+        {
+            reference.Seek(TimeSpan.Zero);
+            afterSeek = ReadAll(reference);
+            reference.Seek(TimeSpan.FromSeconds(4));
+            afterMidSeek = ReadAll(reference);
+        }
+
+        using var source = new FileByteSource(SyntheticClips.HevcAacTs());
+        using (var demuxer = MediaDemuxer.Open(source))
+        {
+            var aac = Assert.Single(demuxer.Streams, s => s.CodecName == "aac");
+            Assert.NotNull(demuxer.PeekFirstPacket(aac.Index));
+
+            // Kept packets replayed after the seek would show up twice.
+            demuxer.Seek(TimeSpan.Zero);
+            Assert.Equal(Keys(afterSeek), Keys(ReadAll(demuxer)));
+        }
+
+        source.Seek(0);
+        using (var demuxer = MediaDemuxer.Open(source))
+        {
+            var aac = Assert.Single(demuxer.Streams, s => s.CodecName == "aac");
+            Assert.NotNull(demuxer.PeekFirstPacket(aac.Index));
+
+            // The first packet is the demuxer's after the seek (near 4 s), not a kept one from the start.
+            demuxer.Seek(TimeSpan.FromSeconds(4));
+            var read = ReadAll(demuxer);
+            Assert.InRange(read[0].Timestamp, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(6));
+            Assert.Equal(Keys(afterMidSeek), Keys(read));
+        }
+    }
+
+    [FfmpegFact]
+    public void Peeked_packets_of_a_stream_turned_off_are_skipped()
+    {
+        var baseline = TsBaseline();
+        using var source = new FileByteSource(SyntheticClips.HevcAacTs());
+        using var demuxer = MediaDemuxer.Open(source);
+        var video = Assert.Single(demuxer.Streams, s => s.Kind == StreamKind.Video);
+        var aac = Assert.Single(demuxer.Streams, s => s.CodecName == "aac");
+        Assert.Equal(video.Index, baseline[0].StreamIndex); // so the peek keeps video packets ahead of the audio one
+
+        Assert.NotNull(demuxer.PeekFirstPacket(aac.Index));
+        demuxer.SetActiveStreams(new HashSet<int> { aac.Index });
+
+        Assert.Equal(Keys(baseline.Where(p => p.StreamIndex == aac.Index)), Keys(ReadAll(demuxer)));
+    }
+
+    [FfmpegFact]
+    public void A_peek_on_a_non_seekable_source_replays_the_same_packets()
+    {
+        // FFmpeg can't rewind a forward-only source after probing, so its packets can differ from a seekable read's: the
+        // baseline is a forward-only read without a peek.
+        var baseline = TsBaseline(seekable: false);
+        using var source = new Playback.NonSeekableSource(new FileByteSource(SyntheticClips.HevcAacTs()));
+        using var demuxer = MediaDemuxer.Open(source);
+        var aac = Assert.Single(demuxer.Streams, s => s.CodecName == "aac");
+
+        var peeked = demuxer.PeekFirstPacket(aac.Index);
+
+        Assert.NotNull(peeked);
+        Assert.True(Marquee.Core.Audio.AudioRouter.IsAdts(peeked));
+        Assert.Equal(baseline.First(p => p.StreamIndex == aac.Index).Data, peeked);
+        Assert.Equal(Keys(baseline), Keys(ReadAll(demuxer)));
+    }
+
+    [FfmpegFact]
+    public void The_peek_stops_at_its_byte_limit()
+    {
+        var baseline = TsBaseline();
+        using var source = new FileByteSource(SyntheticClips.HevcAacTs());
+        using var demuxer = MediaDemuxer.Open(source);
+        var video = Assert.Single(demuxer.Streams, s => s.Kind == StreamKind.Video);
+        var aac = Assert.Single(demuxer.Streams, s => s.CodecName == "aac");
+        Assert.Equal(video.Index, baseline[0].StreamIndex); // the first packet is video, so one byte is past the limit
+
+        Assert.Null(demuxer.PeekFirstPacket(aac.Index, maxBytes: 1));
+        Assert.Null(demuxer.PeekFirstPacket(aac.Index, maxBytes: 1)); // the kept bytes count: no more reading
+
+        Assert.Equal(Keys(baseline), Keys(ReadAll(demuxer)));
+    }
+
     [Fact]
     public void Parses_dovi_configuration_record()
     {

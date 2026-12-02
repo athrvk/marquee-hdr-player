@@ -70,6 +70,64 @@ public class AudioRouterTests(ITestOutputHelper output)
             (byte[])route.Properties.Properties[AudioRouter.UserDataAttribute]);
     }
 
+    // An ADTS frame starts with the 12-bit sync word 0xFFF; a raw AAC access unit carries no header.
+    private static readonly byte[] AdtsFrame = [0xFF, 0xF1, 0x4C, 0x80, 0x2E, 0x7F, 0xFC, 0x21];
+    private static readonly byte[] RawAccessUnit = [0x21, 0x10, 0x05, 0x00, 0xA0, 0x19];
+
+    [Fact]
+    public void An_adts_first_packet_means_payload_type_1_even_with_extradata()
+    {
+        byte[] asc = [0x11, 0x90];
+        var route = Assert.IsType<AudioRoute.Compressed>(
+            AudioRouter.Decide(Audio("aac", 2, 48000, 128_000, asc), false, AdtsFrame));
+
+        Assert.Equal(1u, route.Properties.Properties[AudioRouter.AacPayloadTypeAttribute]);
+        Assert.Equal(
+            new byte[] { 1, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+            (byte[])route.Properties.Properties[AudioRouter.UserDataAttribute]);
+    }
+
+    [Fact]
+    public void A_raw_first_packet_means_payload_type_0_even_without_extradata()
+    {
+        var route = Assert.IsType<AudioRoute.Compressed>(AudioRouter.Decide(Audio("aac", 2), false, RawAccessUnit));
+
+        Assert.Equal(0u, route.Properties.Properties[AudioRouter.AacPayloadTypeAttribute]);
+        Assert.Equal(
+            new byte[] { 0, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+            (byte[])route.Properties.Properties[AudioRouter.UserDataAttribute]);
+
+        byte[] asc = [0x11, 0x90];
+        var withConfig = Assert.IsType<AudioRoute.Compressed>(
+            AudioRouter.Decide(Audio("aac", 2, 48000, 128_000, asc), false, RawAccessUnit));
+        Assert.Equal(0u, withConfig.Properties.Properties[AudioRouter.AacPayloadTypeAttribute]);
+        Assert.Equal(
+            new byte[] { 0, 0, 0xFE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x90 },
+            (byte[])withConfig.Properties.Properties[AudioRouter.UserDataAttribute]);
+    }
+
+    [Fact]
+    public void Without_a_first_packet_empty_extradata_still_means_adts()
+    {
+        var route = Assert.IsType<AudioRoute.Compressed>(AudioRouter.Decide(Audio("aac", 2), false, firstPacket: null));
+        Assert.Equal(1u, route.Properties.Properties[AudioRouter.AacPayloadTypeAttribute]);
+
+        byte[] asc = [0x11, 0x90];
+        var raw = Assert.IsType<AudioRoute.Compressed>(
+            AudioRouter.Decide(Audio("aac", 2, 48000, 128_000, asc), false, firstPacket: null));
+        Assert.Equal(0u, raw.Properties.Properties[AudioRouter.AacPayloadTypeAttribute]);
+    }
+
+    [Theory]
+    [InlineData(new byte[] { 0xFF, 0xF1 }, true)]
+    [InlineData(new byte[] { 0xFF, 0xF9, 0x50 }, true)]
+    [InlineData(new byte[] { 0xFF, 0xE1 }, false)]
+    [InlineData(new byte[] { 0xFF }, false)]
+    [InlineData(new byte[] { 0x21, 0xF1 }, false)]
+    [InlineData(new byte[0], false)]
+    public void IsAdts_needs_the_full_12_bit_sync(byte[] packet, bool expected) =>
+        Assert.Equal(expected, AudioRouter.IsAdts(packet));
+
     [Fact]
     public void Unknown_bitrate_falls_back_to_default()
     {

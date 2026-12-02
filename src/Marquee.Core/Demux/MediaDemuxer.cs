@@ -65,6 +65,10 @@ public sealed unsafe class MediaDemuxer : IDisposable
     // mark itself done, which would read as a false EOF); cleared only by a successful Seek.
     private bool _mustSeek;
 
+    // Packets PeekFirstPacket read ahead, replayed first by TryReadPacket and dropped by Seek; and their total size.
+    private readonly Queue<DemuxPacket> _kept = new();
+    private long _keptBytes;
+
     private MediaDemuxer(AvioBridge bridge, AVFormatContext* format)
     {
         _bridge = bridge;
@@ -206,7 +210,8 @@ public sealed unsafe class MediaDemuxer : IDisposable
     /// <summary>
     /// Reads the next packet that has a timestamp (packets with neither PTS nor DTS are skipped, and so are packets
     /// of streams turned off by <see cref="SetActiveStreams"/>).
-    /// Returns false at the end of the stream, and keeps returning false afterwards.
+    /// Returns false at the end of the stream, and keeps returning false afterwards. Packets a
+    /// <see cref="PeekFirstPacket"/> kept come first, in order (those of streams turned off since are skipped).
     /// <para>
     /// Throws <see cref="ReadInterruptedException"/> when the source's <see cref="IByteSource.InterruptRead"/> ended a
     /// read during this call. That is not a failure and not the end of the stream: the demuxer stays usable, but it was
@@ -219,6 +224,52 @@ public sealed unsafe class MediaDemuxer : IDisposable
         ObjectDisposedException.ThrowIf(_format == null, this);
         packet = null!;
         if (_mustSeek) throw new ReadInterruptedException();
+
+        // Packets a peek read ahead come first, in order, before the end of the stream is honoured.
+        while (_kept.TryDequeue(out var kept))
+        {
+            _keptBytes -= kept.Data.Length;
+            if (_format->streams[kept.StreamIndex]->discard >= AVDiscard.AVDISCARD_ALL) continue;
+            packet = kept;
+            return true;
+        }
+
+        return ReadNext(out packet);
+    }
+
+    /// <summary>
+    /// The guard on <see cref="PeekFirstPacket"/>: it stops reading ahead once the packets it keeps hold this many bytes.
+    /// </summary>
+    internal const long PeekLimitBytes = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// The data of <paramref name="streamIndex"/>'s first packet, read before the playback pump starts (e.g. to tell ADTS
+    /// from raw AAC by its first bytes), or null when the stream ends, or the packets kept hold
+    /// <paramref name="maxBytes"/> or more, before one comes. Reads forward only (no seek, so it works on a source that
+    /// can't seek): every packet it reads is kept, the stream's own included, and <see cref="TryReadPacket"/> returns
+    /// them first, in order, so each packet is still read exactly once. A packet already kept (an earlier peek's) is
+    /// found without reading. <see cref="Seek"/> drops what is kept. Same exceptions as <see cref="TryReadPacket"/>.
+    /// </summary>
+    internal byte[]? PeekFirstPacket(int streamIndex, long maxBytes = PeekLimitBytes)
+    {
+        ObjectDisposedException.ThrowIf(_format == null, this);
+        if (_mustSeek) throw new ReadInterruptedException();
+        foreach (var kept in _kept)
+            if (kept.StreamIndex == streamIndex) return kept.Data;
+
+        while (_keptBytes < maxBytes && ReadNext(out var packet))
+        {
+            _kept.Enqueue(packet);
+            _keptBytes += packet.Data.Length;
+            if (packet.StreamIndex == streamIndex) return packet.Data;
+        }
+        return null;
+    }
+
+    /// <summary>The next packet from FFmpeg (the body of <see cref="TryReadPacket"/>, without the kept packets).</summary>
+    private bool ReadNext(out DemuxPacket packet)
+    {
+        packet = null!;
         if (_eof) return false;
 
         while (true)
@@ -312,6 +363,8 @@ public sealed unsafe class MediaDemuxer : IDisposable
         _bridge.ClearSeekError();
         _eof = false;
         _mustSeek = false;
+        _kept.Clear(); // read from the old position: the demuxer reads from the new one now
+        _keptBytes = 0;
     }
 
     /// <summary>For tests: the AVIO context is flagged at end of file or failed (would stop or fail later reads).</summary>
@@ -428,8 +481,36 @@ public sealed unsafe class MediaDemuxer : IDisposable
             ExtraData: extraData,
             Dovi: ReadDovi(par),
             IsAttachedPicture: (disposition & ffmpeg.AV_DISPOSITION_ATTACHED_PIC) != 0,
-            StartTime: stream->start_time != ffmpeg.AV_NOPTS_VALUE ? ToTime(stream->start_time, stream->time_base) : null);
+            StartTime: stream->start_time != ffmpeg.AV_NOPTS_VALUE ? ToTime(stream->start_time, stream->time_base) : null,
+            Mastering: ReadMastering(par),
+            Light: ReadContentLight(par));
     }
+
+    /// <summary>
+    /// The mastering display luminance from AVMasteringDisplayMetadata (libavutil/mastering_display_metadata.h); null when
+    /// the stream has none. Both values are null when has_luminance is 0, and either is null when its rational is invalid.
+    /// </summary>
+    private static MasteringDisplay? ReadMastering(AVCodecParameters* par)
+    {
+        var side = ffmpeg.av_packet_side_data_get(
+            par->coded_side_data, par->nb_coded_side_data, AVPacketSideDataType.AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+        if (side == null || side->data == null || side->size < (ulong)sizeof(AVMasteringDisplayMetadata)) return null;
+        var metadata = (AVMasteringDisplayMetadata*)side->data;
+        if (metadata->has_luminance == 0) return new MasteringDisplay(null, null);
+        return new MasteringDisplay(ToDouble(metadata->min_luminance), ToDouble(metadata->max_luminance));
+    }
+
+    /// <summary>MaxCLL and MaxFALL from AVContentLightMetadata (libavutil/mastering_display_metadata.h); null when absent.</summary>
+    private static ContentLight? ReadContentLight(AVCodecParameters* par)
+    {
+        var side = ffmpeg.av_packet_side_data_get(
+            par->coded_side_data, par->nb_coded_side_data, AVPacketSideDataType.AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+        if (side == null || side->data == null || side->size < (ulong)sizeof(AVContentLightMetadata)) return null;
+        var light = (AVContentLightMetadata*)side->data;
+        return new ContentLight((int)Math.Min(light->MaxCLL, int.MaxValue), (int)Math.Min(light->MaxFALL, int.MaxValue));
+    }
+
+    private static double? ToDouble(AVRational value) => value.den == 0 ? null : (double)value.num / value.den;
 
     /// <summary>
     /// Parses AVDOVIDecoderConfigurationRecord (libavutil/dovi_meta.h): all uint8 fields, in order
