@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace Marquee.Core.Logging;
 
@@ -23,7 +24,9 @@ public static class LogRotation
         try
         {
             if (!Directory.Exists(folder)) return;
-            files = Directory.GetFiles(folder, Prefix(dev) + "_*.log");
+            // Exactly the two name shapes: with the pid, and 0.5.0's without it.
+            var shape = new Regex("^" + Prefix(dev) + @"_\d{8}_\d{6}(_\d+)?\.log$", RegexOptions.CultureInvariant);
+            files = Directory.GetFiles(folder, Prefix(dev) + "_*.log").Where(f => shape.IsMatch(Path.GetFileName(f))).ToArray();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

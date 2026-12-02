@@ -22,6 +22,26 @@ public sealed class LogRotationTests : IDisposable
     }
 
     [Fact]
+    public void Prune_counts_the_pidless_names_of_0_5_0_with_the_release_kind()
+    {
+        var old = Enumerable.Range(1, 8).Select(n => $"marquee_2026113{n}_101010.log").ToList();
+        var fresh = Enumerable.Range(1, 5).Select(n => $"marquee_20261201_10101{n}_42.log").ToList();
+        var dev = new[] { "marquee-dev_20261201_101010_42.log", "marquee-dev_20261130_101010.log" };
+        var other = "marquee_notes.log";
+        foreach (var n in old.Concat(fresh).Concat(dev).Append(other)) File.WriteAllText(Path.Combine(_dir, n), "x");
+
+        LogRotation.Prune(_dir, dev: false);
+
+        var left = Directory.GetFiles(_dir).Select(Path.GetFileName).ToHashSet();
+        foreach (var n in fresh) Assert.Contains(n, left);
+        foreach (var n in old.Skip(3)) Assert.Contains(n, left);
+        foreach (var n in old.Take(3)) Assert.DoesNotContain(n, left);
+        foreach (var n in dev) Assert.Contains(n, left);
+        Assert.Contains(other, left);
+        Assert.Equal(10 + 2 + 1, left.Count);
+    }
+
+    [Fact]
     public void The_session_file_name_carries_the_pid()
     {
         var now = new DateTimeOffset(2026, 3, 4, 5, 6, 7, TimeSpan.Zero);
