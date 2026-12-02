@@ -358,7 +358,10 @@ only its two buttons and an empty, highlightable right-time box, and a stalled o
   injected clock). A stall is the HTTP source's `Retrying`, heard from inside `MediaPipeline.Open` (the probe's first read) and
   queued to the UI thread; once seen it keeps "Waiting for the stream…" until the open ends, even if bytes flow again. While the
   Retry card shows, its "Reconnecting…" is the wait's line; when the card goes (the new pipeline attached) before the item opens,
-  the 1 s starts again, so no line flashes between the card and the opened item. The "Buffering…" line, if it ever comes during
+  the 1 s starts again, so no line flashes between the card and the opened item, and a stall seen during the reopen is kept
+  (the line then reads "Waiting for the stream…"). Until the length is known, the bar's track and `--:--` are inert but still
+  hit: a click or double-click on them is swallowed, so it never pauses the opening item or toggles full screen. The
+  "Buffering…" line, if it ever comes during
   an open, wins the place. Each change logs `opening line: <text>` or `opening line: hidden` at Info.
 
 ## Open questions for the owner

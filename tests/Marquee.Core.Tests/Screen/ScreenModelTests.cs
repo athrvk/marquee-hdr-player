@@ -943,10 +943,24 @@ public class ScreenModelTests
         m.Retrying(true);
         m.OpenStarted();
         c.Advance(S(3));
-        m.OpenStalled(); // the stall the card's line covered
         m.Retrying(false);
         c.Advance(S(1));
         Assert.Equal(ScreenModel.OpeningText, m.State.OpeningLine);
+    }
+
+    [Fact]
+    public void A_stall_during_the_Retrys_reopen_still_reads_Waiting_for_the_stream_after_the_card_leaves()
+    {
+        var (m, c, _) = Create();
+        m.OnSourceError("The stream stopped");
+        m.Retrying(true);
+        m.OpenStarted();
+        c.Advance(S(3));
+        m.OpenStalled(); // the stall the card's line covered: still this open's
+        m.Retrying(false);
+        Assert.Null(m.State.OpeningLine); // the second counts again: no flash
+        c.Advance(S(1));
+        Assert.Equal(ScreenModel.WaitingForStreamText, m.State.OpeningLine);
     }
 
     [Fact]

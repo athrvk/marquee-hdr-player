@@ -23,7 +23,8 @@ namespace Marquee.App;
 /// reports the pointer over those controls. The type is the M1 overlay check's (14 px semi-bold caption, white no brighter
 /// than SDR reference white); the polish is opacity, spacing and easing only, and the scrim and the thumb's halo only darken.
 /// The bar is always whole: until the duration is known (an item opening, a stream with no known length) it shows the full
-/// track with no fill and "--:--" on the right, and neither takes the pointer (see <see cref="SetTimes"/>). UI thread only.
+/// track with no fill and "--:--" on the right, both inert: a click on them is swallowed and does nothing (see
+/// <see cref="SetTimes"/>). UI thread only.
 /// </summary>
 sealed class BottomBar
 {
@@ -194,15 +195,21 @@ sealed class BottomBar
         _right = Caption("", opacity: 1);
         _right.VerticalAlignment = VerticalAlignment.Center;
         _right.Margin = DigitsOnCentreLine;
-        _rightButton = HitBox(_right, square: false);
+        // "--:--" (no length yet) is inert but still hit: it takes the click (so it never reaches the picture's pause and
+        // full-screen) and does nothing with it, with no highlight and no over-bar state.
+        _rightButton = HitBox(_right, square: false, live: () => Known);
         _rightButton.Padding = new Thickness(TimePadding, 0, TimePadding, 0);
         _rightButton.Margin = new Thickness(0, 0, -TimePadding, 0); // the text's right edge lines up with the line's
         _rightButton.Tapped += (_, e) =>
         {
             e.Handled = true;
-            if (_visible && Known) RightTimeClicked?.Invoke(); // "--:--" (no length yet) toggles nothing
+            if (_visible && Known) RightTimeClicked?.Invoke();
         };
-        TrackHover(_rightButton);
+        _rightButton.DoubleTapped += (_, e) =>
+        {
+            if (!Known) e.Handled = true; // inert: never the window's double-click (known: as before)
+        };
+        TrackHover(_rightButton, live: () => Known);
         Grid.SetColumn(_rightButton, 3);
         times.Children.Add(_rightButton);
 
@@ -330,27 +337,27 @@ sealed class BottomBar
     /// <summary>
     /// The times and the played fraction (0..1). A null <paramref name="right"/> or a NaN <paramref name="fraction"/> mean
     /// an unknown duration (an item still opening, or a stream with no known length): the bar stays whole, with the full
-    /// track and no fill, and <see cref="UnknownRight"/> on the right, but neither the line nor the right time takes the
-    /// pointer (no hover, no scrub, no toggle) until the duration is known.
+    /// track and no fill, and <see cref="UnknownRight"/> on the right, but the line and the right time are inert until the
+    /// duration is known: still hit, so a click or double-click on them is swallowed (it never reaches the picture's pause or
+    /// full screen), with no hover, no over-bar state, no scrub and no toggle.
     /// </summary>
     public void SetTimes(string elapsed, string? right, double fraction)
     {
         bool known = right is not null && !double.IsNaN(fraction);
         _elapsed.Text = elapsed;
         _right.Text = known ? right! : UnknownRight;
-        if (!known && _rightButton.IsHitTestVisible)
+        if (!known)
         {
-            // It stops taking the pointer under it with no exit: drop its over-bar state and highlight here.
+            // It turns inert under the pointer with no exit: drop its over-bar state and highlight here.
             SetHover(_rightButton, false);
             HoverStyle.Reset(_rightButton);
         }
-        _rightButton.IsHitTestVisible = known;
         _fraction = known ? Math.Clamp(fraction, 0, 1) : double.NaN;
-        if (!known) ResetLine(); // the line takes no pointer (unknown duration): no scrubbing, no preview
+        if (!known) ResetLine(); // the line turns inert (unknown duration): no scrubbing, no preview, not hovered
         Layout();
     }
 
-    /// <summary>The duration is known: the line and the right time take the pointer.</summary>
+    /// <summary>The duration is known: the line and the right time act on the pointer (else they are inert).</summary>
     bool Known => !double.IsNaN(_fraction);
 
     /// <summary>The scrub preview: the line thickens to 6 px with a thumb at <paramref name="fraction"/> and the label above it; null ends it.</summary>
@@ -365,8 +372,8 @@ sealed class BottomBar
     void Layout()
     {
         bool known = Known;
-        // Always laid out (the whole bar): with an unknown duration the full track shows with no fill, and takes no pointer.
-        _lineArea.IsHitTestVisible = known;
+        // Always laid out (the whole bar): with an unknown duration the full track shows with no fill. It is still hit (its
+        // Tapped and DoubleTapped are always handled, so a click on it never reaches the picture), but inert.
 
         double width = _lineArea.ActualWidth;
         double height = _lineArea.ActualHeight > 0 ? _lineArea.ActualHeight : LineHitHeight;
@@ -393,10 +400,16 @@ sealed class BottomBar
         Canvas.SetTop(_label, (height - ThumbSize) / 2 - 28);
     }
 
-    /// <summary>Counts <paramref name="control"/> in the pointer-over state while the pointer is on it.</summary>
-    void TrackHover(UIElement control)
+    /// <summary>
+    /// Counts <paramref name="control"/> in the pointer-over state while the pointer is on it; while <paramref name="live"/>
+    /// says no (an inert control), an entry doesn't count.
+    /// </summary>
+    void TrackHover(UIElement control, Func<bool>? live = null)
     {
-        control.PointerEntered += (_, _) => SetHover(control, true);
+        control.PointerEntered += (_, _) =>
+        {
+            if (live is null || live()) SetHover(control, true);
+        };
         control.PointerExited += (_, _) => SetHover(control, false);
         control.PointerCanceled += (_, _) => SetHover(control, false);
     }
@@ -430,6 +443,7 @@ sealed class BottomBar
 
     void OnLinePointerEntered(object sender, PointerRoutedEventArgs e)
     {
+        if (!Known) return; // inert (no length yet): no hover, no over-bar state; a later move inside it counts once known
         _lineInside = true;
         UpdateLineHover();
     }
@@ -487,7 +501,7 @@ sealed class BottomBar
         _lineInside = false;
         if (_dragging) return; // a drag keeps its preview (and the bar) until its release
         UpdateLineHover();
-        if (_visible) ScrubHover?.Invoke(null);
+        if (_visible && Known) ScrubHover?.Invoke(null); // inert: no preview to end
     }
 
     void OnLinePointerCanceled(object sender, PointerRoutedEventArgs e)
@@ -499,7 +513,7 @@ sealed class BottomBar
         }
         _pressed = _lineInside = false;
         UpdateLineHover();
-        if (_visible) ScrubHover?.Invoke(null);
+        if (_visible && Known) ScrubHover?.Invoke(null);
     }
 
     void OnLinePointerCaptureLost(object sender, PointerRoutedEventArgs e) => CancelDrag("the capture was lost");
@@ -635,8 +649,9 @@ sealed class BottomBar
     /// A clickable area, 40 px tall: square for an icon, as wide as the text for the time. It is drawn in the screen's one
     /// <see cref="HoverStyle"/> (the card buttons' rounded box, tinted under the pointer, deeper on a press, the content coming
     /// up to full white). Not a Button: a Button would take focus and Space. Its handlers only draw: they never mark an event handled.
+    /// While <paramref name="live"/> says no, it stays at rest under the pointer (an inert control).
     /// </summary>
-    static Border HitBox(UIElement child, bool square)
+    static Border HitBox(UIElement child, bool square, Func<bool>? live = null)
     {
         var box = new Border
         {
@@ -645,7 +660,7 @@ sealed class BottomBar
             Width = square ? ButtonSize : double.NaN,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        HoverStyle.Attach(box);
+        HoverStyle.Attach(box, live);
         return box;
     }
 }

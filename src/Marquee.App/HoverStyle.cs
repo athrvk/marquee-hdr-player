@@ -52,13 +52,17 @@ static class HoverStyle
         Draw(box, Look.Rest);
     }
 
-    /// <summary>Prepares <paramref name="box"/> and draws it from the pointer: hover on enter, press while pressed, rest on exit.</summary>
-    public static void Attach(Border box)
+    /// <summary>
+    /// Prepares <paramref name="box"/> and draws it from the pointer: hover on enter, press while pressed, rest on exit. While
+    /// <paramref name="live"/> says no (an inert control, such as the bar's "--:--"), it stays at rest.
+    /// </summary>
+    public static void Attach(Border box, Func<bool>? live = null)
     {
         Prepare(box);
-        box.PointerEntered += (_, _) => Draw(box, Look.Hover);
-        box.PointerPressed += (_, _) => Draw(box, Look.Press);
-        box.PointerReleased += (_, _) => Draw(box, Look.Hover);
+        bool Live() => live is null || live();
+        box.PointerEntered += (_, _) => { if (Live()) Draw(box, Look.Hover); };
+        box.PointerPressed += (_, _) => { if (Live()) Draw(box, Look.Press); };
+        box.PointerReleased += (_, _) => { if (Live()) Draw(box, Look.Hover); };
         box.PointerExited += (_, _) => Draw(box, Look.Rest);
         box.PointerCanceled += (_, _) => Draw(box, Look.Rest);
     }

@@ -35,7 +35,8 @@ public sealed record DoubleTapResult(bool ToggleFullscreen, bool UndoPlayToggle)
 
 /// <summary>
 /// What the playback screen shows, derived from a handful of inputs: the card (Error &gt; Finished &gt; Paused &gt; None), the
-/// dim, the bottom bar, the cursor, the buffering line and a short-lived notice. Pure logic with no UI types.
+/// dim, the bottom bar, the cursor, the buffering line, the opening line in its place (an open waiting 1 s: "Opening…", or
+/// "Waiting for the stream…" after a stall; see <see cref="OpenStarted"/>) and a short-lived notice. Pure logic with no UI types.
 /// <para>
 /// Thread-safe like <see cref="Playback.PlaybackStatus"/>: one lock, timers from the injected clock, and a per-timer epoch so
 /// a stale callback does nothing. <see cref="Changed"/> is raised on the calling thread (or the timer's), outside the lock,
@@ -182,8 +183,9 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     /// reconnecting state itself) stays.
     /// <para>
     /// While the card shows, its line is the wait's: the opening line never shows under it. When the card goes (false) while
-    /// the item has still to open, the opening line's second starts again and the stall it covered is forgotten, so no line
-    /// flashes between the card and the opened item; a slow open after it shows "Opening…" as a first open does.
+    /// the item has still to open, the opening line's second starts again, so no line flashes between the card and the
+    /// opened item; a slow open after it shows its line then. A stall seen during the reopen is still this open's: the line
+    /// reads "Waiting for the stream…".
     /// </para>
     /// </summary>
     public void Retrying(bool retrying) => Update(() =>
@@ -193,7 +195,7 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
             CancelError();
             _error = null;
         }
-        else if (_retrying && _opening) RestartOpening();
+        else if (_retrying && _opening) RestartOpeningDelay();
         _retrying = retrying;
     });
 
@@ -349,11 +351,17 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
         timer = clock.CreateTimer(_ => onElapsed(mine), null, due, Timeout.InfiniteTimeSpan);
     }
 
-    /// <summary>The opening's second starts again, with no stall seen yet (an open's start, or the Retry card leaving).</summary>
+    /// <summary>An open's start: its second starts, with no stall seen yet.</summary>
     private void RestartOpening()
     {
-        _openingDue = false;
         _openStalled = false;
+        RestartOpeningDelay();
+    }
+
+    /// <summary>The opening's second starts again (an open's start, or the Retry card leaving); a stall seen stays.</summary>
+    private void RestartOpeningDelay()
+    {
+        _openingDue = false;
         Restart(ref _openingTimer, ref _openingEpoch, OpeningLineDelay, OnOpeningElapsed);
     }
 
