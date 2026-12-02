@@ -12,7 +12,7 @@ properly, and it must **never freeze** on a stalled network.
 |---|---|
 | `docs/architecture.md` | How Marquee works, with diagrams. Start here |
 | `docs/design/playback-design.md` | **The design. It is the binding authority**, and it outranks plans |
-| `docs/design/` | Milestone designs that refine it (`m3-tracks-subtitles.md`, `m4-ui-states.md`, `m5-launch-identity.md`, `m6-local-files.md`, `m7-context-menu-stats.md`, `m8-picture-subtitles-sweep.md`, with their owner rulings; M6 and M8 also record their build decisions) and the M3 audio-switch spike notes (`m3-audio-switch-spike.md`) |
+| `docs/design/` | Milestone designs that refine it (`m3-tracks-subtitles.md`, `m4-ui-states.md`, `m5-launch-identity.md`, `m6-local-files.md`, `m7-context-menu-stats.md`, `m8-picture-subtitles-sweep.md`, with their owner rulings; M6 and M8 also record their build decisions), the 0.8.1 fix release (`fix-0.8.1.md`: the MPEG-TS seek probe, the `Release` workflow and dev-driver fixes, with F1's build notes) and the M3 audio-switch spike notes (`m3-audio-switch-spike.md`) |
 | `docs/dolby-vision-and-atmos.md` | **The normative Dolby Vision and Atmos recipe** (codec string, RPU NAL type, Atmos routing). Follow it exactly |
 | `docs/acceptance/` | Owner check results per milestone (`m1-overlay-check.md`, `m2.md` … `m7.md`): DV, Atmos, overlays, auto-HDR, seek, stall, menu and stats |
 | `docs/research/` | The Atmos-on-Windows research report and the notes behind it (`notes/`) |

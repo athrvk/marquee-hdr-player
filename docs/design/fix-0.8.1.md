@@ -69,12 +69,23 @@ Readings of the text above made while building `MediaDemuxer.Seek`. Where one di
   `.m2ts`, a capture, a cut). A step that would reach `StartTime` or go below it seeks to 0 instead, which FFmpeg's timestamp search
   turns into the data start, and that pass is the last. Not to `StartTime` itself: it comes from presentation times, and with
   B-frames the first keyframe's DTS is below it, so a seek there lands after that keyframe. A target before the first keyframe
-  takes at most two passes.
+  takes at most two passes when it is within 2 s of the media's start; further in, one more pass per doubling needed to reach the
+  start (3 passes up to 6 s in, 4 up to 14 s, 5 up to 30 s), and 6 at most.
 - **A retried pass whose FFmpeg seek fails (not an interrupt) falls back:** the seek goes back to the previous pass's point and
   reading goes on from there, with nothing kept, as a seek without the probe would. An interrupt still throws.
-- **Early-out: a pass stops as soon as a packet of the probe stream decodes after the target before any keyframe** (its DTS, else
-  its PTS). Any later keyframe's PTS is at least its DTS, so the pass is already too late. A dropped pass then reads up to about the
-  target, not up to the next keyframe (up to a GOP). The accepted pass, its replay and the bounds are unchanged.
+- **Early-out: a pass stops as soon as a packet of the probe stream decodes after the target** (its DTS, else its PTS), or at
+  the stream's first keyframe after the target. Any later keyframe's PTS is at least that DTS, so it would be after the target too.
+  A pass with no keyframe at or before the target by then is too late and is dropped, having read up to about the target, not up
+  to the next keyframe (up to a GOP).
+- **"K" is the last keyframe at or before the target, not the first one the pass meets.** The accepted pass reads on to that
+  stop (at most up to about the target, which playback reads next anyway) and lands on the newest keyframe at or before the
+  target it met. Taking the first one made a forward skip land behind the playing position on a TS with uneven GOPs (scene
+  cuts): with keyframes at 19.4, 23.4 and 33.8 s, a pass from 17.4 s met 19.4 first, though the target 31.4 was past 23.4.
+- **What the replay keeps of the accepted pass:** the probe stream's packets from the landing keyframe on (its packets before it
+  are dropped, else the pump would take an earlier keyframe as the start), and every other stream's packets from the pass's
+  start. Audio is kept, not cut at the landing: an audio packet's place in the file is not its time (TS muxers put audio ahead
+  of or behind its video), and `SeekGate` drops or trims audio before the start by its time. Subtitle packets are kept because
+  a display set can span the landing.
 
 ## F2: the `Release` workflow
 
@@ -83,7 +94,8 @@ Readings of the text above made while building `MediaDemuxer.Seek`. Where one di
   - read the installed version from its uninstall registry entry (`DisplayVersion` of `Inno Setup 6_is1`, under HKLM or HKCU, 64- or 32-bit view);
   - fall back to the file versions;
   - **fail** the run when the version can't be read or isn't 6.7.x.
-- **Verify:** the workflow's `test` job runs on a branch push or `workflow_dispatch` (if it has one), and the full release path runs on the 0.8.1 tag. A failure there leaves only a draft, which is safe.
+- **Verify:** the workflow's `test` job runs on `pull_request` and `workflow_dispatch` (there is no branch-push trigger), so open the PR and get it green before tagging. The `release` job, with the Inno check, runs only on a `v*` tag. A failure there leaves no release (the draft is made by the job's last step), so nothing is published; fix it, delete the tag and tag again.
+- **Build note (F2): the Inno check rests on the registry entry.** On the runner image ISCC.exe carries no version resource (v0.8.0's run warned that the version could not be read), so the uninstall entry's `DisplayVersion` is what the check reads; the file versions stay as a fallback only.
 
 ## F3: dev-driver Minors
 

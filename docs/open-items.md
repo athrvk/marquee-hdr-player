@@ -92,15 +92,14 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 
 - MPEG-TS: H.264 in TS has unit coverage only.
 - MPEG-TS seeks landing on the keyframe after the target (found in the M8 agent runs, there since M1): **resolved in 0.8.1**
-  (`docs/design/fix-0.8.1.md`, F1, with its build notes). `MediaDemuxer.Seek` now probes for the first video keyframe and steps
-  the seek point back until that keyframe is at or before the target. What remains:
+  (`docs/design/fix-0.8.1.md`, F1, with its build notes). `MediaDemuxer.Seek` now probes ahead and steps the seek point back
+  until a pass meets a video keyframe at or before the target, and lands on the last such keyframe. What remains:
   - Past the probe's bounds (6 passes, so about 62 s back; about 64 MiB read in one pass; data FFmpeg can't parse) the last pass
     is taken as it is, so a TS whose GOP is longer than that, or whose keyframes are damaged, can still land after the target.
-  - The landing is the first keyframe after the accepted seek point, so it can be a GOP or more earlier than the keyframe nearest
-    the target (by less than the last step back). Playback then starts there, as a seek to that keyframe would.
-  - Each retried pass is another FFmpeg seek (a timestamp search) plus a short read (a pass stops once the video decodes past
-    the target), so a seek in a long-GOP TS over the network makes more range requests than before, and each backward pass drops
-    the read-ahead buffer. Owner check on real TS streams from the Stremio server pending.
+  - Each retried pass is another FFmpeg seek (a timestamp search) plus a read up to about the target, so a TS seek over the network
+    makes more range requests than before, and each backward pass drops the read-ahead buffer. FFmpeg's seek lands just before
+    the target, so TS seeks often take two passes even with short GOPs. Owner check on real TS streams from the Stremio server
+    pending.
   - Only `mpegts` probes. The other whitelisted formats that can lack a keyframe index (FLV, Ogg, an AVI without one) keep
     FFmpeg's landing.
 - AV1 has no av1C sequence header handling and no fixture; unverified.
