@@ -51,6 +51,31 @@ flowchart TD
   - Matroska seeks are unchanged.
 - **App check:** a scripted Debug run on SDR TS files: `seek 30`, then a back skip, each landing at or before its target.
 
+### Build notes (F1)
+
+Readings of the text above made while building `MediaDemuxer.Seek`. Where one differs from the text, this list wins.
+
+- **The end of the stream before any keyframe counts as a keyframe after the target**, so the pass steps back. The flowchart's
+  `K ≤ target` is false with no K. A seek past the last keyframe then lands on it (Review Focus 5 read "accept the last pass";
+  the seek still always completes).
+- **Data FFmpeg can't parse counts as a bound.** A probe read that FFmpeg fails with no source failure behind it ends the probe, and
+  that pass is taken as it is. Source failures still throw.
+- **The probe stream is the lowest-index video stream that is active and not an attached picture**: the stream the pump's
+  `SeekGate` anchors on. A video stream the pump turned off is never probed (it would never deliver a keyframe).
+- **The 64 MiB is counted in source bytes read** during the pass (the AVIO bridge's count), not in kept packet bytes, because
+  discarded streams are read but never kept. A pass stops after the read that reaches it, so it reads about 64 MiB at most (one
+  packet read over). The accepted pass's kept packets sit outside the pump's byte accounting until the pump drains them, at once.
+- **"p never goes below 0" is read as the media's start.** The target is in stream time, and a TS can start far above 0 (an
+  `.m2ts`, a capture, a cut). A step that would reach `StartTime` or go below it seeks to 0 instead, which FFmpeg's timestamp search
+  turns into the data start, and that pass is the last. Not to `StartTime` itself: it comes from presentation times, and with
+  B-frames the first keyframe's DTS is below it, so a seek there lands after that keyframe. A target before the first keyframe
+  takes at most two passes.
+- **A retried pass whose FFmpeg seek fails (not an interrupt) falls back:** the seek goes back to the previous pass's point and
+  reading goes on from there, with nothing kept, as a seek without the probe would. An interrupt still throws.
+- **Early-out: a pass stops as soon as a packet of the probe stream decodes after the target before any keyframe** (its DTS, else
+  its PTS). Any later keyframe's PTS is at least its DTS, so the pass is already too late. A dropped pass then reads up to about the
+  target, not up to the next keyframe (up to a GOP). The accepted pass, its replay and the bounds are unchanged.
+
 ## F2: the `Release` workflow
 
 - `actions/checkout@v4` becomes `@v7`, and `actions/setup-dotnet@v4` becomes `@v6`. Both now run on `node24`. Check each major version's release notes for breaking changes that touch this workflow.
