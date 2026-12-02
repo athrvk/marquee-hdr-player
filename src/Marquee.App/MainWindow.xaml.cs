@@ -9,6 +9,7 @@ using Marquee.Core.Launch;
 using Marquee.Core.Playback;
 using Marquee.Core.Resume;
 using Marquee.Core.Screen;
+using Marquee.Core.Stats;
 using Marquee.Core.Tracks;
 using Microsoft.Graphics.Display;
 using Microsoft.UI.Windowing;
@@ -127,6 +128,16 @@ public sealed partial class MainWindow : Window
     int _mediaRefreshQueued;
     // The drag over the window holds a file Marquee opens (worked out at DragEnter; read by every DragOver; UI thread).
     bool _dragAccepted;
+    // M7, stats for nerds (design "The panel"): the panel, its model (rows and the two 60-sample rings) and the 1 s timer,
+    // which runs only while the panel shows (UI thread). The landed seeks of the current item (counted on the source's
+    // thread, reset by Replace). Whether Windows HDR was already on for the window's display when auto-HDR last prepared
+    // it: written by the HDR work on the thread pool, read by the stats tick, so the panel never queries the display on
+    // the UI thread (false while unknown).
+    readonly StatsPanel _stats;
+    readonly StatsModel _statsModel = new(TimeProvider.System);
+    readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _statsTimer;
+    int _seeksLanded;
+    volatile bool _hdrAlreadyOn;
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
     {
@@ -160,6 +171,12 @@ public sealed partial class MainWindow : Window
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowError);
         _panel = new TrackPanel(Root);
         _panel.Picked += OnPanelPicked;
+        _stats = new StatsPanel(Root);
+        _stats.CloseClicked += () => ToggleStats("[×]");
+        _statsTimer = DispatcherQueue.CreateTimer();
+        _statsTimer.Interval = TimeSpan.FromSeconds(1);
+        _statsTimer.IsRepeating = true;
+        _statsTimer.Tick += (_, _) => RenderStats();
         _skips.AudioSwitchEnded += OnAudioSwitchHoldEnded;
         _volume = new VolumeKeys(new PlayerVolume(_player));
         _view.PanelButtonClicked += () => TogglePanel("the bar's button");
@@ -230,6 +247,9 @@ public sealed partial class MainWindow : Window
         // The launch's item is published at once (Playing: the app's own start is a Play), not on the first screen change,
         // which a normal start may never make (the card stays None through the opening and Playing).
         if (_launch?.Source is not null) RefreshMediaControls();
+#if DEBUG
+        DevStatsAtLaunch(launch);
+#endif
     }
 
     /// <summary>
@@ -366,6 +386,11 @@ public sealed partial class MainWindow : Window
             // The old item's HDR kind is no longer known: a window move before the new item's PrepareDisplayAsync leaves
             // the display alone. (_hdrTarget stays: PrepareDisplayAsync sets both again.)
             _contentIsHdr = null;
+            _hdrAlreadyOn = false; // unknown until the new item's PrepareDisplayAsync: reads as off
+            // Stats: the new item's figures from scratch (the rings, the speed baseline, the seeks). The panel stays open
+            // and shows the new item once _launch is set below (its rows read "—" until it opens).
+            Interlocked.Exchange(ref _seeksLanded, 0);
+            _statsModel.Reset();
             lock (_resumeGate)
             {
                 _resumeLandPending = false;
@@ -379,6 +404,7 @@ public sealed partial class MainWindow : Window
             _launch = args;
             Title = "Marquee";
             _view.Refresh();
+            if (_stats.IsShown) RenderStats();
             RefreshMediaControls(); // the old item's title and Next go
 
             // 4. The old pipeline is disposed on a worker (disposing waits briefly for the pump thread).
@@ -1295,6 +1321,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnSeekLanded(MediaPipeline pipeline, TimeSpan target, TimeSpan actual)
     {
+        Interlocked.Increment(ref _seeksLanded); // the stats panel's "seeks": every landed seek of the item
         _retryPoint.StartLanded(); // the player's position shows where playback is again (a Retry's start seek, say)
         ResumeLanded(); // a resumed open's start (or the scrub that moved it) is where playback is: saves may begin
         _ui.TryEnqueue(() =>
@@ -1362,6 +1389,142 @@ public sealed partial class MainWindow : Window
     /// re-enters a refresh in progress.
     /// </summary>
     void OnAudioSwitchHoldEnded() => _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); });
+
+    // ---- Stats for nerds (design M7 "The panel"): I, the panel's [×], and the menu (Task 5) ----
+
+    void OnStatsKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        e.Handled = true;
+        ToggleStats("I");
+    }
+
+    /// <summary>
+    /// Shows or hides the stats panel (UI thread). Shown: the rows are drawn at once (unknown ones read "—") and refreshed
+    /// once a second; hidden: the timer stops. It stays open across items until closed, and never pauses or takes keys.
+    /// </summary>
+    internal void ToggleStats(string why)
+    {
+        if (_closed) return;
+        if (_stats.IsShown)
+        {
+            _statsTimer.Stop();
+            _stats.Show(false);
+            AppLog.Info($"stats: hidden ({why})");
+            return;
+        }
+        _stats.Show(true);
+        RenderStats();
+        _statsTimer.Start();
+        AppLog.Info($"stats: shown ({why})");
+    }
+
+    /// <summary>
+    /// The stats as masked text, for Copy debug info (UI thread): the rows as of now (a fresh tick, so a hidden panel's
+    /// figures are current too), the version and a timestamp, through the log's masking.
+    /// </summary>
+    internal string DebugText()
+    {
+        _statsModel.Tick(StatsNow());
+        return _statsModel.DebugText(_services.Version, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+    }
+
+    /// <summary>One tick (UI thread): the snapshot of now into the model, then the panel. A detailed log line has the rows.</summary>
+    void RenderStats()
+    {
+        if (_closed || !_stats.IsShown) return;
+        try
+        {
+            _statsModel.Tick(StatsNow());
+            var rows = _statsModel.Rows;
+            _stats.Render(rows, _statsModel.Speed, _statsModel.Buffer);
+            if (AppLog.Detailed) AppLog.Detail("stats: " + string.Join(" | ", rows.Select(r => $"{r.Label}={r.Value}")));
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"stats: the tick failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// What the stats panel shows, read now on the UI thread: only snapshots Marquee already keeps (the source's and the
+    /// http source's thread-safe probes, the selection, the player's agile session), never a display query or a read.
+    /// Windows HDR reads on while this session switched it on, or for HDR content when it was already on at the prepare.
+    /// </summary>
+    StatsInput StatsNow()
+    {
+        var p = _pipeline;
+        var source = p?.Source;
+        var snapshot = source?.Snapshot();
+        var http = p?.Http;
+        var times = ShownTimes();
+        var (viewWidth, viewHeight) = Viewport();
+        var subtitle = p?.Selection.Subtitle;
+        bool switched = _hdr.SwitchedOn; // a volatile read: never waits behind a switch in progress
+        return new StatsInput(
+            Location: _launch?.Source,
+            Video: source?.Video,
+            Audio: source?.Audio,
+            AudioTrack: source?.SelectedAudio,
+            AudioCompressed: source?.SelectedAudioCompressed ?? false,
+            DolbyDecoderPresent: _env?.DolbyDecoderPresent ?? false,
+            DvCodecString: source?.DvCodecString,
+            DvLayersDropped: source?.DvLayersDropped ?? false,
+            DolbyVisionInstalled: _env?.DolbyVisionInstalled ?? false,
+            HdrOn: switched || (_contentIsHdr == true && _hdrAlreadyOn),
+            HdrSwitchedByMarquee: switched,
+            ViewportWidth: viewWidth,
+            ViewportHeight: viewHeight,
+            VolumePercent: _volume.Percent,
+            Muted: _player.IsMuted,
+            Subtitle: subtitle,
+            SubtitleCodec: p?.SubtitleCodec(subtitle),
+            BytesDelivered: http?.BytesDelivered,
+            Retries: http?.RetryCount,
+            ReadAheadBuffered: snapshot?.ReadAheadBufferedBytes,
+            ReadAheadCapacity: snapshot?.ReadAheadCapacityBytes,
+            VideoAhead: snapshot?.VideoAhead,
+            Position: times?.Position ?? TimeSpan.Zero,
+            Duration: times is { Duration: var d } && d > TimeSpan.Zero ? d : null,
+            Seeks: Volatile.Read(ref _seeksLanded));
+    }
+
+    /// <summary>
+    /// The picture's size on screen in physical pixels (the Frames row): the natural size fitted into the monitor-sized
+    /// player, scaled by the window's transform (1 in full screen; see <see cref="PlaceVideo"/>) and the display scale.
+    /// (0, 0) before the media has a size.
+    /// </summary>
+    (int Width, int Height) Viewport()
+    {
+        double mw = Player.Width, mh = Player.Height;
+        if (!(mw > 0 && mh > 0) || Root.XamlRoot is not { } xamlRoot || _pipeline is null) return (0, 0);
+        double nw, nh;
+        try
+        {
+            var session = _player.PlaybackSession;
+            nw = session.NaturalVideoWidth;
+            nh = session.NaturalVideoHeight;
+        }
+        catch (Exception)
+        {
+            return (0, 0);
+        }
+        if (!(nw > 0 && nh > 0)) return (0, 0);
+        double fit = Math.Min(mw / nw, mh / nh) * VideoTransform.ScaleX * xamlRoot.RasterizationScale;
+        return ((int)Math.Round(nw * fit), (int)Math.Round(nh * fit));
+    }
+
+#if DEBUG
+    /// <summary>
+    /// Debug builds only: <c>MARQUEE_DEV_STATS=1</c> in the environment (read once, here) shows the stats panel at startup, so
+    /// an agent's unattended run can check it (the planner's ruling; no flag, so the launch contract is unchanged). Never in a
+    /// check mode, whose overlays are its own.
+    /// </summary>
+    void DevStatsAtLaunch(LaunchArgs? launch)
+    {
+        if (launch is { IsCheckMode: true } || Environment.GetEnvironmentVariable("MARQUEE_DEV_STATS") != "1") return;
+        ToggleStats("dev env");
+    }
+#endif
 
     // ---- Track keys A, S, C (design "Track keys"). No-ops before the source opens, after teardown, and in the overlay check
     // (where real subtitles stay off, as for the panel's picks). ----
@@ -2358,7 +2521,10 @@ public sealed partial class MainWindow : Window
                 return false;
             }
             _hdrTarget = t;
-            AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={_display.IsHdrEnabled(t)} " +
+            // Read before PrepareFor (which may switch it): whether HDR was already on, for the stats panel's Colour row.
+            bool enabled = _display.IsHdrEnabled(t);
+            _hdrAlreadyOn = enabled;
+            AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={enabled} " +
                 $"contentIsHdr={contentIsHdr} displayKind={displayKind} " +
                 $"(worker thread {Environment.CurrentManagedThreadId}, UI thread {uiThread})");
             var stableId = _display.StableId(t);
@@ -2446,6 +2612,7 @@ public sealed partial class MainWindow : Window
         {
             if (_display.TargetForWindow(_hwnd) is not { } t || t == _hdrTarget) return false;
             _hdrTarget = t;
+            _hdrAlreadyOn = _display.IsHdrEnabled(t); // the new display's own setting, before MoveTo may switch it
             _hdr.MoveTo(t, contentIsHdr);
             return true;
         });
@@ -2614,6 +2781,12 @@ public sealed partial class MainWindow : Window
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
         Teardown("seek test stop", () => _seekTest?.Stop());
         Teardown("volume check stop", () => _volumeCheck?.Stop());
+        // Before the player and the source go: the stats tick reads both.
+        Teardown("stats stop", () =>
+        {
+            _statsTimer.Stop();
+            _stats.Show(false);
+        });
         Teardown("panel shutdown", () =>
         {
             _panel.Picked -= OnPanelPicked;
