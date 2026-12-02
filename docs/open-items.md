@@ -221,8 +221,8 @@ engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
 
 - A TS stream whose SPS/PPS change mid-stream: D3's cache keeps the first parameter set.
 - A corrupt range inside the AAC peek at open now fails Open (the peek reads ahead at open to tell ADTS from raw AAC).
-- D3's prefix after the AUD applies to Dolby Vision streams too; a DV stream that played before is an owner check, and there is no
-  exact-bytes DV profile 8.1 keyframe test yet.
+- D3's prefix after the AUD applies to Dolby Vision streams too; a DV stream that played before is an owner check (an exact-bytes
+  DV profile 8.1 keyframe test covers the order: AUD, VPS/SPS/PPS, IDR, RPU).
 
 ### Tests
 

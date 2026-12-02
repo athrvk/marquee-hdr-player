@@ -378,6 +378,91 @@ public class VideoFormatBuilderTests
 
     private static DemuxPacket Key(byte[] data) => new(0, data, TimeSpan.Zero, null, TimeSpan.Zero, true);
 
+    // ---- A Dolby Vision profile 8.1 keyframe, byte for byte (M8 final wave, B1) ----
+    // The expected bytes are written by hand, never captured from the code. docs/dolby-vision-and-atmos.md: Annex-B samples
+    // (4-byte start codes), the RPU (NAL type 62, header 0x7C 0x01) left in place, the parameter sets (VPS 32, SPS 33, PPS 34)
+    // in front of each keyframe, and the stream tagged dvhe.08 + RPU NAL type 62. The recipe says nothing about an access unit
+    // delimiter (NAL type 35, header 0x46 0x01); the HEVC spec does: it must be the access unit's first NAL unit, so the
+    // parameter sets go right behind it (D3). Order: AUD, VPS, SPS, PPS, IDR (type 19, header 0x26 0x01), RPU.
+
+    // hvcC with one tiny VPS/SPS/PPS each (see HvcC): 0x40 0x01 0x77, 0x42 0x01 0x77, 0x44 0x01 0x77; NAL lengths in 4 bytes.
+    private static readonly byte[] DvKeyframeWithAud =
+    [
+        0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50,             // AUD
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x77,             // VPS
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x77,             // SPS
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0x77,             // PPS
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x11, 0x22, // IDR_W_RADL
+        0x00, 0x00, 0x00, 0x01, 0x7C, 0x01, 0x19, 0x08, 0x09, // Dolby Vision RPU (NAL 62)
+    ];
+
+    private static readonly byte[] DvKeyframeWithoutAud =
+    [
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x77,             // VPS
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x77,             // SPS
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0x77,             // PPS
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x11, 0x22, // IDR_W_RADL
+        0x00, 0x00, 0x00, 0x01, 0x7C, 0x01, 0x19, 0x08, 0x09, // Dolby Vision RPU (NAL 62)
+    ];
+
+    private static VideoPlan DvProfile81(byte[]? extradata = null)
+    {
+        var plan = VideoFormatBuilder.Build(Video("hevc", Pq, P81, extradata), dolbyVisionInstalled: true);
+        Assert.Equal("dvhe.08", plan.Properties.Properties[CodecString]);
+        Assert.Equal(62u, plan.Properties.Properties[RpuNal]);
+        return plan;
+    }
+
+    [Fact]
+    public void A_dv_profile_81_mkv_keyframe_with_an_aud_is_aud_then_parameter_sets_then_idr_then_rpu()
+    {
+        // Matroska: length-prefixed NAL units (a disc remux keeps the AUD).
+        byte[] packet =
+        [
+            0x00, 0x00, 0x00, 0x03, 0x46, 0x01, 0x50,
+            0x00, 0x00, 0x00, 0x05, 0x26, 0x01, 0xAF, 0x11, 0x22,
+            0x00, 0x00, 0x00, 0x05, 0x7C, 0x01, 0x19, 0x08, 0x09,
+        ];
+        Assert.Equal(DvKeyframeWithAud, DvProfile81().ToSample(Key(packet)));
+    }
+
+    [Fact]
+    public void A_dv_profile_81_mkv_keyframe_without_an_aud_is_parameter_sets_then_idr_then_rpu()
+    {
+        byte[] packet =
+        [
+            0x00, 0x00, 0x00, 0x05, 0x26, 0x01, 0xAF, 0x11, 0x22,
+            0x00, 0x00, 0x00, 0x05, 0x7C, 0x01, 0x19, 0x08, 0x09,
+        ];
+        Assert.Equal(DvKeyframeWithoutAud, DvProfile81().ToSample(Key(packet)));
+    }
+
+    [Fact]
+    public void A_dv_profile_81_ts_keyframe_with_and_without_an_aud_comes_out_the_same()
+    {
+        // MPEG-TS: Annex-B extradata (the same VPS/SPS/PPS) and Annex-B packets.
+        byte[] extradata =
+        [
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x77,
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x77,
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0x77,
+        ];
+        var plan = DvProfile81(extradata);
+        byte[] withAud =
+        [
+            0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50,
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x11, 0x22,
+            0x00, 0x00, 0x00, 0x01, 0x7C, 0x01, 0x19, 0x08, 0x09,
+        ];
+        byte[] withoutAud =
+        [
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x11, 0x22,
+            0x00, 0x00, 0x00, 0x01, 0x7C, 0x01, 0x19, 0x08, 0x09,
+        ];
+        Assert.Equal(DvKeyframeWithAud, plan.ToSample(Key(withAud)));
+        Assert.Equal(DvKeyframeWithoutAud, plan.ToSample(Key(withoutAud)));
+    }
+
     [Fact]
     public void Unsupported_codec_throws()
     {
