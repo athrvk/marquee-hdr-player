@@ -783,7 +783,10 @@ flowchart LR
   decoder), `Windows decoder` (AAC or MP3 compressed to Windows' own) or `decoded to PCM` (FFmpeg).
 - **Source** is `Stremio` (the local server), `Web` or `File`.
 - **The panel** is dim text with no backing, at the top-right so it never prints over the Buffering or opening line, the notices or
-  the cards (those use the top-left). It sits at z 25: over the bottom bar, under the cards and the track panel. It doesn't pause,
+  the cards (those use the top-left). While it shows, those (and the first-run card and the ready screen) keep 48 px left of its
+  laid-out left edge: `StatsPanel.LeftEdge` → `MainWindow.KeepTextLeftOfStats` → `ScreenView.KeepTextLeftOf` and
+  `ReadyScreen.KeepLeftOf` set each one's `MaxWidth`, and the card's title and the Finished line wrap to two lines. Hidden, the
+  limit is lifted. It sits at z 25: over the bottom bar, under the cards and the track panel. It doesn't pause,
   dim or take keys; only its `[×]` takes the pointer. `I`, the `[×]` and the menu toggle it, and it stays across items. On a
   narrow window it keeps to 45 % of the window's width (at least 300 px): a longer value ends in `…`.
 - **Copy debug info** copies the panel's rows plus the version and time, each line through `LogMasker.Mask`. It never includes the

@@ -13,7 +13,7 @@ namespace Marquee.App;
 /// <see cref="HoverStyle"/>: "Open file" (M6: Windows' file picker) and "Setup", which reopens the first-run card. The
 /// first-run card takes this place while it is open (<see cref="Hide"/>, then <see cref="Show"/>). Only the text and the
 /// links take the pointer: a click anywhere else reaches the picture layer as before (a double-click still toggles full
-/// screen). UI thread only.
+/// screen). While the stats panel shows, the block keeps left of it (<see cref="KeepLeftOf"/>). UI thread only.
 /// </summary>
 sealed class ReadyScreen
 {
@@ -23,6 +23,7 @@ sealed class ReadyScreen
     public const string Line = "Play something in Stremio, or drop a video here";
 
     readonly StackPanel _panel;
+    readonly TextBlock _line;
 
     public ReadyScreen(Grid root)
     {
@@ -45,7 +46,7 @@ sealed class ReadyScreen
             // The Display face's side bearing at 56 px: pulled left so its stem lines up with the line and the link below.
             Margin = new Thickness(-3, 0, 0, 0),
         });
-        _panel.Children.Add(new TextBlock
+        _line = new TextBlock
         {
             Text = Line,
             FontFamily = new FontFamily(IntermissionCard.TextFont),
@@ -53,7 +54,8 @@ sealed class ReadyScreen
             Foreground = IntermissionCard.White,
             Opacity = 0.62,
             Margin = new Thickness(0, 8, 0, 0),
-        });
+        };
+        _panel.Children.Add(_line);
         var links = new StackPanel
         {
             Orientation = Orientation.Horizontal,
@@ -83,6 +85,16 @@ sealed class ReadyScreen
     public void Show() => _panel.Visibility = Visibility.Visible;
 
     public void Hide() => _panel.Visibility = Visibility.Collapsed;
+
+    /// <summary>
+    /// Keeps the block left of <paramref name="right"/> (a window x: the stats panel's left edge less the gap; the line wraps
+    /// there), or lifts the limit for null, so the block is exactly as before.
+    /// </summary>
+    public void KeepLeftOf(double? right)
+    {
+        _panel.MaxWidth = right is { } r ? Math.Max(0, r - _panel.Margin.Left) : double.PositiveInfinity;
+        _line.TextWrapping = right is null ? TextWrapping.NoWrap : TextWrapping.Wrap;
+    }
 
     /// <summary>
     /// A link, not a button: no outline, a glyph and the label (the buttons' 14 px semi-bold), dimmer than the line, with the

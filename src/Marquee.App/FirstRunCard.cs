@@ -172,6 +172,13 @@ sealed class FirstRunCard
     /// <summary>The card's left text edge (the cards' margin).</summary>
     public static double Left => TextLeft;
 
+    /// <summary>
+    /// Keeps the whole card, its backing included, left of <paramref name="right"/> (a window x: the stats panel's left edge
+    /// less the gap): narrower than its 680 px there, its lines wrap. Null lifts the limit (680 px, as before).
+    /// </summary>
+    public void KeepLeftOf(double? right) =>
+        _panel.MaxWidth = right is { } r ? Math.Max(0, r - _panel.Margin.Left) : double.PositiveInfinity;
+
     /// <summary>Fills the card before it shows (its visibility is the screen model's, through the view).</summary>
     /// <param name="isDefault">Marquee is the user's <c>.m3u</c> default: step 2's numeral is a ✓.</param>
     /// <param name="autoHdr">The auto-HDR consent in effect.</param>

@@ -136,6 +136,7 @@ public sealed partial class MainWindow : Window
     // target; read through HdrUserOn). A failing tick is logged once.
     bool _statsFailing;
     readonly StatsPanel _stats;
+    bool _statsTextHeld;
     readonly StatsModel _statsModel = new(TimeProvider.System);
     readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _statsTimer;
     int _seeksLanded;
@@ -190,6 +191,7 @@ public sealed partial class MainWindow : Window
         _panel.Picked += OnPanelPicked;
         _stats = new StatsPanel(Root);
         _stats.CloseClicked += () => ToggleStats("[×]");
+        _stats.LeftEdgeChanged += KeepTextLeftOfStats;
         _statsTimer = DispatcherQueue.CreateTimer();
         _statsTimer.Interval = TimeSpan.FromSeconds(1);
         _statsTimer.IsRepeating = true;
@@ -555,6 +557,7 @@ public sealed partial class MainWindow : Window
         _ready.SetupClicked += () => ShowFirstRun("the Setup link");
         _ready.OpenClicked += () => OpenPicker("the Open file link");
         _view.ReadyBottom = () => _ready?.Bottom; // a drop's notice goes below the block
+        _ready.KeepLeftOf(StatsTextRight()); // the panel may already show
         _ready.Show();
         _screen.SetReady(true);
         AppLog.Info("ready screen shown");
@@ -1462,6 +1465,31 @@ public sealed partial class MainWindow : Window
         RenderStats();
         _statsTimer.Start();
         AppLog.Info($"stats: shown ({why})");
+    }
+
+    /// <summary>The space kept between the top-left text and the stats panel (the owner's ruling after the M7 check).</summary>
+    const double StatsGap = 48;
+
+    /// <summary>The x the top-left text keeps left of while the stats panel shows (its left edge less the gap), else null.</summary>
+    double? StatsTextRight() => _stats.LeftEdge is { } edge ? edge - StatsGap : null;
+
+    /// <summary>
+    /// The stats panel showed, hid, or its left edge moved (UI thread): the cards, the ready screen and the top-left lines keep
+    /// left of it, wrapping or trimming there, and are exactly as before once it hides.
+    /// </summary>
+    void KeepTextLeftOfStats()
+    {
+        var right = StatsTextRight();
+        bool was = _statsTextHeld;
+        _statsTextHeld = right is not null;
+        _view.KeepTextLeftOf(right);
+        _ready?.KeepLeftOf(right);
+        var line = right is { } r
+            ? $"stats: the top-left text keeps left of x={r:0} (the panel starts at {_stats.LeftEdge:0})"
+            : "stats: the top-left text has the window's width again";
+        // Once when the hold starts or ends; each move of the edge after that only with --log.
+        if (was != _statsTextHeld) AppLog.Info(line);
+        else AppLog.Detail(line);
     }
 
     /// <summary>

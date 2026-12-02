@@ -83,6 +83,13 @@ sealed class NoticeLine
         _text.Visibility = Visibility.Visible;
     }
 
+    /// <summary>
+    /// Keeps the line left of <paramref name="right"/> (a window x: the stats panel's left edge less the gap; a longer notice
+    /// ends in "…"), or lifts the limit for null.
+    /// </summary>
+    public void KeepLeftOf(double? right) =>
+        _text.MaxWidth = right is { } r ? Math.Max(0, r - _text.Margin.Left) : double.PositiveInfinity;
+
     /// <summary>Moves the line (shown or not) so its top is at <paramref name="top"/>: the card above it changed height.</summary>
     public void MoveTo(double top)
     {

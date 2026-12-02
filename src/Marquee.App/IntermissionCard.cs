@@ -25,6 +25,10 @@ enum RetryButton { Enabled, Disabled, Hidden }
 /// buttons sit above the bottom bar (<see cref="ZIndex"/>) and take clicks, so a click on the card never reaches the picture.
 /// M5 adds what's playing: the paused card's title block and the Finished line's title. UI thread only.
 /// </para>
+/// <para>
+/// M7: while the stats panel shows at the top-right, the card keeps to the space left of it (<see cref="KeepLeftOf"/>): its
+/// width stops short of the panel, and the title and the Finished line wrap to two lines instead of running under it.
+/// </para>
 /// </summary>
 sealed class IntermissionCard
 {
@@ -33,6 +37,10 @@ sealed class IntermissionCard
 
     readonly Border _dim;
     readonly StackPanel _card;
+    /// <summary>The card's widest while the stats panel shows (<see cref="KeepLeftOf"/>), else null: no limit.</summary>
+    double? _maxWidth;
+    /// <summary>The lines that wrap to two while the card is held left of the stats panel (the title, the Finished line).</summary>
+    readonly List<TextBlock> _wrapWhenHeld = [];
 
     public IntermissionCard(Grid root)
     {
@@ -85,10 +93,39 @@ sealed class IntermissionCard
     const double TitleMaxWidth = 900;
 
     /// <summary>
+    /// Keeps the card's text left of <paramref name="right"/> (a window x: the stats panel's left edge less the gap), or
+    /// lifts the limit for null, so the card is exactly as before. Held, the card is at most <c>right − 72</c> wide: every
+    /// line stops there (trims, or wraps where it already wraps), and the title and the Finished line wrap to at most two
+    /// lines before they trim. A card built later takes the limit in effect.
+    /// </summary>
+    public void KeepLeftOf(double? right)
+    {
+        _maxWidth = right is { } r ? Math.Max(0, r - _card.Margin.Left) : null;
+        _card.MaxWidth = _maxWidth ?? double.PositiveInfinity;
+        foreach (var line in _wrapWhenHeld) ApplyWrap(line);
+    }
+
+    /// <summary>One line, or (held left of the stats panel) up to two before the ellipsis.</summary>
+    TextBlock WrapWhenHeld(TextBlock line)
+    {
+        _wrapWhenHeld.Add(line);
+        ApplyWrap(line);
+        return line;
+    }
+
+    void ApplyWrap(TextBlock line)
+    {
+        bool held = _maxWidth is not null;
+        line.TextWrapping = held ? TextWrapping.Wrap : TextWrapping.NoWrap;
+        line.MaxLines = held ? 2 : 0;
+    }
+
+    /// <summary>
     /// "PAUSED", then the title block when <paramref name="title"/> is known (design M5 "The cards with a title"), then the
     /// chips. The block is the M1 mock-up's ramp: the title at 56 px (Display, semi-bold, one line), the episode line at 22 px
     /// (<see cref="CardModel.EpisodeLine"/>; a movie has none), the synopsis at 18 px (at most two lines, then an ellipsis),
-    /// each quieter than the one above it. Every line stops at 900 px.
+    /// each quieter than the one above it. Every line stops at 900 px (or short of the stats panel, where the title wraps to
+    /// two lines: <see cref="KeepLeftOf"/>).
     /// </summary>
     public void ShowPaused(TitleInfo? title, IReadOnlyList<Chip> chips)
     {
@@ -106,10 +143,10 @@ sealed class IntermissionCard
     }
 
     /// <summary>The title, episode line and synopsis, set tight under the caption (their own rhythm, not the card's 10 px).</summary>
-    static StackPanel TitleBlock(TitleInfo title)
+    StackPanel TitleBlock(TitleInfo title)
     {
         var block = new StackPanel { Margin = new Thickness(0, -2, 0, 0) };
-        block.Children.Add(new TextBlock
+        block.Children.Add(WrapWhenHeld(new TextBlock
         {
             Text = title.Title,
             FontFamily = new FontFamily(DisplayFont),
@@ -124,7 +161,7 @@ sealed class IntermissionCard
             // The 56 px Display face's side bearing: its stem lines up with the caption and the lines below (as the ready
             // screen's wordmark).
             Margin = new Thickness(-3, 0, 0, 0),
-        });
+        }));
         if (CardModel.EpisodeLine(title) is { } episode)
         {
             block.Children.Add(new TextBlock
@@ -176,7 +213,7 @@ sealed class IntermissionCard
         var heading = Heading(line);
         heading.MaxWidth = TitleMaxWidth;
         heading.TextTrimming = TextTrimming.CharacterEllipsis;
-        _card.Children.Add(heading);
+        _card.Children.Add(WrapWhenHeld(heading));
         if (upNext is null)
         {
             _card.Children.Add(Actions(("Watch again", () => WatchAgainClicked?.Invoke()), ("Close", () => CloseClicked?.Invoke())));
@@ -228,6 +265,7 @@ sealed class IntermissionCard
     public void Hide()
     {
         _card.Children.Clear();
+        _wrapWhenHeld.Clear();
         _card.Visibility = Visibility.Collapsed;
         _dim.Visibility = Visibility.Collapsed;
     }
@@ -235,6 +273,7 @@ sealed class IntermissionCard
     void Begin()
     {
         _card.Children.Clear();
+        _wrapWhenHeld.Clear();
         _dim.Visibility = Visibility.Visible;
         _card.Visibility = Visibility.Visible;
     }

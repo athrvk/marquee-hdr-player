@@ -29,6 +29,10 @@ namespace Marquee.App;
 /// <see cref="ErrorShown"/> still raised, but nothing else is drawn and the cursor is left alone, so the DV check sees exactly
 /// one overlay kind at a time. UI thread only, apart from the model's events.
 /// </para>
+/// <para>
+/// M7: while the stats panel shows at the top-right, the window passes its left edge less the gap
+/// (<see cref="KeepTextLeftOf"/>): the card, the first-run card, the notice line and the buffering line keep left of it.
+/// </para>
 /// </summary>
 sealed class ScreenView
 {
@@ -48,6 +52,8 @@ sealed class ScreenView
     readonly IntermissionCard? _card;
     readonly Thickness _bufferingMargin;
     bool _bufferingBelowSetup;
+    /// <summary>The x the top-left views keep left of while the stats panel shows, else null (<see cref="KeepTextLeftOf"/>).</summary>
+    double? _textRight;
     readonly FrameworkElement? _bufferingLine;
     readonly NoticeLine? _notice;
     readonly BottomBar? _bar;
@@ -143,6 +149,27 @@ sealed class ScreenView
 
     public event Action? PanelButtonClicked;
     public event Action? FullscreenButtonClicked;
+
+    /// <summary>
+    /// Keeps the top-left views (the card, the first-run card, the notice line, the buffering line) left of
+    /// <paramref name="right"/>, a window x (the stats panel's left edge less the gap), or lifts the limit for null: each is
+    /// then exactly as before. UI thread.
+    /// </summary>
+    public void KeepTextLeftOf(double? right)
+    {
+        _textRight = right;
+        _card?.KeepLeftOf(right);
+        FirstRun.KeepLeftOf(right);
+        _notice?.KeepLeftOf(right);
+        LimitBufferingLine();
+    }
+
+    /// <summary>The buffering line's widest, from its own left (it moves under the first-run card): see <see cref="KeepTextLeftOf"/>.</summary>
+    void LimitBufferingLine()
+    {
+        if (_bufferingLine is null) return;
+        _bufferingLine.MaxWidth = _textRight is { } r ? Math.Max(0, r - _bufferingLine.Margin.Left) : double.PositiveInfinity;
+    }
 
     /// <summary>The window is (true) or isn't full screen: the bar's full-screen button follows.</summary>
     public void SetFullscreen(bool fullscreen) => _bar?.SetFullscreen(fullscreen);
@@ -255,6 +282,7 @@ sealed class ScreenView
         _bufferingLine.Margin = belowSetup
             ? new Thickness(FirstRunCard.Left, FirstRun.Bottom + 24, _bufferingMargin.Right, _bufferingMargin.Bottom)
             : _bufferingMargin;
+        LimitBufferingLine(); // its left moved
     }
 
     /// <summary>The ready screen's laid-out bottom while it shows, else null (set by the window when it makes one).</summary>

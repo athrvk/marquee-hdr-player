@@ -82,6 +82,13 @@ Position   0:42:10 / 1:50:41 · seeks 3
 - **Place**: the top-right corner, 24 px in from the top and right edges, with `[×]` at its top-right. The top-left already holds
   the buffering line, the notice line, the cards and the ready screen, none with a backing, so the panel there would print over
   them (ruling at the Task 4 review, 2026-12-02). The track panel's sheet covers it while open.
+- **The top-left keeps left of it** (ruling after the owner's check, 2026-12-02: the paused card's 56 px title and synopsis ran
+  under the rows). While the panel shows, the cards (Paused, Finished, Error), the first-run card, the ready screen, the notice
+  line and the Buffering or opening line stop 48 px short of the panel's laid-out left edge: each is at most
+  `panel's left edge − 48 − its own left` wide (the panel's left edge is the window's width less its 24 px margin and its
+  width). The card's title and the Finished line wrap to at most two lines, then trim; the synopsis already wraps; other lines
+  trim. Recomputed when the panel shows, hides or changes width, and when the window resizes. Hidden, every one of them is
+  exactly as before.
 
 ## The menu
 

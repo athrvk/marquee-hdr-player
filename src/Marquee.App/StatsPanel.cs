@@ -19,7 +19,9 @@ namespace Marquee.App;
 /// graph, not a dash. Only the <c>[×]</c> button takes the pointer: the rest lets clicks through to the picture, and the
 /// panel never takes keys. At z 25: over the bottom bar, under the cards and the track panel. On a narrow window the panel
 /// keeps to <see cref="PanelWidthShare"/> of the window's width (at least <see cref="PanelMinWidth"/>), so it never spreads
-/// left over the top-left text: a value too long for its column ends in "…". UI thread only.
+/// left over the top-left text: a value too long for its column ends in "…". While shown it reports its left edge
+/// (<see cref="LeftEdge"/>): the cards, the ready screen and the top-left lines keep to the space left of it (the owner's
+/// ruling after the M7 check). UI thread only.
 /// </summary>
 sealed class StatsPanel
 {
@@ -44,6 +46,7 @@ sealed class StatsPanel
     const double LabelColumnAllowance = 80 + ColumnGap;
     const double ColumnGap = 12;
 
+    readonly Grid _root;
     readonly Grid _host;
     readonly Grid _rows;
     readonly Border _close;
@@ -57,6 +60,7 @@ sealed class StatsPanel
 
     public StatsPanel(Grid root)
     {
+        _root = root;
         // No background: the host itself is never hit-testable, so a click anywhere but [×] reaches the picture.
         _host = new Grid
         {
@@ -108,7 +112,13 @@ sealed class StatsPanel
 
         Canvas.SetZIndex(_host, ZIndex);
         root.Children.Add(_host);
-        root.SizeChanged += (_, e) => FitTo(e.NewSize.Width);
+        // The edge moves with the panel's own width (a wider value) and with the window's (a short panel keeps its width).
+        _host.SizeChanged += (_, _) => UpdateLeftEdge();
+        root.SizeChanged += (_, e) =>
+        {
+            FitTo(e.NewSize.Width);
+            UpdateLeftEdge();
+        };
         FitTo(root.ActualWidth);
     }
 
@@ -122,6 +132,31 @@ sealed class StatsPanel
         IsShown = shown;
         _host.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
         if (!shown) HoverStyle.Reset(_close);
+        UpdateLeftEdge();
+    }
+
+    /// <summary>
+    /// Where the panel starts, in whole pixels from the window's left, while it shows; null while hidden (or before the window
+    /// has a size). Before the panel's first layout it is the widest the panel can take (<see cref="PanelWidthShare"/>), so
+    /// nothing reaches under it meanwhile; its laid-out width follows.
+    /// </summary>
+    public double? LeftEdge { get; private set; }
+
+    /// <summary><see cref="LeftEdge"/> changed (shown, hidden, the panel's or the window's width).</summary>
+    public event Action? LeftEdgeChanged;
+
+    void UpdateLeftEdge()
+    {
+        double? edge = null;
+        double window = _root.ActualWidth;
+        if (IsShown && window > 0)
+        {
+            double width = _host.ActualWidth > 0 ? _host.ActualWidth : Math.Max(PanelMinWidth, window * PanelWidthShare);
+            edge = Math.Floor(window - _host.Margin.Right - width);
+        }
+        if (edge == LeftEdge) return;
+        LeftEdge = edge;
+        LeftEdgeChanged?.Invoke();
     }
 
     /// <summary>
