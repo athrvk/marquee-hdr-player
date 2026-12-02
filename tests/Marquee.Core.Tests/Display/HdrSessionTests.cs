@@ -80,6 +80,37 @@ public sealed class HdrSessionTests : IDisposable
     }
 
     [Fact]
+    public void SwitchedOn_follows_PrepareFor_and_Restore()
+    {
+        _display.Supported.Add(MonitorA);
+        using var session = NewSession();
+        Assert.False(session.SwitchedOn);
+
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+        Assert.True(session.SwitchedOn);
+
+        session.Restore();
+        Assert.False(session.SwitchedOn);
+
+        // SDR content after a switch puts it back at once.
+        Assert.True(session.PrepareFor(MonitorA, contentIsHdr: true));
+        Assert.True(session.SwitchedOn);
+        Assert.False(session.PrepareFor(MonitorA, contentIsHdr: false));
+        Assert.False(session.SwitchedOn);
+    }
+
+    [Fact]
+    public void SwitchedOn_stays_false_when_HDR_was_already_on()
+    {
+        _display.Supported.Add(MonitorA);
+        _display.Enabled.Add(MonitorA);
+        using var session = NewSession();
+
+        Assert.False(session.PrepareFor(MonitorA, contentIsHdr: true));
+        Assert.False(session.SwitchedOn);
+    }
+
+    [Fact]
     public void Hdr_already_on_is_never_touched()
     {
         _display.Supported.Add(MonitorA);

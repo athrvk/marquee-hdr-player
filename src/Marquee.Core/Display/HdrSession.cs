@@ -35,6 +35,18 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
         set => _autoSwitch = value;
     }
 
+    /// <summary>
+    /// True while this session has Windows HDR switched on for a display (from a <see cref="PrepareFor"/> that switched it
+    /// until it is restored). Safe to read from any thread.
+    /// </summary>
+    public bool SwitchedOn
+    {
+        get
+        {
+            lock (_gate) return _switched is not null;
+        }
+    }
+
     /// <summary>Gets <paramref name="target"/> ready for the content. Returns true when it switched HDR on.</summary>
     public bool PrepareFor(DisplayTarget target, bool contentIsHdr)
     {

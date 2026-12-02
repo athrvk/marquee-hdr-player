@@ -131,6 +131,33 @@ public sealed class ReadAheadSource : IByteSource, ISourceHealth
         }
     }
 
+    /// <summary>
+    /// The bytes buffered ahead of <see cref="Position"/> (the forward window the consumer has not read yet). Safe to read
+    /// from any thread, also after Dispose; it takes the gate only briefly.
+    /// </summary>
+    public long BufferedBytes
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _buffered;
+            }
+        }
+    }
+
+    /// <summary>The most this source buffers ahead, as constructed. Safe to read from any thread.</summary>
+    public long CapacityBytes
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _capacity;
+            }
+        }
+    }
+
     /// <summary>True while a consumer <see cref="Read"/> is in progress (for tests: it is then blocked waiting).</summary>
     internal bool IsReadInProgress
     {

@@ -393,6 +393,74 @@ public class ResilientHttpSourceTests
     }
 
     [Fact]
+    public void BytesDelivered_counts_every_byte_read_across_seeks()
+    {
+        var data = RandomBytes(100_000);
+        var handler = new FakeHttpHandler(data);
+        using var rig = Create(handler);
+        var source = rig.Source;
+        Assert.Equal(0, source.BytesDelivered);
+
+        Bounded(() => source.Read(new byte[10]));
+        Assert.Equal(10, source.BytesDelivered);
+        Bounded(() => source.Seek(70_000));
+        Assert.Equal(data[70_000..], Bounded(() => ReadAll(source)));
+
+        // Bytes returned, not the position: 10 before the seek and the 30 000 after it.
+        Assert.Equal(10 + 30_000, source.BytesDelivered);
+        Assert.Equal(100_000, source.Position);
+    }
+
+    [Fact]
+    public void BytesDelivered_counts_a_stalled_range_once()
+    {
+        var data = RandomBytes(1_000_000);
+        var handler = new FakeHttpHandler(data, FakeStep.StallAfter(300_000));
+        using var rig = Create(handler);
+        var (source, clock, probe) = rig;
+
+        var reader = ReadAllInBackground(source);
+        FireStall(handler, clock, hang: 1);
+        clock.AdvanceTo(probe.WaitForBackoff(1, reader) ?? throw new Xunit.Sdk.XunitException("no retry"));
+
+        Assert.Equal(data, Guard.Result(reader, "reading after the retry"));
+        Assert.Equal(data.Length, source.BytesDelivered);
+    }
+
+    [Fact]
+    public void RetryCount_counts_retrying_states()
+    {
+        // A stall, then data: the attempt number goes back to 0 once bytes flow, the count doesn't.
+        var data = RandomBytes(1_000_000);
+        var handler = new FakeHttpHandler(data, FakeStep.StallAfter(300_000));
+        using var rig = Create(handler);
+        var (source, clock, probe) = rig;
+        Assert.Equal(0, source.RetryCount);
+
+        var reader = ReadAllInBackground(source);
+        FireStall(handler, clock, hang: 1);
+        clock.AdvanceTo(probe.WaitForBackoff(1, reader) ?? throw new Xunit.Sdk.XunitException("no retry"));
+        Assert.Equal(data, Guard.Result(reader, "reading after the retry"));
+
+        Assert.IsType<SourceState.Streaming>(probe.States[^1]);
+        Assert.Equal(1, source.RetryCount);
+    }
+
+    [Fact]
+    public void RetryCount_adds_up_every_retry()
+    {
+        var data = RandomBytes(50_000);
+        var handler = new FakeHttpHandler(data, FakeStep.Refuse, FakeStep.Refuse);
+        using var rig = Create(handler, NoBackoff);
+        var (source, _, probe) = rig;
+
+        Assert.Equal(data, Guard.Result(ReadAllInBackground(source), "reading"));
+
+        Assert.Equal(2, source.RetryCount);
+        Assert.Equal(probe.States.Count(s => s is SourceState.Retrying), source.RetryCount);
+    }
+
+    [Fact]
     public void Give_up_does_not_overshoot_by_the_stall_timeout()
     {
         // Every request's headers hang. The give-up clock starts at the first failure (the first Retrying); later waits

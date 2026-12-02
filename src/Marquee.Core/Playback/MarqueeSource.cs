@@ -177,6 +177,8 @@ public sealed class MarqueeSource : IDisposable
         _openNotes = openNotes;
         Video = video;
         Tracks = tracks;
+        DvCodecString = plan?.DvCodecString;
+        DvLayersDropped = plan is not null && video?.Dovi is { Profile: 7 }; // as VideoFormatBuilder decides the drop
         var selected = audio.Count > 0 ? audio[0] : null;
         _selection = selected is null ? null : new AudioSelection(selected.Track, selected.Stream);
         StartPosition = FirstTimestamp(demuxer, video, selected?.Stream);
@@ -295,6 +297,37 @@ public sealed class MarqueeSource : IDisposable
 
     /// <summary>The selected audio track (as <see cref="Audio"/>), or null when no audio plays. Safe to read from any thread.</summary>
     public AudioTrack? SelectedAudio => Volatile.Read(ref _selection)?.Track;
+
+    /// <summary>
+    /// The Dolby Vision codec string the video was tagged with at <see cref="Open"/> (<c>dvhe.08…</c>, <c>dvhe.05…</c>), or
+    /// null when it wasn't tagged as Dolby Vision. Never changes.
+    /// </summary>
+    public string? DvCodecString { get; }
+
+    /// <summary>True for Dolby Vision profile 7, whose enhancement layer and RPU (NAL 62/63) are dropped. Never changes.</summary>
+    public bool DvLayersDropped { get; }
+
+    /// <summary>
+    /// True when the selected audio track (<see cref="SelectedAudio"/>) goes to Windows compressed, false when FFmpeg decodes
+    /// it to PCM or no audio plays. Follows an audio switch when it lands. Safe to read from any thread.
+    /// </summary>
+    public bool SelectedAudioCompressed =>
+        Volatile.Read(ref _selection) is { } s && _audioByStream[s.Stream.Index].Option.Route is AudioRoute.Compressed;
+
+    /// <summary>
+    /// The stats panel's live values: how far the pump has read ahead per lane, the byte read-ahead's fill (when the source
+    /// is a <see cref="ReadAheadSource"/>; null for a local file) and the video samples served. Callable from any thread
+    /// (the UI's) at any time: it takes the pump's and the read-ahead's locks briefly, one after the other, never reads,
+    /// and after <see cref="Dispose"/> returns <see cref="SourceSnapshot.Empty"/>.
+    /// </summary>
+    public SourceSnapshot Snapshot()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return SourceSnapshot.Empty;
+        var pump = _pump.Snapshot(); // the pump's lock, released before the read-ahead's is taken
+        var readAhead = _source as ReadAheadSource;
+        return new SourceSnapshot(
+            pump.VideoAhead, pump.AudioAhead, readAhead?.BufferedBytes, readAhead?.CapacityBytes, VideoSamplesServed);
+    }
 
     /// <summary>
     /// The file's tracks, with only the playable audio: tracks Windows takes compressed, or whose PCM decoder opened at
