@@ -102,10 +102,16 @@ public sealed partial class MainWindow
         }
     }
 
-    /// <summary>Ends the script; a bar it holds is released.</summary>
+    /// <summary>Ends the script; a bar it holds is released, and a player a snap paused is resumed (through the play intent).</summary>
     void DevStop(DevScriptRun run)
     {
         run.Done = true;
+        if (run.SnapPaused)
+        {
+            run.SnapPaused = false;
+            try { DevPlayIntent(play: true); }
+            catch (Exception ex) { AppLog.Warn($"dev script: resuming after the snap failed: {ex.GetType().Name}: {ex.Message}"); }
+        }
         if (!run.BarHeld) return;
         run.BarHeld = false;
         try { _screen.SetPointerOverBar(false); }
@@ -123,7 +129,8 @@ public sealed partial class MainWindow
         }
         else if (!ReferenceEquals(pipeline, run.Pipeline))
         {
-            // A replace's gap (no pipeline) is an item change too.
+            // A replace's gap (no pipeline) is an item change too. The paused player is gone: nothing to resume.
+            run.SnapPaused = false;
             DevStop(run);
             AppLog.Info("dev script: stopped, the item changed");
             return;
@@ -266,7 +273,7 @@ public sealed partial class MainWindow
             case DevStepKind.Snap:
                 bool done = File.Exists(DevSnapDone(run, step));
                 if (!done && Environment.TickCount64 < run.Deadline) return false;
-                if (run.SnapPaused) DevPlayIntent(play: true);
+                if (run.SnapPaused) { run.SnapPaused = false; DevPlayIntent(play: true); }
                 AppLog.Info($"dev script: snap {step.Name} {(done ? "done" : "timed out")}");
                 return true;
             case DevStepKind.Wait:
