@@ -50,6 +50,21 @@ public class SparklineTests
     }
 
     [Fact]
+    public void A_nearly_flat_series_is_drawn_at_mid_height()
+    {
+        var p = Points(7.40, 7.41, 7.39, 7.40);
+        Assert.All(p, point => Assert.Equal(H / 2, point.Y, 9));
+    }
+
+    [Fact]
+    public void A_spread_past_the_tolerance_is_scaled()
+    {
+        var p = Points(9.5, 10); // 5 % of the maximum
+        Assert.Equal(H - Sparkline.Inset - 0.95 * (H - 2 * Sparkline.Inset), p[0].Y, 9);
+        Assert.Equal(Sparkline.Inset, p[1].Y, 9);
+    }
+
+    [Fact]
     public void A_single_sample_is_flat()
     {
         Assert.Equal(H / 2, Points(7.4)[0].Y, 9);
