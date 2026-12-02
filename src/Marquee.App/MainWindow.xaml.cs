@@ -557,6 +557,7 @@ public sealed partial class MainWindow : Window
         _ready.SetupClicked += () => ShowFirstRun("the Setup link");
         _ready.OpenClicked += () => OpenPicker("the Open file link");
         _view.ReadyBottom = () => _ready?.Bottom; // a drop's notice goes below the block
+        _ready.SizeChanged += _view.PlaceNotice; // and follows it when its line wraps beside the stats panel
         _ready.KeepLeftOf(StatsTextRight()); // the panel may already show
         _ready.Show();
         _screen.SetReady(true);

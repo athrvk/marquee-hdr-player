@@ -72,7 +72,7 @@ Position   0:42:10 / 1:50:41 · seeks 3
 - **Speed**: bytes delivered by the network source per second, averaged over the last second. **Buffer**: seconds of video the pump
   holds ahead of what Media Foundation has taken (the figure that predicts a "Buffering…" line). Each keeps 60 one-second samples.
 - **The sparklines** (fix after the owner's check, 2026-12-02): a 120×14 box centred on its row's text, the newest sample at the
-  right. The line is scaled to the ring's own maximum; a flat series (a steady buffer) is drawn at mid-height, and all zero on
+  right. The line is scaled to the ring's own maximum; a flat series (a steady buffer: its spread at most 3 % of its maximum, so 7.40 / 7.41 / 7.39 s is flat) is drawn at mid-height, and all zero on
   the bottom. A faint baseline (white, 0.21 in all) runs the box's full width, so a ring that is still filling reads as a graph,
   not as a stray dash.
 - **Frames**: the viewport is the video's on-screen size. Dropped/total frames show only if Media Foundation reports them for this
@@ -83,12 +83,17 @@ Position   0:42:10 / 1:50:41 · seeks 3
   the buffering line, the notice line, the cards and the ready screen, none with a backing, so the panel there would print over
   them (ruling at the Task 4 review, 2026-12-02). The track panel's sheet covers it while open.
 - **The top-left keeps left of it** (ruling after the owner's check, 2026-12-02: the paused card's 56 px title and synopsis ran
-  under the rows). While the panel shows, the cards (Paused, Finished, Error), the first-run card, the ready screen, the notice
-  line and the Buffering or opening line stop 48 px short of the panel's laid-out left edge: each is at most
-  `panel's left edge − 48 − its own left` wide (the panel's left edge is the window's width less its 24 px margin and its
-  width). The card's title and the Finished line wrap to at most two lines, then trim; the synopsis already wraps; other lines
-  trim. Recomputed when the panel shows, hides or changes width, and when the window resizes. Hidden, every one of them is
-  exactly as before.
+  under the rows). While the panel shows, the **text** of the cards (Paused, Finished, Error), the first-run card, the ready
+  screen, the notice line and the Buffering or opening line stops 48 px short of the panel's laid-out left edge: each text line
+  is at most `panel's left edge − 48 − its own left` wide (the panel's left edge is the window's width less its 24 px margin
+  and its width). The card's title and the Finished line wrap to at most two lines, then trim; the synopsis and the first-run
+  card's lines already wrap; other lines trim. Recomputed when the panel shows, hides or changes width, and when the window
+  resizes; a notice below the ready block follows the block as its line wraps. Hidden, every one of them is exactly as before.
+- **Narrow windows** (ruling at the fix review, 2026-12-02): only text is held. The chips row, the buttons (Play next, Watch
+  again, Close, Retry, Done, Not now, Open Default apps), the ready screen's links, the first-run card's backing and switch, and
+  the buffering line's progress bar keep their sizes: on a window narrow enough (the paused card's chips below about 800 px, the
+  Finished card's buttons below about 720 px, at the panel's full share) they run under the panel's rows, but they always draw
+  whole and take their clicks. Holding them too clipped them and lost their clicks, and below about 470 px hid the card.
 
 ## The menu
 

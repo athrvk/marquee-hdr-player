@@ -164,11 +164,21 @@ sealed class ScreenView
         LimitBufferingLine();
     }
 
-    /// <summary>The buffering line's widest, from its own left (it moves under the first-run card): see <see cref="KeepTextLeftOf"/>.</summary>
+    /// <summary>
+    /// The buffering line's text at its widest, from the line's own left (it moves under the first-run card): see
+    /// <see cref="KeepTextLeftOf"/>. Only the text: the progress bar under it keeps its 220 px.
+    /// </summary>
     void LimitBufferingLine()
     {
-        if (_bufferingLine is null) return;
-        _bufferingLine.MaxWidth = _textRight is { } r ? Math.Max(0, r - _bufferingLine.Margin.Left) : double.PositiveInfinity;
+        if (_bufferingLine is not Microsoft.UI.Xaml.Controls.Panel { Children: [Microsoft.UI.Xaml.Controls.TextBlock text, ..] }) return;
+        text.HorizontalAlignment = HorizontalAlignment.Left; // held, it never centres over the wider bar
+        text.MaxWidth = _textRight is { } r ? Math.Max(0, r - _bufferingLine.Margin.Left) : double.PositiveInfinity;
+    }
+
+    /// <summary>Re-places the notice line (shown or not) for a view above it that changed height (the ready block).</summary>
+    public void PlaceNotice()
+    {
+        if (!_closed) _notice?.MoveTo(NoticeTop());
     }
 
     /// <summary>The window is (true) or isn't full screen: the bar's full-screen button follows.</summary>

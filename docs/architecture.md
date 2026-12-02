@@ -772,7 +772,7 @@ flowchart LR
 - **Once a second** the window's tick builds a `StatsInput` and gives it to `StatsModel`, which makes the rows (`Video`, `Frames`,
   `Dolby`, `Colour`, `Audio`, `Volume`, `Subtitles`, `Source`, `Speed`, `Read-ahead`, `Buffer`, `Position`). A value it can't know is
   `—`. `Speed` and `Buffer` keep their last 60 samples for the sparklines. Position counts every landed seek (`SeekLanded`).
-- **Sparklines** (`Sparkline`): newest at the right, scaled to the ring's maximum; a flat series at mid-height, all zero on the
+- **Sparklines** (`Sparkline`): newest at the right, scaled to the ring's maximum; a flat series (spread ≤ 3 % of its maximum) at mid-height, all zero on the
   bottom; drawn over a faint full-width baseline, centred on the row's text.
 - **Frames** shows the viewport only: Media Foundation doesn't report frame statistics to this player.
 - **Colour** is the user's own Windows HDR state, recorded off the UI thread when each item's display is prepared. A change in
@@ -785,8 +785,9 @@ flowchart LR
 - **The panel** is dim text with no backing, at the top-right so it never prints over the Buffering or opening line, the notices or
   the cards (those use the top-left). While it shows, those (and the first-run card and the ready screen) keep 48 px left of its
   laid-out left edge: `StatsPanel.LeftEdge` → `MainWindow.KeepTextLeftOfStats` → `ScreenView.KeepTextLeftOf` and
-  `ReadyScreen.KeepLeftOf` set each one's `MaxWidth`, and the card's title and the Finished line wrap to two lines. Hidden, the
-  limit is lifted. It sits at z 25: over the bottom bar, under the cards and the track panel. It doesn't pause,
+  `ReadyScreen.KeepLeftOf` hold each text line (a `MaxWidth`; the first-run card's fixed-width rows, a wider right margin), and
+  the card's title and the Finished line wrap to two lines. Chips, buttons and links are never held: on a narrow window they
+  run under the panel but stay whole and clickable. Hidden, the limit is lifted. It sits at z 25: over the bottom bar, under the cards and the track panel. It doesn't pause,
   dim or take keys; only its `[×]` takes the pointer. `I`, the `[×]` and the menu toggle it, and it stays across items. On a
   narrow window it keeps to 47 % of the window's width (at least 300 px): a longer value ends in `…`. (47 %, not the first 45 %,
   so a 49-character row such as the Atmos `Audio` row fits a window about 1027 px wide.)
