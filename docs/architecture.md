@@ -70,7 +70,7 @@ The rule of thumb: **every decision lives in Core and is unit-tested**; the app 
 | `src/Marquee.Core/Tracks` | `TrackCatalog`, `TrackRanking`, `TrackSelection`, `TrackCycle`, `PanelModel`, `LanguageTag` |
 | `src/Marquee.Core/Subtitles` | `SubtitleDecoder`, `SubtitleText` (plain text), `SubtitleCue`, `CueRouter`; the subtitle files next to a video: `SidecarFiles` (find and label), `SidecarReader`, `SubtitleEncoding` |
 | `src/Marquee.Core/Screen` | `ScreenModel`, `CardModel`, `Notices`, `VolumeCurve`, `ContextMenuModel` |
-| `src/Marquee.Core/Stats` | `StatsInput` (one snapshot of the probes), `StatsModel` (rows and graphs), `SampleRing` (60 one-second samples) |
+| `src/Marquee.Core/Stats` | `StatsInput` (one snapshot of the probes), `StatsModel` (rows and graphs), `SampleRing` (60 one-second samples), `Sparkline` (the graphs' points) |
 | `src/Marquee.Core/Display` | Auto-HDR: `HdrSession`, `HdrContent`, `WindowsHdrDisplay` |
 | `src/Marquee.Core/AppData` | `AppPaths` (every path in one place), `FirstRunStore` (first-run state and the auto-HDR consent) |
 | `src/Marquee.Core/Identity` | `TitleChain`, `ReleaseName`, `CinemetaClient` and its cache: what is playing; `NextEpisode`: the next file in the folder |
@@ -772,6 +772,8 @@ flowchart LR
 - **Once a second** the window's tick builds a `StatsInput` and gives it to `StatsModel`, which makes the rows (`Video`, `Frames`,
   `Dolby`, `Colour`, `Audio`, `Volume`, `Subtitles`, `Source`, `Speed`, `Read-ahead`, `Buffer`, `Position`). A value it can't know is
   `—`. `Speed` and `Buffer` keep their last 60 samples for the sparklines. Position counts every landed seek (`SeekLanded`).
+- **Sparklines** (`Sparkline`): newest at the right, scaled to the ring's maximum; a flat series at mid-height, all zero on the
+  bottom; drawn over a faint full-width baseline, centred on the row's text.
 - **Frames** shows the viewport only: Media Foundation doesn't report frame statistics to this player.
 - **Colour** is the user's own Windows HDR state, recorded off the UI thread when each item's display is prepared. A change in
   Windows Settings mid-playback shows from the next item; until a prepare records it (or with no display target) it reads

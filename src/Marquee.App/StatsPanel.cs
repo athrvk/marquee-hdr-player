@@ -13,8 +13,10 @@ namespace Marquee.App;
 /// Stats for nerds (design M7 "The panel"): labelled rows at the top-right (the top-left is the cards', the notice's and
 /// the buffering line's, none of which has a backing), in a monospace face at 13 px, white at the
 /// controls' rest opacity with the subtitle line's soft dark shadow, and no backing (nothing bright over Dolby Vision). The
-/// <c>Speed</c> and <c>Buffer</c> rows carry a 120×18 sparkline of their last samples (white at 60%, 1 px, scaled to the
-/// ring's own maximum). Only the <c>[×]</c> button takes the pointer: the rest lets clicks through to the picture, and the
+/// <c>Speed</c> and <c>Buffer</c> rows carry a 120×14 sparkline of their last samples, centred on the row's text: the line in
+/// white at 60%, 1 px (<see cref="Sparkline"/>: scaled to the ring's own maximum, a flat series at mid-height, newest at the
+/// right), over a faint baseline across the whole box (white at 21% in all), so a ring that is still filling reads as a
+/// graph, not a dash. Only the <c>[×]</c> button takes the pointer: the rest lets clicks through to the picture, and the
 /// panel never takes keys. At z 25: over the bottom bar, under the cards and the track panel. On a narrow window the panel
 /// keeps to <see cref="PanelWidthShare"/> of the window's width (at least <see cref="PanelMinWidth"/>), so it never spreads
 /// left over the top-left text: a value too long for its column ends in "…". UI thread only.
@@ -26,8 +28,11 @@ sealed class StatsPanel
     const string Font = "Cascadia Mono, Consolas";
     const double TextSize = 13;
     const double TextLineHeight = 18;
-    const double GraphWidth = 120, GraphHeight = 18;
+    /// <summary>Shorter than the row's 18 px line, so the box sits inside its own row, centred on the text.</summary>
+    const double GraphWidth = 120, GraphHeight = 14;
     const double GraphOpacity = 0.6;
+    /// <summary>The baseline's own opacity, inside the graph's: 0.35 × 0.6 = 0.21 in all (at most 0.25 over Dolby Vision).</summary>
+    const double BaselineOpacity = 0.35;
     /// <summary>A graph row's value is at least this wide, so its graph doesn't move as the figure changes ("12.3 MB/s").</summary>
     const double GraphValueWidth = 92;
     /// <summary>The panel's widest share of the window's width, and the narrowest it is ever held to.</summary>
@@ -149,7 +154,13 @@ sealed class StatsPanel
             value.TextTrimming = TextTrimming.CharacterEllipsis;
             var labelHost = Shadowed(label);
             var valueHost = Shadowed(value);
-            var valueCell = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, IsHitTestVisible = false };
+            var valueCell = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 12,
+                VerticalAlignment = VerticalAlignment.Center, // the graph's box centres on the text's line
+                IsHitTestVisible = false,
+            };
             valueCell.Children.Add(valueHost);
             Grid.SetRow(labelHost, row);
             Grid.SetRow(valueCell, row);
@@ -207,26 +218,12 @@ sealed class StatsPanel
             : _valueMaxWidth;
     }
 
-    /// <summary>
-    /// The sparkline's points: the newest sample at the right edge, one step per second back to the ring's length, scaled so
-    /// the ring's maximum touches the top (all zero or none: a flat line on the bottom, or nothing). Inset by half the stroke.
-    /// </summary>
+    /// <summary>The sparkline's points (<see cref="Sparkline.Points"/>), in the graph's box.</summary>
     static PointCollection Points(IReadOnlyList<double> values)
     {
         var points = new PointCollection();
-        if (values.Count == 0) return points;
-        double max = 0;
-        foreach (var v in values) if (v > max) max = v;
-        const double inset = 0.5;
-        double step = (GraphWidth - 2 * inset) / (StatsModel.RingLength - 1);
-        double right = GraphWidth - inset, bottom = GraphHeight - inset, span = GraphHeight - 2 * inset;
-        for (int i = 0; i < values.Count; i++)
-        {
-            double x = right - (values.Count - 1 - i) * step;
-            double v = double.IsFinite(values[i]) && values[i] > 0 ? values[i] : 0;
-            double y = max > 0 ? bottom - v / max * span : bottom;
+        foreach (var (x, y) in Sparkline.Points(values, GraphWidth, GraphHeight, StatsModel.RingLength))
             points.Add(new Windows.Foundation.Point(x, y));
-        }
         return points;
     }
 
@@ -254,6 +251,9 @@ sealed class StatsPanel
         IsHitTestVisible = false,
     };
 
+    /// <summary>
+    /// The graph's box, centred on its row: the faint baseline across the whole width (zero's level), then the line over it.
+    /// </summary>
     static FrameworkElement Graph(Polyline line)
     {
         var canvas = new Canvas
@@ -264,6 +264,18 @@ sealed class StatsPanel
             IsHitTestVisible = false,
             Opacity = GraphOpacity,
         };
+        double bottom = GraphHeight - Sparkline.Inset;
+        canvas.Children.Add(new Line
+        {
+            X1 = 0,
+            Y1 = bottom,
+            X2 = GraphWidth,
+            Y2 = bottom,
+            Stroke = new SolidColorBrush(Colors.White),
+            StrokeThickness = 1,
+            Opacity = BaselineOpacity,
+            IsHitTestVisible = false,
+        });
         canvas.Children.Add(line);
         return canvas;
     }

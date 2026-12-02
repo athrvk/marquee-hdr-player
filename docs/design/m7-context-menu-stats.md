@@ -71,6 +71,10 @@ Position   0:42:10 / 1:50:41 · seeks 3
   Read-ahead read `—`).
 - **Speed**: bytes delivered by the network source per second, averaged over the last second. **Buffer**: seconds of video the pump
   holds ahead of what Media Foundation has taken (the figure that predicts a "Buffering…" line). Each keeps 60 one-second samples.
+- **The sparklines** (fix after the owner's check, 2026-12-02): a 120×14 box centred on its row's text, the newest sample at the
+  right. The line is scaled to the ring's own maximum; a flat series (a steady buffer) is drawn at mid-height, and all zero on
+  the bottom. A faint baseline (white, 0.21 in all) runs the box's full width, so a ring that is still filling reads as a graph,
+  not as a stray dash.
 - **Frames**: the viewport is the video's on-screen size. Dropped/total frames show only if Media Foundation reports them for this
   player; otherwise the row shows the viewport alone (no invented number).
 - **Close**: `[×]`, `I` again, or the menu item. The panel isn't a card: it doesn't pause, dim, or take keys, and the bar, cards and
