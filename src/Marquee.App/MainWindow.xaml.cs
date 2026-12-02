@@ -115,6 +115,7 @@ public sealed partial class MainWindow : Window
     int _userSeeks;
     // M6 (design "Opening a file"): the item's last open failed in a way a Retry can't help (a file that can't be opened,
     // a dropped or picked playlist with nothing to play), so its error card has Close only. A replacement clears it (UI thread).
+    // FailedBeforeOpenLine also sets it from a Media Foundation thread (MediaFailed): written and read there with Volatile.
     bool _noRetry;
     // M6, Up next (design "Up next"): the next episode in the current local file's folder, found off the open path at the
     // item's first open (UI thread; null while unknown, for a stream, or when none is clearly next). The scan's token: a
@@ -191,7 +192,7 @@ public sealed partial class MainWindow : Window
         // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
         // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
-            () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !_noRetry);
+            () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !Volatile.Read(ref _noRetry));
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowPlaybackError);
         _panel = new TrackPanel(Root);
@@ -1836,8 +1837,11 @@ public sealed partial class MainWindow : Window
 
     void DevPicturesTick()
     {
-        if (_closed || _devPictures == DevPicturesStep.Done || _pipeline is not { } pipeline) return;
+        if (_closed || _devPictures == DevPicturesStep.Done) return;
+        var pipeline = _pipeline;
+        if (pipeline is null && _devPicturesPipeline is null) return; // the first item isn't open yet
         _devPicturesPipeline ??= pipeline;
+        // Once it has its item, no pipeline (a replace's gap) is an item change too: a held bar is released at once.
         if (!ReferenceEquals(pipeline, _devPicturesPipeline))
         {
             if (_devPictures == DevPicturesStep.ReleaseBar) _screen.SetPointerOverBar(false);
@@ -1847,6 +1851,7 @@ public sealed partial class MainWindow : Window
         }
         if (ShownTimes() is not { Position: var at }) return;
         double s = at.TotalSeconds;
+        // A step advances even when its ScrubTo or S press is a no-op: the next one never waits for it.
         switch (_devPictures)
         {
             case DevPicturesStep.HoldBar when s >= 2.5:
@@ -3270,18 +3275,20 @@ public sealed partial class MainWindow : Window
     /// <c>MediaOpened</c> never opened, so a Retry can't make it play: it reads <see cref="ErrorMessages.CantOpenFile"/> with no
     /// Retry (planner ruling). After the item opened, the failure keeps its own line and Retry.
     /// </summary>
-    void ShowPlaybackError(string message) => ShowError(FailedBeforeOpenLine("the source failed") ?? message);
+    void ShowPlaybackError(string message) => ShowError(FailedBeforeOpenLine($"source failed: {message}") ?? message);
 
     /// <summary>
     /// For a failure now: <see cref="ErrorMessages.CantOpenFile"/> (and no Retry from here on) when the current item is a local
-    /// file that has not yet had its <c>MediaOpened</c>; otherwise null. Logs the reason once per failure.
+    /// file that has not yet had its <c>MediaOpened</c>; otherwise null. Logs the reason once per failure. Called on the UI
+    /// thread (a source failure) and on a Media Foundation thread (MediaFailed), so <c>_noRetry</c> is read and written with
+    /// <see cref="Volatile"/> here.
     /// </summary>
     string? FailedBeforeOpenLine(string reason)
     {
         if (_launch?.Source is not { } source || !LocalSource.IsLocal(source) || Volatile.Read(ref _openedOnce) != 0) return null;
-        if (!_noRetry)
+        if (!Volatile.Read(ref _noRetry))
             AppLog.Info($"open: the file isn't playable media (failed before it opened): {reason}");
-        _noRetry = true;
+        Volatile.Write(ref _noRetry, true);
         return ErrorMessages.CantOpenFile;
     }
 
