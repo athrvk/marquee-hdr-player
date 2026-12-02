@@ -19,7 +19,6 @@ public sealed class StatsModel(TimeProvider clock)
     private const string Dash = "—";
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
-    private string? _location;
     private long? _lastBytes;
     private DateTimeOffset _lastBytesAt;
     private double? _lastSpeed;
@@ -40,10 +39,15 @@ public sealed class StatsModel(TimeProvider clock)
     public void Tick(StatsInput input)
     {
         var now = clock.GetUtcNow();
-        _location = input.Location;
         var kind = SourceKind(input.Location);
+        var videoAhead = input.VideoAhead is TimeSpan va ? (va < TimeSpan.Zero ? TimeSpan.Zero : va) : (TimeSpan?)null;
 
-        if (input.BytesDelivered is long bytes)
+        if (input.BytesDelivered is not long bytes)
+        {
+            _lastBytes = null; // no counter this tick: no stale speed, no delta against an old baseline later
+            _lastSpeed = null;
+        }
+        else
         {
             if (_lastBytes is long prev && bytes >= prev)
             {
@@ -62,7 +66,7 @@ public sealed class StatsModel(TimeProvider clock)
             _lastBytesAt = now;
         }
 
-        if (input.VideoAhead is TimeSpan ahead) Buffer.Add(ahead.TotalSeconds);
+        if (videoAhead is TimeSpan ahead) Buffer.Add(ahead.TotalSeconds);
 
         var speedText = kind == "File" || _lastSpeed is null
             ? Dash
@@ -82,8 +86,8 @@ public sealed class StatsModel(TimeProvider clock)
             new("Subtitles", SubtitleRow(input)),
             new("Source", SourceRow(kind, input.Retries)),
             new("Speed", speedText),
-            new("Read-ahead", ReadAheadRow(input)),
-            new("Buffer", input.VideoAhead is TimeSpan b ? string.Create(Inv, $"{b.TotalSeconds:0.0} s") : Dash),
+            new("Read-ahead", kind == "File" ? Dash : ReadAheadRow(input)),
+            new("Buffer", videoAhead is TimeSpan b ? string.Create(Inv, $"{b.TotalSeconds:0.0} s") : Dash),
             new("Position", PositionRow(input)),
         ];
     }
@@ -93,9 +97,6 @@ public sealed class StatsModel(TimeProvider clock)
         var sb = new StringBuilder();
         foreach (var row in Rows)
             sb.AppendLine(LogMasker.Mask($"{row.Label,-10} {row.Value}", userProfile));
-        // Not a panel row: the masked location helps a bug report (ids and query are stripped, local paths keep a file name).
-        if (!string.IsNullOrWhiteSpace(_location))
-            sb.AppendLine(LogMasker.Mask($"{"Location",-10} {_location}", userProfile));
         sb.AppendLine(LogMasker.Mask($"Marquee {version}", userProfile));
         sb.AppendLine(LogMasker.Mask(clock.GetLocalNow().ToString("yyyy-MM-dd HH:mm:ss", Inv), userProfile));
         return sb.ToString();

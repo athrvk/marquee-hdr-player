@@ -11,7 +11,8 @@ public sealed class SampleRing(int capacity)
         _values.Add(value);
     }
 
-    public IReadOnlyList<double> Values => _values;
+    /// <summary>A snapshot, oldest first; a later <see cref="Add"/> never changes it.</summary>
+    public IReadOnlyList<double> Values => _values.ToArray();
 
     public int Count => _values.Count;
 

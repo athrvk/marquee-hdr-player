@@ -319,17 +319,60 @@ public class StatsModelTests
         var text = m.DebugText("1.2.3", profile);
         var text2 = m2.DebugText("1.2.3", profile);
 
+        // The stream location never reaches the debug text at all.
         Assert.DoesNotContain(hex, text);
         Assert.DoesNotContain("x=1", text);
+        Assert.DoesNotContain("127.0.0.1:11470/", text);
         Assert.DoesNotContain(profile, text);
-        Assert.Contains("<id>", text);
-        Assert.Contains("?…", text);
         Assert.Contains("~", text);
 
+        Assert.DoesNotContain(hex, text2);
+        Assert.DoesNotContain("127.0.0.1:11470/", text2);
         Assert.DoesNotContain(string.Join(sep, "D:", "Media"), text2);
         Assert.DoesNotContain("Films", text2);
         Assert.Contains("Secret Name.mkv", text2);
         Assert.Contains("…\\", text2);
+    }
+
+    [Fact]
+    public void A_tick_without_a_byte_counter_drops_the_speed_and_the_baseline()
+    {
+        var clock = new FakeTimeProvider();
+        var m = new StatsModel(clock);
+        var input = Blank with { Location = "http://127.0.0.1:11470/x" };
+        m.Tick(input with { BytesDelivered = 1_000_000 });
+        clock.Advance(TimeSpan.FromSeconds(1));
+        m.Tick(input with { BytesDelivered = 2_000_000 });
+        Assert.Equal("1.0 MB/s", Row(m, "Speed"));
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        m.Tick(input with { BytesDelivered = null });
+        Assert.Equal("—", Row(m, "Speed"));
+
+        // The next counter starts a fresh baseline: no delta against the old one.
+        clock.Advance(TimeSpan.FromSeconds(1));
+        m.Tick(input with { BytesDelivered = 9_000_000 });
+        Assert.Equal(1, m.Speed.Count);
+        Assert.Equal("—", Row(m, "Speed"));
+    }
+
+    [Fact]
+    public void A_negative_video_ahead_is_clamped_to_zero()
+    {
+        var m = Tick(Blank with { VideoAhead = TimeSpan.FromSeconds(-2) });
+        Assert.Equal("0.0 s", Row(m, "Buffer"));
+        Assert.Equal([0d], m.Buffer.Values);
+    }
+
+    [Fact]
+    public void Ring_values_are_a_snapshot()
+    {
+        var ring = new SampleRing(3);
+        ring.Add(1);
+        var snapshot = ring.Values;
+        ring.Add(2);
+        Assert.Equal([1d], snapshot);
+        Assert.Equal([1d, 2d], ring.Values);
     }
 
     [Fact]
@@ -351,7 +394,11 @@ public class StatsModelTests
     {
         var clock = new FakeTimeProvider();
         var m = new StatsModel(clock);
-        var input = Blank with { Location = "movie.mkv", BytesDelivered = 100, Retries = 0 };
+        var input = Blank with
+        {
+            Location = "movie.mkv", BytesDelivered = 100, Retries = 0,
+            ReadAheadBuffered = 10_485_760, ReadAheadCapacity = 64L * 1_048_576,
+        };
         m.Tick(input);
         clock.Advance(TimeSpan.FromSeconds(1));
         m.Tick(input with { BytesDelivered = 5_000_000 });
