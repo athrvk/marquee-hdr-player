@@ -1,0 +1,222 @@
+using System.Globalization;
+
+namespace Marquee.Core.Dev;
+
+/// <summary>What a dev script step does (see <see cref="DevScript"/>).</summary>
+public enum DevStepKind { Seek, Skip, Play, Pause, Audio, Subtitle, Bar, Window, Fullscreen, State, Stats, Snap, Wait, Quit }
+
+/// <summary>
+/// One step of a dev script: its line in the file, its <c>at</c> position (null: it runs once the previous step completed),
+/// its kind, its text as written (trimmed; the driver logs it) and its arguments. Only the arguments of its kind are set:
+/// <list type="bullet">
+/// <item><see cref="Time"/>: <c>seek</c>'s target, <c>wait</c>'s length.</item>
+/// <item><see cref="Forward"/>: <c>skip</c>'s direction (the sign; one key press, so the key decides the size).</item>
+/// <item><see cref="Stream"/>: <c>audio</c>'s and <c>subtitle</c>'s stream index (null for <c>subtitle off</c>).</item>
+/// <item><see cref="On"/>: <c>bar hold</c>, <c>fullscreen on</c>.</item>
+/// <item><see cref="Width"/> x <see cref="Height"/>: <c>window</c>'s size in DIPs.</item>
+/// <item><see cref="Name"/>: <c>snap</c>'s name (a plain file name).</item>
+/// </list>
+/// </summary>
+public sealed record DevStep(int Line, TimeSpan? At, DevStepKind Kind, string Text, TimeSpan Time = default,
+    bool Forward = false, int? Stream = null, bool On = false, int Width = 0, int Height = 0, string? Name = null);
+
+/// <summary>The first error in a dev script: its line (1-based) and why.</summary>
+public sealed record DevScriptError(int Line, string Reason);
+
+/// <summary>A parsed dev script: its steps, or (with no steps) the first error.</summary>
+public sealed record DevScriptParse(IReadOnlyList<DevStep> Steps, DevScriptError? Error);
+
+/// <summary>
+/// The Debug-only dev driver's script format (the app reads it from <c>MARQUEE_DEV_SCRIPT</c> in a Debug build; the parser
+/// itself is inert). One step per line; blank lines and lines starting with <c>#</c> are skipped; keywords ignore case. A
+/// step may start with <c>at &lt;time&gt;</c>: it then waits until the playback position is at least that time.
+/// <para>
+/// Steps: <c>seek &lt;time&gt;</c>, <c>skip +N</c> / <c>skip -N</c>, <c>play</c>, <c>pause</c>, <c>audio &lt;stream&gt;</c>,
+/// <c>subtitle &lt;stream&gt;</c> / <c>subtitle off</c>, <c>bar hold</c> / <c>bar release</c>, <c>window &lt;w&gt;x&lt;h&gt;</c>,
+/// <c>fullscreen on</c> / <c>fullscreen off</c>, <c>state</c>, <c>stats</c>, <c>snap &lt;name&gt;</c>, <c>wait &lt;seconds&gt;</c>,
+/// <c>quit</c>.
+/// </para>
+/// <para>
+/// A time is seconds (<c>95</c>, <c>95.5</c>), <c>mm:ss</c> or <c>hh:mm:ss[.fff]</c> (the last part may have a fraction;
+/// seconds and, with hours, minutes are below 60). Invariant culture: no sign, no exponent, a point for the fraction.
+/// </para>
+/// </summary>
+public static class DevScript
+{
+    /// <summary>Parses <paramref name="text"/>: every step, or the first error with its line number (and no steps).</summary>
+    public static DevScriptParse Parse(string text)
+    {
+        var steps = new List<DevStep>();
+        var lines = text.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i].Trim();
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            var (step, error) = ParseLine(i + 1, line);
+            if (error is not null) return new DevScriptParse([], error);
+            steps.Add(step!);
+        }
+        return new DevScriptParse(steps, null);
+    }
+
+    /// <summary>One line's step, or its error.</summary>
+    private readonly record struct LineResult(DevStep? Step, DevScriptError? Error);
+
+    private static LineResult ParseLine(int number, string line)
+    {
+        LineResult Fail(string reason) => new(null, new DevScriptError(number, reason));
+        static LineResult Ok(DevStep step) => new(step, null);
+
+        var words = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        int next = 0;
+        TimeSpan? at = null;
+        if (Is(words[0], "at"))
+        {
+            if (words.Length < 3) return Fail("missing argument: at needs a time and a step");
+            if (!TryParseTime(words[1], out var when)) return Fail($"bad time \"{words[1]}\"");
+            at = when;
+            next = 2;
+        }
+
+        var keyword = words[next].ToLowerInvariant();
+        var args = words[(next + 1)..];
+        var step = new DevStep(number, at, default, line);
+
+        // The arguments a step takes: exactly `count`, else a missing or an unexpected argument.
+        LineResult? Arity(int count, string what)
+        {
+            if (args.Length < count) return Fail($"missing argument: {keyword} needs {what}");
+            if (args.Length > count) return Fail($"unexpected \"{args[count]}\" after {keyword}");
+            return null;
+        }
+
+        switch (keyword)
+        {
+            case "seek" or "wait":
+            {
+                if (Arity(1, keyword == "seek" ? "a time" : "seconds") is { } f) return f;
+                if (!TryParseTime(args[0], out var time)) return Fail($"bad time \"{args[0]}\"");
+                return Ok(step with { Kind = keyword == "seek" ? DevStepKind.Seek : DevStepKind.Wait, Time = time });
+            }
+            case "skip":
+            {
+                if (Arity(1, "+N or -N") is { } f) return f;
+                var arg = args[0];
+                if (arg[0] is not ('+' or '-')) return Fail($"bad sign: skip needs +N or -N, not \"{arg}\"");
+                if (arg.Length == 1 || !TryParseTime(arg[1..], out _)) return Fail($"bad time \"{arg}\"");
+                return Ok(step with { Kind = DevStepKind.Skip, Forward = arg[0] == '+' });
+            }
+            case "play" or "pause" or "state" or "stats" or "quit":
+            {
+                if (Arity(0, "") is { } f) return f;
+                return Ok(step with
+                {
+                    Kind = keyword switch
+                    {
+                        "play" => DevStepKind.Play,
+                        "pause" => DevStepKind.Pause,
+                        "state" => DevStepKind.State,
+                        "stats" => DevStepKind.Stats,
+                        _ => DevStepKind.Quit,
+                    },
+                });
+            }
+            case "audio" or "subtitle":
+            {
+                if (Arity(1, "a stream index") is { } f) return f;
+                bool off = keyword == "subtitle" && Is(args[0], "off");
+                int? stream = null;
+                if (!off)
+                {
+                    if (!int.TryParse(args[0], NumberStyles.None, CultureInfo.InvariantCulture, out var index))
+                        return Fail($"bad stream index \"{args[0]}\"");
+                    stream = index;
+                }
+                return Ok(step with { Kind = keyword == "audio" ? DevStepKind.Audio : DevStepKind.Subtitle, Stream = stream });
+            }
+            case "bar" or "fullscreen":
+            {
+                var (yes, no) = keyword == "bar" ? ("hold", "release") : ("on", "off");
+                if (Arity(1, $"{yes} or {no}") is { } f) return f;
+                if (!Is(args[0], yes) && !Is(args[0], no)) return Fail($"bad argument \"{args[0]}\": {keyword} takes {yes} or {no}");
+                return Ok(step with { Kind = keyword == "bar" ? DevStepKind.Bar : DevStepKind.Fullscreen, On = Is(args[0], yes) });
+            }
+            case "window":
+            {
+                if (Arity(1, "a size <w>x<h>") is { } f) return f;
+                if (!TryParseSize(args[0], out var width, out var height)) return Fail($"bad size \"{args[0]}\" (<w>x<h> in DIPs)");
+                return Ok(step with { Kind = DevStepKind.Window, Width = width, Height = height });
+            }
+            case "snap":
+            {
+                if (Arity(1, "a name") is { } f) return f;
+                if (!IsPlainName(args[0])) return Fail($"bad snap name \"{args[0]}\" (letters, digits, '-', '_' and '.' only)");
+                return Ok(step with { Kind = DevStepKind.Snap, Name = args[0] });
+            }
+            default:
+                return Fail($"unknown step \"{words[next]}\"");
+        }
+    }
+
+    /// <summary>
+    /// A time: seconds (<c>95</c>, <c>95.5</c>), <c>mm:ss</c> or <c>hh:mm:ss[.fff]</c>. Only the last part may have a
+    /// fraction; the seconds, and with hours the minutes, are below 60. No sign, no exponent; invariant culture.
+    /// </summary>
+    public static bool TryParseTime(string text, out TimeSpan time)
+    {
+        time = default;
+        var parts = text.Split(':');
+        if (parts.Length > 3) return false;
+        if (!TryParseSeconds(parts[^1], out var seconds)) return false;
+        if (parts.Length > 1 && seconds >= 60) return false;
+        decimal total = seconds;
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            if (!TryParseWhole(parts[i], out var whole)) return false;
+            bool isMinutes = i == parts.Length - 2;
+            // With hours the minutes are below 60; mm:ss alone may run past an hour.
+            if (isMinutes && parts.Length == 3 && whole >= 60) return false;
+            total += whole * (isMinutes ? 60m : 3600m);
+        }
+        try { time = TimeSpan.FromTicks(decimal.ToInt64(total * TimeSpan.TicksPerSecond)); }
+        catch (OverflowException) { return false; }
+        return true;
+    }
+
+    /// <summary>Digits with an optional fraction (<c>1</c>, <c>1.25</c>; not <c>1.</c> or <c>.5</c>).</summary>
+    private static bool TryParseSeconds(string text, out decimal seconds)
+    {
+        seconds = 0;
+        int dot = text.IndexOf('.');
+        var whole = dot < 0 ? text : text[..dot];
+        var fraction = dot < 0 ? "0" : text[(dot + 1)..];
+        if (!AllDigits(whole) || !AllDigits(fraction)) return false;
+        return decimal.TryParse(text, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out seconds);
+    }
+
+    private static bool TryParseWhole(string text, out decimal value)
+    {
+        value = 0;
+        return AllDigits(text) && decimal.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value);
+    }
+
+    private static bool TryParseSize(string text, out int width, out int height)
+    {
+        width = height = 0;
+        int x = text.IndexOfAny(['x', 'X']);
+        if (x < 0) return false;
+        var (w, h) = (text[..x], text[(x + 1)..]);
+        return AllDigits(w) && AllDigits(h)
+            && int.TryParse(w, NumberStyles.None, CultureInfo.InvariantCulture, out width)
+            && int.TryParse(h, NumberStyles.None, CultureInfo.InvariantCulture, out height)
+            && width > 0 && height > 0;
+    }
+
+    private static bool AllDigits(string text) => text.Length > 0 && text.All(char.IsAsciiDigit);
+
+    /// <summary>A snap name is a plain file name (it names a PNG and a <c>.done</c> file): no separators, no <c>..</c>.</summary>
+    private static bool IsPlainName(string name) =>
+        name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && name.Trim('.').Length > 0 && !name.Contains("..");
+
+    private static bool Is(string word, string keyword) => string.Equals(word, keyword, StringComparison.OrdinalIgnoreCase);
+}
