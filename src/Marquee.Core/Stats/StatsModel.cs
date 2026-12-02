@@ -170,16 +170,31 @@ public sealed class StatsModel(TimeProvider clock)
         return text;
     }
 
+    /// <summary>
+    /// The transfer (PQ, HLG, else SDR; a stream presented as Dolby Vision, whose transfer is often unspecified, reads
+    /// <c>Dolby Vision</c>, as <see cref="Display.HdrContent.IsHdr"/> counts it HDR), the primaries, and Windows HDR.
+    /// </summary>
     private static string ColourRow(StatsInput i)
     {
         if (i.Video is null) return Dash;
         var parts = new List<string>
         {
-            i.Video.ColorTransfer switch { 16 => "PQ", 18 => "HLG", _ => "SDR" },
+            i.Video.ColorTransfer switch
+            {
+                16 => "PQ",
+                18 => "HLG",
+                _ when i.DvCodecString is not null => "Dolby Vision",
+                _ => "SDR",
+            },
         };
         var primaries = i.Video.ColorPrimaries switch { 9 => "BT.2020", 1 => "BT.709", _ => null };
         if (primaries is not null) parts.Add(primaries);
-        parts.Add(i.HdrOn ? "Windows HDR on" + (i.HdrSwitchedByMarquee ? " (auto)" : "") : "Windows HDR off");
+        parts.Add(i.HdrOn switch
+        {
+            true => "Windows HDR on" + (i.HdrSwitchedByMarquee ? " (auto)" : ""),
+            false => "Windows HDR off",
+            null => "Windows HDR " + Dash,
+        });
         return string.Join(" · ", parts);
     }
 
@@ -190,8 +205,10 @@ public sealed class StatsModel(TimeProvider clock)
         var head = new List<string> { AudioCodecName(a.CodecName) };
         var layout = a.Channels switch { 1 => "1.0", 2 => "2.0", 6 => "5.1", 8 => "7.1", > 0 => string.Create(Inv, $"{a.Channels} ch"), _ => null };
         if (layout is not null) head.Add(layout);
+        // E-AC-3 Atmos keeps its objects only when it goes to Windows compressed; FFmpeg's PCM decode is the bed alone.
         if (i.AudioTrack?.IsAtmos == true)
-            head.Add(a.CodecName.Equals("eac3", StringComparison.OrdinalIgnoreCase) ? "Atmos (JOC)" : "Atmos");
+            head.Add(!a.CodecName.Equals("eac3", StringComparison.OrdinalIgnoreCase) ? "Atmos"
+                : i.AudioCompressed ? "Atmos (JOC)" : "Atmos (JOC, bed only)");
         var parts = new List<string> { string.Join(' ', head) };
         var bitRate = i.AudioTrack?.BitRate > 0 ? i.AudioTrack.BitRate : a.BitRate;
         if (bitRate > 0) parts.Add(string.Create(Inv, $"{bitRate / 1000} kb/s"));

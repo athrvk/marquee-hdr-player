@@ -8,7 +8,7 @@ namespace Marquee.Core.Tests.Stats;
 public class StatsModelTests
 {
     private static readonly StatsInput Blank = new(
-        null, null, null, null, false, false, null, false, false, false, false, 0, 0, 80, false, null, null,
+        null, null, null, null, false, false, null, false, false, null, false, 0, 0, 80, false, null, null,
         null, null, null, null, null, TimeSpan.Zero, null, 0);
 
     private static StreamInfo Vid(string codec = "hevc", int profile = 2, int w = 3840, int h = 2160, double fps = 23.976,
@@ -111,9 +111,27 @@ public class StatsModelTests
     [InlineData(18, 9, true, false, "HLG · BT.2020 · Windows HDR on")]
     [InlineData(1, 1, false, false, "SDR · BT.709 · Windows HDR off")]
     [InlineData(0, 0, false, false, "SDR · Windows HDR off")]
-    public void Colour_row(int transfer, int primaries, bool hdrOn, bool auto, string expected)
+    [InlineData(16, 9, null, false, "PQ · BT.2020 · Windows HDR —")]
+    public void Colour_row(int transfer, int primaries, bool? hdrOn, bool auto, string expected)
     {
         var m = Tick(Blank with { Video = Vid(transfer: transfer, primaries: primaries), HdrOn = hdrOn, HdrSwitchedByMarquee = auto });
+        Assert.Equal(expected, Row(m, "Colour"));
+    }
+
+    // A stream presented as Dolby Vision is HDR whatever its transfer says (profile 5 web releases often leave it
+    // unspecified): the row names Dolby Vision rather than SDR. With PQ it still reads PQ.
+    [Theory]
+    [InlineData(5, 0, 2, "dvhe.05.06", "Dolby Vision · BT.2020 · Windows HDR on (auto)")]
+    [InlineData(8, 1, 16, "dvhe.08.06", "PQ · BT.2020 · Windows HDR on (auto)")]
+    [InlineData(5, 0, 2, null, "SDR · BT.2020 · Windows HDR on (auto)")] // not presented as DV: the base layer's own transfer
+    public void Colour_row_for_dolby_vision(int profile, int compat, int transfer, string? codecString, string expected)
+    {
+        var v = Vid(transfer: transfer, primaries: 9, dovi: new DoviConfig(profile, 6, compat, true, false));
+        var m = Tick(Blank with
+        {
+            Video = v, DolbyVisionInstalled = codecString is not null, DvCodecString = codecString,
+            HdrOn = true, HdrSwitchedByMarquee = true,
+        });
         Assert.Equal(expected, Row(m, "Colour"));
     }
 
@@ -128,6 +146,13 @@ public class StatsModelTests
             Audio = Aud(), AudioTrack = Track(true), AudioCompressed = true, DolbyDecoderPresent = true,
         });
         Assert.Equal("E-AC-3 5.1 Atmos (JOC) · 768 kb/s · to Windows (Dolby decoder)", Row(m, "Audio"));
+    }
+
+    [Fact]
+    public void Audio_row_atmos_decoded_to_pcm_is_bed_only()
+    {
+        var m = Tick(Blank with { Audio = Aud(), AudioTrack = Track(true), AudioCompressed = false });
+        Assert.Equal("E-AC-3 5.1 Atmos (JOC, bed only) · 768 kb/s · decoded to PCM", Row(m, "Audio"));
     }
 
     [Fact]

@@ -132,13 +132,17 @@ public sealed partial class MainWindow : Window
     // which runs only while the panel shows (UI thread). The landed seeks of the current item (counted on the source's
     // thread, reset by Replace). Whether the user's own Windows HDR was on for the window's display when auto-HDR last
     // prepared it (on, and not this session's switch): written by the HDR work on the thread pool, read by the stats tick,
-    // so the panel never queries the display on the UI thread (false while unknown). A failing tick is logged once.
+    // so the panel never queries the display on the UI thread (HdrUnknown until a prepare records it, or with no display
+    // target; read through HdrUserOn). A failing tick is logged once.
     bool _statsFailing;
     readonly StatsPanel _stats;
     readonly StatsModel _statsModel = new(TimeProvider.System);
     readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _statsTimer;
     int _seeksLanded;
-    volatile bool _hdrAlreadyOn;
+    const int HdrUnknown = -1, HdrUserOff = 0, HdrUserOnState = 1;
+    int _hdrAlreadyOn = HdrUnknown;
+    bool? HdrUserOn => Volatile.Read(ref _hdrAlreadyOn) switch { HdrUserOnState => true, HdrUserOff => false, _ => null };
+    void RecordHdrUserOn(bool? on) => Volatile.Write(ref _hdrAlreadyOn, on is { } o ? (o ? HdrUserOnState : HdrUserOff) : HdrUnknown);
     // M7, the right-click menu (design "The menu"): rebuilt from ContextMenuModel each time it opens (UI thread). The last
     // press on the picture was a right (or pen barrel) press: its Tapped, should one come, is no click.
     readonly ContextMenu _menu;
@@ -417,7 +421,7 @@ public sealed partial class MainWindow : Window
             // The old item's HDR kind is no longer known: a window move before the new item's PrepareDisplayAsync leaves
             // the display alone. (_hdrTarget stays: PrepareDisplayAsync sets both again.)
             _contentIsHdr = null;
-            _hdrAlreadyOn = false; // unknown until the new item's PrepareDisplayAsync: reads as off
+            RecordHdrUserOn(null); // unknown until the new item's PrepareDisplayAsync: reads as "—"
             // Stats: the new item's figures from scratch (the rings, the speed baseline, the seeks). The panel stays open
             // and shows the new item once _launch is set below (its rows read "—" until it opens).
             Interlocked.Exchange(ref _seeksLanded, 0);
@@ -1553,7 +1557,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void CloseMenuIfCovered()
     {
-        if (_closed || !_menu.IsOpen || MenuMayOpen(out var why)) return;
+        if (_closed || !(_menu.IsOpen || _menuOpen) || MenuMayOpen(out var why)) return;
         _menu.Hide();
         AppLog.Info($"menu: closed, {why}");
     }
@@ -1584,6 +1588,9 @@ public sealed partial class MainWindow : Window
         try
         {
             _menu.Show(items, Root, at);
+            // At once, not at the flyout's Opened: a screen change between ShowAt and Opened must still close it. The
+            // flyout's Opened sets it again and its Closed clears it; a show that throws never sets it.
+            _menuOpen = true;
         }
         catch (Exception ex)
         {
@@ -1672,7 +1679,8 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// What the stats panel shows, read now on the UI thread: only snapshots Marquee already keeps (the source's and the
     /// http source's thread-safe probes, the selection, the player's agile session), never a display query or a read.
-    /// Windows HDR reads on while this session has it switched on, or when the user's own setting had it on at the prepare.
+    /// Windows HDR reads on while this session has it switched on, or when the user's own setting had it on at the prepare;
+    /// unknown ("—") until a prepare has recorded it.
     /// </summary>
     StatsInput StatsNow()
     {
@@ -1694,7 +1702,7 @@ public sealed partial class MainWindow : Window
             DvCodecString: source?.DvCodecString,
             DvLayersDropped: source?.DvLayersDropped ?? false,
             DolbyVisionInstalled: _env?.DolbyVisionInstalled ?? false,
-            HdrOn: switched || _hdrAlreadyOn,
+            HdrOn: switched ? true : HdrUserOn,
             HdrSwitchedByMarquee: switched,
             ViewportWidth: viewWidth,
             ViewportHeight: viewHeight,
@@ -2759,13 +2767,14 @@ public sealed partial class MainWindow : Window
             if (_display.TargetForWindow(_hwnd) is not { } t)
             {
                 AppLog.Warn($"hdr: no display target for the window, setting left alone (contentIsHdr={contentIsHdr})");
+                RecordHdrUserOn(null); // the stats panel's Colour row reads "Windows HDR —"
                 return false;
             }
             _hdrTarget = t;
             // Read before PrepareFor (which may switch it or restore this session's switch): whether the user's own HDR is on,
             // for the stats panel's Colour row.
             bool enabled = _display.IsHdrEnabled(t);
-            _hdrAlreadyOn = enabled && !_hdr.SwitchedOn;
+            RecordHdrUserOn(enabled && !_hdr.SwitchedOn);
             AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={enabled} " +
                 $"contentIsHdr={contentIsHdr} displayKind={displayKind} " +
                 $"(worker thread {Environment.CurrentManagedThreadId}, UI thread {uiThread})");
@@ -2854,7 +2863,7 @@ public sealed partial class MainWindow : Window
         {
             if (_display.TargetForWindow(_hwnd) is not { } t || t == _hdrTarget) return false;
             _hdrTarget = t;
-            _hdrAlreadyOn = _display.IsHdrEnabled(t); // the new display's own setting, before MoveTo may switch it
+            RecordHdrUserOn(_display.IsHdrEnabled(t)); // the new display's own setting, before MoveTo may switch it
             _hdr.MoveTo(t, contentIsHdr);
             return true;
         });
