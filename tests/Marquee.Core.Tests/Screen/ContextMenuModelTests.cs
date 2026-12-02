@@ -37,12 +37,12 @@ public class ContextMenuModelTests
     }
 
     [Fact]
-    public void With_no_item_only_open_and_full_screen_are_enabled()
+    public void With_no_item_only_open_full_screen_and_stats_are_enabled()
     {
         var menu = Menu(hasItem: false, rows: []);
 
         var enabled = menu.Where(m => !m.IsSeparator && m.Enabled).Select(m => m.Action);
-        Assert.Equal([MenuAction.OpenFile, MenuAction.Fullscreen], enabled);
+        Assert.Equal([MenuAction.OpenFile, MenuAction.Fullscreen, MenuAction.ToggleStats], enabled);
     }
 
     [Fact]

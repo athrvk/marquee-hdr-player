@@ -12,6 +12,9 @@ public static class Notices
     /// <summary>A drop (or a picked item) with no file Marquee opens: nothing changes (design M6 "Opening a file").</summary>
     public const string CantOpenThatFile = "Marquee can't open that file";
 
+    /// <summary>The menu's Copy debug info put the masked stats on the clipboard (design M7 "The menu").</summary>
+    public const string DebugInfoCopied = "Debug info copied";
+
     /// <summary>
     /// E-AC-3 Atmos playing as PCM because Dolby's decoder is missing: how to get the objects. At most once per install
     /// (design M6 "Hardening").

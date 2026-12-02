@@ -139,6 +139,14 @@ public sealed partial class MainWindow : Window
     readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _statsTimer;
     int _seeksLanded;
     volatile bool _hdrAlreadyOn;
+    // M7, the right-click menu (design "The menu"): rebuilt from ContextMenuModel each time it opens (UI thread). The last
+    // press on the picture was a right (or pen barrel) press: its Tapped, should one come, is no click.
+    readonly ContextMenu _menu;
+    bool _rightPress;
+#if DEBUG
+    // MARQUEE_DEV_STATS: Copy debug info runs once, at the first MediaOpened (UI thread).
+    bool _devCopyPending;
+#endif
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
     {
@@ -216,6 +224,12 @@ public sealed partial class MainWindow : Window
         // The video layer takes the clicks on the picture and on the letterbox (the player inside it is scaled in a window).
         VideoHost.Tapped += OnPlayerTapped;
         VideoHost.DoubleTapped += OnPlayerDoubleTapped;
+        // M7: a right-click (or press-and-hold) on the picture opens the menu; Shift+F10 and the Menu key reach the root.
+        _menu = new ContextMenu();
+        _menu.Invoked += OnMenuInvoked;
+        VideoHost.RightTapped += OnPlayerRightTapped;
+        VideoHost.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnPlayerPointerPressed), handledEventsToo: true);
+        Root.ContextRequested += OnContextRequested;
         // M6: a video or a playlist dropped anywhere on the window opens (no drop overlay over the picture).
         Root.AllowDrop = true;
         Root.DragEnter += OnDragEnter;
@@ -1016,7 +1030,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     void OnPlayerTapped(object sender, TappedRoutedEventArgs e)
     {
-        if (_closed) return;
+        if (_closed || _rightPress) return; // a right press is the menu's, never a click
         switch (_screen.Tap())
         {
             case TapResult.TogglePlay: TogglePlay("click"); break;
@@ -1027,7 +1041,7 @@ public sealed partial class MainWindow : Window
     /// <summary>A double-click: full screen, and the play toggle its first click made is undone (so it doesn't pause).</summary>
     void OnPlayerDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
-        if (_closed) return;
+        if (_closed || _rightPress) return;
         var result = _screen.DoubleTap();
         if (result.ToggleFullscreen)
         {
@@ -1421,13 +1435,155 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// The stats as masked text, for Copy debug info (UI thread): the rows as of now (a fresh tick, so a hidden panel's
-    /// figures are current too), the version and a timestamp, through the log's masking.
+    /// The stats as masked text, for Copy debug info (UI thread): the rows, the version and a timestamp, through the log's
+    /// masking. While the panel shows, its rows as drawn (no extra sample in its graphs); while hidden, one fresh tick of a
+    /// model of its own, so the panel's rings are untouched (its Speed then reads "—": no second to average over). Null
+    /// once closing, or if the snapshot fails: a copy never throws.
     /// </summary>
-    internal string DebugText()
+    internal string? DebugText()
     {
-        _statsModel.Tick(StatsNow());
-        return _statsModel.DebugText(_services.Version, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        if (_closed) return null;
+        try
+        {
+            var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (_stats.IsShown && _statsModel.Rows.Count > 0) return _statsModel.DebugText(_services.Version, profile);
+            var once = new StatsModel(TimeProvider.System);
+            once.Tick(StatsNow());
+            return once.DebugText(_services.Version, profile);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"debug info: the snapshot failed: {ex.GetType().Name}: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Copy debug info (UI thread): <see cref="DebugText"/> on the clipboard, flushed so it stays after Marquee closes (a
+    /// bug report is pasted later), then the notice. Nothing private is copied: the text went through the log's masking. A
+    /// busy clipboard is logged, never thrown.
+    /// </summary>
+    void CopyDebugInfo(string why)
+    {
+        if (_closed || DebugText() is not { } text) return;
+        try
+        {
+            var package = new DataPackage();
+            package.SetText(text);
+            Clipboard.SetContent(package);
+            Clipboard.Flush();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"debug info: not copied ({why}): 0x{ex.HResult:X8} {ex.Message}");
+            return;
+        }
+        _screen.ShowNotice(Notices.DebugInfoCopied);
+        AppLog.Info($"debug info: copied ({why}), {text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length} lines");
+    }
+
+    // ---- M7, the right-click menu (design "The menu"). It opens over the picture (and the paused card, which lets the
+    // picture take the clicks around its text), never over the Error or Finished cards, the open track panel, the first-run
+    // card or in a check mode. Opening it doesn't pause. ----
+
+    /// <summary>
+    /// Any press on the picture (also one a child handled): whether it is a right (or pen barrel) press. Mouse Tapped and
+    /// DoubleTapped come from the left button only, so this guard should never act; it keeps a right-click from ever reaching
+    /// the play toggle or the double-click's full screen should that change.
+    /// </summary>
+    void OnPlayerPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        var props = e.GetCurrentPoint(VideoHost).Properties;
+        _rightPress = props.IsRightButtonPressed || props.IsBarrelButtonPressed;
+    }
+
+    /// <summary>A right-click or press-and-hold on the picture: the menu at the pointer. Always handled: it is no click.</summary>
+    void OnPlayerRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        e.Handled = true;
+        ShowMenu("right-click", e.GetPosition(Root));
+    }
+
+    /// <summary>
+    /// Shift+F10 or the Menu key: the menu at the window's centre-left. A pointer's context request (a right-click or a
+    /// press-and-hold anywhere, the bar and the cards too) carries a position and is left alone: the picture's
+    /// <see cref="OnPlayerRightTapped"/> owns those, so one right-click never opens the menu twice.
+    /// </summary>
+    void OnContextRequested(UIElement sender, ContextRequestedEventArgs e)
+    {
+        if (e.TryGetPosition(Root, out _)) return;
+        e.Handled = true;
+        ShowMenu("keyboard", new Windows.Foundation.Point(72, Math.Max(0, Root.ActualHeight / 2 - 120)));
+    }
+
+    /// <summary>Opens the menu at <paramref name="at"/> (Root's coordinates), unless something on screen keeps its own clicks.</summary>
+    void ShowMenu(string how, Windows.Foundation.Point at)
+    {
+        if (_closed || _menu.IsOpen) return;
+        var card = _screen.State.Card;
+        if (!ContextMenuModel.OpensOn(card, _panel.IsOpen) || _firstRunOpen || _launch is { IsCheckMode: true })
+        {
+            AppLog.Info($"menu: not opened ({how}): " +
+                (_panel.IsOpen ? "the panel is open" : _firstRunOpen ? "the first-run card is open" :
+                    _launch is { IsCheckMode: true } ? "check mode" : $"the {card} card shows"));
+            return;
+        }
+        bool hasItem = PlaybackReady;
+        var items = ContextMenuModel.Build(hasItem, playing: hasItem && card != Card.Paused, PanelRows() ?? [], _stats.IsShown,
+            fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen);
+        try
+        {
+            _menu.Show(items, Root, at);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"menu: not opened ({how}): {ex.GetType().Name}: {ex.Message}");
+            return;
+        }
+        AppLog.Info($"menu: opened ({how})");
+    }
+
+    /// <summary>
+    /// A menu pick (UI thread). Audio and Subtitles go through the panel's own pick (<see cref="OnPanelPicked"/>) with the
+    /// row as of now, so they act exactly as a pick in the panel: the current choice does nothing, the switch gate and a
+    /// queued A press follow the panel's rules.
+    /// </summary>
+    void OnMenuInvoked(MenuAction action, object? choice)
+    {
+        if (_closed) return;
+        switch (action)
+        {
+            case MenuAction.PlayPause:
+                AppLog.Info("menu: play/pause");
+                TogglePlay("menu");
+                break;
+            case MenuAction.Audio or MenuAction.Subtitle:
+                var section = action == MenuAction.Audio ? PanelModel.AudioSection : PanelModel.SubtitlesSection;
+                if (PanelRows()?.FirstOrDefault(r => r.Section == section && Equals(r.Choice, choice)) is not { } row)
+                {
+                    AppLog.Info($"menu: {action} pick ignored, the track is gone");
+                    return;
+                }
+                AppLog.Info($"menu: {action} -> {row.Label}");
+                OnPanelPicked(row);
+                break;
+            case MenuAction.OpenFile:
+                AppLog.Info("menu: open file");
+                OpenPicker("menu");
+                break;
+            case MenuAction.Fullscreen:
+                AppLog.Info("menu: toggle full screen");
+                ToggleFullscreen();
+                break;
+            case MenuAction.CopyDebugInfo:
+                AppLog.Info("menu: copy debug info");
+                CopyDebugInfo("menu");
+                break;
+            case MenuAction.ToggleStats:
+                AppLog.Info("menu: stats for nerds");
+                ToggleStats("menu");
+                break;
+        }
     }
 
     /// <summary>One tick (UI thread): the snapshot of now into the model, then the panel. A detailed log line has the rows.</summary>
@@ -1529,6 +1685,19 @@ public sealed partial class MainWindow : Window
     {
         if (launch is { IsCheckMode: true } || Environment.GetEnvironmentVariable("MARQUEE_DEV_STATS") != "1") return;
         ToggleStats("dev env");
+        _devCopyPending = true;
+    }
+
+    /// <summary>
+    /// Debug builds only, with <c>MARQUEE_DEV_STATS=1</c>: at the first MediaOpened, a fresh tick for the panel, then the
+    /// menu's Copy debug info (the same path a pick takes), once, so an agent can read the clipboard.
+    /// </summary>
+    void DevCopyAtOpen()
+    {
+        if (_closed || !_devCopyPending) return;
+        _devCopyPending = false;
+        RenderStats();
+        OnMenuInvoked(MenuAction.CopyDebugInfo, null);
     }
 #endif
 
@@ -2645,6 +2814,9 @@ public sealed partial class MainWindow : Window
                     if (!IsCurrent(pipeline)) return;
                     _screen.Opened();
                     RefreshMediaControls();
+#if DEBUG
+                    DevCopyAtOpen();
+#endif
                 });
             // The item's first opening: a late identity's 30 s count from here. The tracker records it before the late-identity
             // worker (which awaits _firstOpened) can run, or its answer would come before the opening and be lost. Not while a
@@ -2793,6 +2965,11 @@ public sealed partial class MainWindow : Window
         {
             _statsTimer.Stop();
             _stats.Show(false);
+        });
+        Teardown("menu shutdown", () =>
+        {
+            _menu.Invoked -= OnMenuInvoked;
+            _menu.Shutdown();
         });
         Teardown("panel shutdown", () =>
         {
