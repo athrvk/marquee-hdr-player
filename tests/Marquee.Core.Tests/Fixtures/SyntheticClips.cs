@@ -157,13 +157,29 @@ public static class SyntheticClips
     private static readonly Lazy<string> H264LongGopBframesMpegTs = new(() => LongGopTs("h264-bframes-aac-dvbsub-long-gop.ts", bframes: 3));
 
     // A TS that starts late, as a Blu-ray .m2ts, a broadcast capture or a cut does: timestamps from about 601.4 s.
-    private static readonly Lazy<string> LateStartMpegTs = new(() => Generate("late-start.ts", _ =>
+    private static string LateStartTs(string fileName, int bframes) => Generate(fileName, _ =>
         "-f lavfi -i testsrc2=size=320x240:rate=24:duration=20 " +
         "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=20 " +
         "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
         "-map 0:v -map \"[a0]\" " +
-        "-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 0 -g 240 -keyint_min 240 -sc_threshold 0 " +
-        "-c:a aac -b:a 128k -output_ts_offset 600 -t 20"));
+        $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf {bframes} -g 240 -keyint_min 240 -sc_threshold 0 " +
+        "-c:a aac -b:a 128k -output_ts_offset 600 -t 20");
+
+    private static readonly Lazy<string> LateStartMpegTs = new(() => LateStartTs("late-start.ts", bframes: 0));
+    private static readonly Lazy<string> LateStartBframesMpegTs = new(() => LateStartTs("late-start-bframes.ts", bframes: 3));
+
+    // Uneven GOPs, as scene cuts make them: H.264 with keyframes only where forced (0, 18, 22 and 32.4 s, so raw about 1.4,
+    // 19.4, 23.4 and 33.8 s) + AAC, 45 s, in MPEG-TS.
+    private static string UnevenGopTs(string fileName, int bframes) => Generate(fileName, _ =>
+        "-f lavfi -i testsrc2=size=320x240:rate=24:duration=45 " +
+        "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=45 " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" " +
+        $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf {bframes} -x264-params keyint=infinite:scenecut=0 " +
+        "-force_key_frames 0,18,22,32.4 -c:a aac -b:a 128k -t 45");
+
+    private static readonly Lazy<string> UnevenGopMpegTs = new(() => UnevenGopTs("uneven-gop.ts", bframes: 0));
+    private static readonly Lazy<string> UnevenGopBframesMpegTs = new(() => UnevenGopTs("uneven-gop-bframes.ts", bframes: 3));
 
     // One keyframe, at the start (x264's keyint=infinite), 72 s of tiny video in MPEG-TS.
     private static readonly Lazy<string> SingleKeyframeMpegTs = new(() => Generate("single-keyframe.ts", _ =>
@@ -332,6 +348,18 @@ public static class SyntheticClips
     /// starts at about 601.4 s, its first keyframe just after.
     /// </summary>
     public static string LateStartTs() => LateStartMpegTs.Value;
+
+    /// <summary><see cref="LateStartTs"/> with 3 B-frames per mini-GOP.</summary>
+    public static string LateStartBframesTs() => LateStartBframesMpegTs.Value;
+
+    /// <summary>
+    /// H.264 320x240 24 fps with keyframes only at 0, 18, 22 and 32.4 s of the source (raw about 1.4, 19.4, 23.4 and 33.8 s)
+    /// + AAC stereo, 45 s, in MPEG-TS: GOPs of 18, 4, 10.4 and 12.6 s.
+    /// </summary>
+    public static string UnevenGopTs() => UnevenGopMpegTs.Value;
+
+    /// <summary><see cref="UnevenGopTs"/> with 3 B-frames per mini-GOP.</summary>
+    public static string UnevenGopBframesTs() => UnevenGopBframesMpegTs.Value;
 
     /// <summary>H.264 160x120 24 fps with a single keyframe (the first frame), 72 s, in MPEG-TS starting at about 1.4 s.</summary>
     public static string SingleKeyframeTs() => SingleKeyframeMpegTs.Value;

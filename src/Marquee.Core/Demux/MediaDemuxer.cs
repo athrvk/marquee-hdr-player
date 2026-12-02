@@ -354,15 +354,15 @@ public sealed unsafe class MediaDemuxer : IDisposable
     /// <para>
     /// MPEG-TS has no index: FFmpeg finds a byte position by timestamp and reading starts at whatever packet is there,
     /// so the first video keyframe can be well after the target. With an active video stream (not an attached picture),
-    /// the seek probes (fix 0.8.1, F1). It reads ahead to the first keyframe of the lowest-index such stream (the one the
-    /// playback pump anchors on), keeping every packet it reads. The pass is too late when that keyframe is after the
-    /// target, when a packet of that stream decodes after the target before any keyframe (every later keyframe would be
-    /// after it too, so the pass stops there), or when the stream ends first. A pass that is too late drops its packets
-    /// and the seek starts again from 2 s earlier, the step doubling each pass; a step that reaches the media's
-    /// <see cref="StartTime"/> goes to the data start instead.
+    /// the seek probes (fix 0.8.1, F1). It reads ahead through the lowest-index such stream (the one the playback pump
+    /// anchors on), keeping what it reads, while that stream's packets decode at or before the target, and lands on the
+    /// last of its keyframes at or before the target (the stream's packets before that keyframe are dropped). A pass with
+    /// no such keyframe (the first one is after the target, a packet decodes after the target before any, or the stream
+    /// ends first) is too late: it drops its packets and the seek starts again from 2 s earlier, the step doubling each
+    /// pass; a step that reaches the media's <see cref="StartTime"/> goes to the data start instead.
     /// </para>
     /// <para>
-    /// A pass is taken as it is once its keyframe is at or before the target, it started at the data start, it was
+    /// A pass is taken as it is once it has landed, it started at the data start, it was
     /// the 6th pass, it has read about 64 MiB (it stops after the read that reaches <see cref="SeekProbeMaxBytes"/>), or
     /// FFmpeg could not parse the data. If a retried pass's FFmpeg seek fails (not an interrupt), the seek goes back to
     /// the previous pass's point and reads on from there, as without the probe. The accepted pass's packets are served
@@ -496,35 +496,70 @@ public sealed unsafe class MediaDemuxer : IDisposable
     }
 
     /// <summary>
-    /// One probe pass's read, keeping every packet it reads. True when the pass ends the probe: the first keyframe of
-    /// <paramref name="video"/> is at or before <paramref name="target"/>, or the pass hit a bound (it has read
-    /// <see cref="SeekProbeLimitBytes"/> or more, or FFmpeg could not parse the data). False when the pass is too late: that
-    /// keyframe is after the target, a packet of the stream decodes after the target before it (its DTS, else its PTS: any
-    /// later keyframe's PTS is at least its DTS, so it would be after the target too), or the stream ends first.
-    /// Interrupts and source failures throw, as from <see cref="TryReadPacket"/>.
+    /// One probe pass's read; its packets are kept. It reads on while the packets of <paramref name="video"/> decode at or
+    /// before <paramref name="target"/>, and lands on the last keyframe of that stream at or before the target: it stops at
+    /// the first of the stream's keyframes after the target, or at the first of its packets whose DTS (else PTS) is after the
+    /// target (any later keyframe's PTS is at least that DTS, so it would be after the target too). The stream's packets before
+    /// the landing are dropped; the other streams' are kept from the pass's start (an audio packet's place in the file is not
+    /// its time, and a subtitle display set can span the landing; the pump drops what ends before the start).
+    /// <para>
+    /// True when the pass ends the probe: it landed, or it hit a bound (it has read <see cref="SeekProbeLimitBytes"/> or more,
+    /// or FFmpeg could not parse the data; with no landing, everything read is kept). False when the pass is too late: no
+    /// keyframe at or before the target before it stopped, or before the stream ended. Interrupts and source failures throw,
+    /// as from <see cref="TryReadPacket"/>, with nothing kept.
+    /// </para>
     /// </summary>
     private bool ReadPass(TimeSpan target, int video)
     {
         long start = _bridge.BytesRead;
+        var read = new List<DemuxPacket>();
+        int landing = -1;
+        bool ends;
         while (true)
         {
             DemuxPacket packet;
             try
             {
-                if (!ReadNext(out packet)) return false;
+                if (!ReadNext(out packet))
+                {
+                    ends = landing >= 0;
+                    break;
+                }
             }
             catch (InvalidDataException ex) when (ReferenceEquals(ex, _unparseable))
             {
-                return true;
+                ends = true;
+                break;
             }
 
-            _kept.Enqueue(packet);
-            _keptBytes += packet.Data.Length;
-            bool isVideo = packet.StreamIndex == video;
-            if (isVideo && packet.IsKeyframe) return packet.Timestamp <= target;
-            if (_bridge.BytesRead - start >= SeekProbeLimitBytes) return true;
-            if (isVideo && (packet.DecodeTimestamp ?? packet.Timestamp) > target) return false;
+            read.Add(packet);
+            if (packet.StreamIndex == video)
+            {
+                if (packet.IsKeyframe && packet.Timestamp <= target)
+                {
+                    landing = read.Count - 1;
+                }
+                else if (packet.IsKeyframe || (packet.DecodeTimestamp ?? packet.Timestamp) > target)
+                {
+                    ends = landing >= 0;
+                    break;
+                }
+            }
+
+            if (_bridge.BytesRead - start >= SeekProbeLimitBytes)
+            {
+                ends = true;
+                break;
+            }
         }
+
+        for (int i = 0; i < read.Count; i++)
+        {
+            if (i < landing && read[i].StreamIndex == video) continue;
+            _kept.Enqueue(read[i]);
+            _keptBytes += read[i].Data.Length;
+        }
+        return ends;
     }
 
     /// <summary>

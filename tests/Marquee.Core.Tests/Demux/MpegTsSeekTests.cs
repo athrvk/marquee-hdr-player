@@ -162,29 +162,72 @@ public class MpegTsSeekTests
     {
         // The media starts at about 601.4 s. Stepping back 2, 4, 8 ... s toward raw 0 would take every pass; a step that
         // reaches the media's start goes to the data start, so a target before the first keyframe takes at most two passes.
-        var path = SyntheticClips.LateStartTs();
-        using var source = new FileByteSource(path);
-        using var demuxer = MediaDemuxer.Open(source);
-        int video = VideoIndex(demuxer);
-        var keys = Keyframes(path, video);
-        var start = Assert.NotNull(demuxer.StartTime);
-        Assert.True(start > TimeSpan.FromSeconds(600), $"the clip starts at {start}");
-        Assert.True(keys[0] >= start);
-
-        var targets = new[]
+        foreach (var path in new[] { SyntheticClips.LateStartTs(), SyntheticClips.LateStartBframesTs() })
         {
-            keys[0] - TimeSpan.FromMilliseconds(1), // just before the first keyframe
-            start,
-            start - TimeSpan.FromSeconds(0.5),
-            TimeSpan.Zero, // the timeline's 0 in a player that forgot the start offset
-        };
-        foreach (var target in targets)
-        {
-            GuardedSeek(demuxer, keys[1] + TimeSpan.FromSeconds(3));
-            GuardedSeek(demuxer, target);
+            using var source = new FileByteSource(path);
+            using var demuxer = MediaDemuxer.Open(source);
+            int video = VideoIndex(demuxer);
+            var keys = Keyframes(path, video);
+            var start = Assert.NotNull(demuxer.StartTime);
+            Assert.True(start > TimeSpan.FromSeconds(600), $"the clip starts at {start}");
+            Assert.True(keys[0] >= start);
 
-            Assert.InRange(demuxer.LastSeekProbePasses, 1, 2);
-            Assert.Equal(keys[0], FirstKeyframe(demuxer, video).Timestamp);
+            var targets = new[]
+            {
+                keys[0] - TimeSpan.FromMilliseconds(1), // just before the first keyframe
+                start,
+                start - TimeSpan.FromSeconds(0.5),
+                TimeSpan.Zero, // the timeline's 0 in a player that forgot the start offset
+            };
+            foreach (var target in targets)
+            {
+                GuardedSeek(demuxer, keys[1] + TimeSpan.FromSeconds(3));
+                GuardedSeek(demuxer, target);
+
+                Assert.InRange(demuxer.LastSeekProbePasses, 1, 2);
+                Assert.Equal(keys[0], FirstKeyframe(demuxer, video).Timestamp);
+            }
+        }
+    }
+
+    [FfmpegFact]
+    public void With_uneven_gops_a_seek_lands_on_the_last_keyframe_at_or_before_the_target()
+    {
+        // Keyframes at about 1.4, 19.4, 23.4 and 33.8 s. A pass from 17.4 s meets 19.4 first; the landing must still be the
+        // last keyframe at or before the target (23.4 for a target between 23.4 and 33.8), never the first one a pass meets.
+        foreach (var path in new[] { SyntheticClips.UnevenGopTs(), SyntheticClips.UnevenGopBframesTs() })
+        {
+            using var source = new FileByteSource(path);
+            using var demuxer = MediaDemuxer.Open(source);
+            int video = VideoIndex(demuxer);
+            var keys = Keyframes(path, video);
+            string name = Path.GetFileName(path);
+            Assert.Equal(4, keys.Count);
+            Assert.InRange(keys[2] - keys[1], TimeSpan.FromSeconds(3.9), TimeSpan.FromSeconds(4.1));
+
+            TimeSpan Expected(TimeSpan target) => keys.Last(k => k <= target);
+
+            var targets = new List<TimeSpan>();
+            foreach (var k in keys.Skip(1))
+                targets.AddRange([k - TimeSpan.FromSeconds(0.3), k, k + TimeSpan.FromSeconds(0.3), k + TimeSpan.FromSeconds(1.7), k + TimeSpan.FromSeconds(3.5)]);
+            targets.AddRange([keys[2] + TimeSpan.FromSeconds(8), keys[2] + TimeSpan.FromSeconds(9.6), keys[3] + TimeSpan.FromSeconds(9)]);
+            foreach (var target in targets.OrderBy(t => (t.Ticks * 7919) % 1000003))
+            {
+                GuardedSeek(demuxer, target);
+                var landed = FirstKeyframe(demuxer, video).Timestamp;
+                Assert.True(Expected(target) == landed, $"{name}: seek to {target} landed at {landed}, expected {Expected(target)}");
+            }
+
+            // A forward skip from between the two close keyframes (as the skip key does from the position the bar shows):
+            // it must not land behind where playback was.
+            var position = keys[1] + TimeSpan.FromSeconds(2);
+            GuardedSeek(demuxer, position);
+            Assert.Equal(keys[1], FirstKeyframe(demuxer, video).Timestamp);
+            var forward = position + TimeSpan.FromSeconds(10);
+            GuardedSeek(demuxer, forward);
+            var after = FirstKeyframe(demuxer, video).Timestamp;
+            Assert.Equal(keys[2], after);
+            Assert.True(after >= position, $"{name}: a forward skip from {position} landed behind it, at {after}");
         }
     }
 
@@ -212,9 +255,11 @@ public class MpegTsSeekTests
             var read = ReadAll(demuxer);
             Assert.True(replayed > 0 && replayed <= read.Count);
 
-            // The replayed packets run up to and including the keyframe the probe stopped at, and hold every stream.
+            // The replayed packets hold every stream; their video starts at the landing keyframe and runs on to about the target.
             var replay = read.Take(replayed).ToList();
-            Assert.Equal((video, keys[2], true), (replay[^1].StreamIndex, replay[^1].Timestamp, replay[^1].IsKeyframe));
+            var replayVideo = replay.Where(p => p.StreamIndex == video).ToList();
+            Assert.Equal((keys[2], true), (replayVideo[0].Timestamp, replayVideo[0].IsKeyframe));
+            Assert.True(replayVideo.Count > 24 * 5, $"{name}: the replay's video stops at {replayVideo[^1].Timestamp}, before the target");
             Assert.Contains(replay, p => p.StreamIndex == audio);
             Assert.Contains(replay, p => p.StreamIndex == subtitle);
             Assert.Contains(read.Skip(replayed), p => p.StreamIndex == subtitle);
