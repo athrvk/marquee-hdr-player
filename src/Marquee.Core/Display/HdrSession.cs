@@ -22,6 +22,7 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
 {
     private readonly object _gate = new();
     private DisplayTarget? _switched;
+    private volatile bool _switchedOn; // mirrors _switched is not null, for reads that must not wait on _gate
     private bool _disposed;
     private volatile bool _autoSwitch = true;
 
@@ -37,15 +38,10 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
 
     /// <summary>
     /// True while this session has Windows HDR switched on for a display (from a <see cref="PrepareFor"/> that switched it
-    /// until it is restored). Safe to read from any thread.
+    /// until it is restored). Safe to read from any thread, and never waits: it doesn't take the lock that a switch in
+    /// progress holds (the UI thread reads it), so during a switch it still reports the state from before it.
     /// </summary>
-    public bool SwitchedOn
-    {
-        get
-        {
-            lock (_gate) return _switched is not null;
-        }
-    }
+    public bool SwitchedOn => _switchedOn;
 
     /// <summary>Gets <paramref name="target"/> ready for the content. Returns true when it switched HDR on.</summary>
     public bool PrepareFor(DisplayTarget target, bool contentIsHdr)
@@ -100,6 +96,7 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
                     return false;
                 }
                 _switched = target;
+                _switchedOn = true;
                 Log($"hdr: switched {target} on (device path {(entry.DevicePath is null ? "unknown" : "recorded")})");
                 return true;
             }
@@ -216,6 +213,7 @@ public sealed class HdrSession(IHdrDisplay display, string stateFilePath, Action
     {
         if (_switched is not { } target) return;
         _switched = null;
+        _switchedOn = false;
         try
         {
             if (!display.TrySetHdrEnabled(target, false, out var error))
