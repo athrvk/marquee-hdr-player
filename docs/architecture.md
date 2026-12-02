@@ -777,7 +777,8 @@ flowchart LR
   Windows Settings mid-playback shows from the next item; until a prepare records it (or with no display target) it reads
   `Windows HDR —`. A stream presented as Dolby Vision whose transfer isn't PQ or HLG reads `Dolby Vision`, not `SDR`.
 - **Audio** names the route: E-AC-3 Atmos sent compressed to Windows is `Atmos (JOC)`; decoded to PCM by FFmpeg it is
-  `Atmos (JOC, bed only)` (the objects are lost).
+  `Atmos (JOC, bed only)` (the objects are lost). The route itself is `Dolby decoder` (E-AC-3 or AC-3 compressed to Dolby's
+  decoder), `Windows decoder` (AAC or MP3 compressed to Windows' own) or `decoded to PCM` (FFmpeg).
 - **Source** is `Stremio` (the local server), `Web` or `File`.
 - **The panel** is dim text with no backing, at the top-right so it never prints over the Buffering or opening line, the notices or
   the cards (those use the top-left). It sits at z 25: over the bottom bar, under the cards and the track panel. It doesn't pause,

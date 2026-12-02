@@ -57,7 +57,7 @@ Video      HEVC Main 10 · 3840×2160 · 23.976 fps · 18.4 Mb/s
 Frames     viewport 2560×1440 · 0 dropped of 60 312
 Dolby      Vision 8.1 (level 6), HDR10-compatible · tags on
 Colour     PQ · BT.2020 · Windows HDR on (auto)
-Audio      E-AC-3 5.1 Atmos (JOC) · 768 kb/s · to Windows (Dolby decoder)
+Audio      E-AC-3 5.1 Atmos (JOC) · 768 kb/s · Dolby decoder
 Volume     80 % · not muted
 Subtitles  English (SDH) · SRT · embedded
 Source     Stremio · 0 retries                 Speed    12.3 MB/s  ▁▃▅▇▆▅▆▇

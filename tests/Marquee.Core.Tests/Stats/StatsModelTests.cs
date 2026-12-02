@@ -145,7 +145,7 @@ public class StatsModelTests
         {
             Audio = Aud(), AudioTrack = Track(true), AudioCompressed = true, DolbyDecoderPresent = true,
         });
-        Assert.Equal("E-AC-3 5.1 Atmos (JOC) · 768 kb/s · to Windows (Dolby decoder)", Row(m, "Audio"));
+        Assert.Equal("E-AC-3 5.1 Atmos (JOC) · 768 kb/s · Dolby decoder", Row(m, "Audio"));
     }
 
     [Fact]
@@ -159,7 +159,7 @@ public class StatsModelTests
     public void Audio_row_aac_to_windows_is_not_the_dolby_decoder()
     {
         var m = Tick(Blank with { Audio = Aud("aac", 2, 128_000), AudioTrack = null, AudioCompressed = true, DolbyDecoderPresent = true });
-        Assert.Equal("AAC 2.0 · 128 kb/s · to Windows", Row(m, "Audio"));
+        Assert.Equal("AAC 2.0 · 128 kb/s · Windows decoder", Row(m, "Audio"));
     }
 
     [Fact]
