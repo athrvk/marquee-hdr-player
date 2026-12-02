@@ -193,7 +193,7 @@ public sealed partial class MainWindow : Window
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
             () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !_noRetry);
         _subtitleOverlay = _view.Subtitles;
-        _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowError);
+        _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowPlaybackError);
         _panel = new TrackPanel(Root);
         _panel.Picked += OnPanelPicked;
         _stats = new StatsPanel(Root);
@@ -3185,7 +3185,7 @@ public sealed partial class MainWindow : Window
             AppLog.Error($"MediaFailed error={e.Error} hr=0x{e.ExtendedErrorCode?.HResult:X8} msg={e.ErrorMessage}");
             // The raw HRESULT text stays in the log. The model shows this after a second, unless a clean source error (which
             // usually follows within moments) replaces it first.
-            _screen.OnPlayerError("Playback failed");
+            _screen.OnPlayerError(FailedBeforeOpenLine($"MediaFailed hr=0x{e.ExtendedErrorCode?.HResult:X8}") ?? "Playback failed");
         };
         _player.MediaEnded += (_, _) =>
         {
@@ -3255,6 +3255,26 @@ public sealed partial class MainWindow : Window
 
     /// <summary>A failure's friendly line goes to the screen model (the error card; the view also puts it in the title).</summary>
     void ShowError(string message) => _screen.OnSourceError(message);
+
+    /// <summary>
+    /// A playback failure's line (the source's or Media Foundation's). A local item that fails before its first
+    /// <c>MediaOpened</c> never opened, so a Retry can't make it play: it reads <see cref="ErrorMessages.CantOpenFile"/> with no
+    /// Retry (planner ruling). After the item opened, the failure keeps its own line and Retry.
+    /// </summary>
+    void ShowPlaybackError(string message) => ShowError(FailedBeforeOpenLine("the source failed") ?? message);
+
+    /// <summary>
+    /// For a failure now: <see cref="ErrorMessages.CantOpenFile"/> (and no Retry from here on) when the current item is a local
+    /// file that has not yet had its <c>MediaOpened</c>; otherwise null. Logs the reason once per failure.
+    /// </summary>
+    string? FailedBeforeOpenLine(string reason)
+    {
+        if (_launch?.Source is not { } source || !LocalSource.IsLocal(source) || Volatile.Read(ref _openedOnce) != 0) return null;
+        if (!_noRetry)
+            AppLog.Info($"open: the file isn't playable media (failed before it opened): {reason}");
+        _noRetry = true;
+        return ErrorMessages.CantOpenFile;
+    }
 
     void OnClosed(object sender, WindowEventArgs args)
     {
