@@ -164,8 +164,8 @@ public class SubtitleCueTests
     public async Task An_image_subtitle_track_yields_no_cues_and_playback_ends_normally()
     {
         using var source = Open(SyntheticClips.PgsOnlyMkv());
-        Assert.Equal(1, source.Tracks.ImageSubtitleCount);
-        Assert.Empty(source.Tracks.Subtitles);
+        Assert.True(Assert.Single(source.Tracks.Subtitles).IsPicture);
+        Assert.Equal(0, source.Tracks.UnsupportedSubtitleCount);
         var cues = new Cues(source);
         var length = TimeSpan.FromSeconds(4);
 

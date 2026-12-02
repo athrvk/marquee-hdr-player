@@ -201,7 +201,7 @@ sealed class TrackPanel
         var label = new TextBlock
         {
             Text = row.Label,
-            FontSize = row.Label == PanelModel.PictureSubtitlesLabel ? 18 : 20, // the one muted line is a note, not a choice
+            FontSize = row.Label == PanelModel.UnsupportedSubtitlesLabel ? 18 : 20, // the one muted line is a note, not a choice
             FontWeight = row.Ticked ? FontWeights.SemiBold : FontWeights.Normal,
             Foreground = White,
             // A disabled row is 45% white in all: its row (never focused) rests at the style's rest opacity around it.

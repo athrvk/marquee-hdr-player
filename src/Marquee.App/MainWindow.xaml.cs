@@ -2766,14 +2766,14 @@ public sealed partial class MainWindow : Window
             // The overlay check ties a DV dropout to exactly one overlay kind: real subtitles stay off for the whole run.
             // The overlay is never wired to the router, so a later Show (the panel) can't draw them either.
             pipeline.Router.Show(null);
-            AppLog.Info($"subtitles: text tracks={pipeline.Tracks.Subtitles.Count} image tracks={pipeline.Tracks.ImageSubtitleCount} " +
+            AppLog.Info($"subtitles: subtitle tracks={pipeline.Tracks.Subtitles.Count} unsupported subtitle streams={pipeline.Tracks.UnsupportedSubtitleCount} " +
                 $"off (overlay check; the pick would be {selection.Subtitle?.Label ?? "off"})");
         }
         else
         {
             pipeline.ShowSubtitlesWith(_subtitleOverlay.Show);
             pipeline.Router.Show(selection.Subtitle?.StreamIndex);
-            AppLog.Info($"subtitles: text tracks={pipeline.Tracks.Subtitles.Count} image tracks={pipeline.Tracks.ImageSubtitleCount} " +
+            AppLog.Info($"subtitles: subtitle tracks={pipeline.Tracks.Subtitles.Count} unsupported subtitle streams={pipeline.Tracks.UnsupportedSubtitleCount} " +
                 $"initial={selection.Subtitle?.Label ?? "off"} (audio {source.SelectedAudio?.Label ?? "none"})");
         }
     }

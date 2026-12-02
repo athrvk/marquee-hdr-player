@@ -56,6 +56,36 @@ public class LanguageTagTests
         Assert.False(LanguageTag.Same(tag, tag));
     }
 
+    [Theory]
+    [InlineData("nb", "no")]
+    [InlineData("nb", "nn")]
+    [InlineData("nb", "nob")]
+    [InlineData("nb", "nor")]
+    [InlineData("nb", "nno")]
+    [InlineData("nb", "NB-no")]
+    [InlineData("no", "nn")]
+    [InlineData("no", "nob")]
+    [InlineData("no", "nor")]
+    [InlineData("no", "nno")]
+    [InlineData("no", "NB-no")]
+    [InlineData("nn", "nob")]
+    [InlineData("nn", "nor")]
+    [InlineData("nn", "nno")]
+    [InlineData("nn", "NB-no")]
+    [InlineData("nob", "nor")]
+    [InlineData("nob", "nno")]
+    [InlineData("nob", "NB-no")]
+    [InlineData("nor", "nno")]
+    [InlineData("nor", "NB-no")]
+    [InlineData("nno", "NB-no")]
+    public void Norwegian_codes_match_each_other(string a, string b)
+    {
+        Assert.True(LanguageTag.Same(a, b));
+        Assert.True(LanguageTag.Same(b, a));
+        Assert.NotEqual(LanguageTag.DisplayName("nb"), LanguageTag.DisplayName("nn"));
+        Assert.False(LanguageTag.Same("nb", "da"));
+    }
+
     [Fact]
     public void Primary_is_two_letter_lower_case() => Assert.Equal("en", LanguageTag.Primary("EN-gb"));
 

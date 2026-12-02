@@ -227,11 +227,30 @@ public class TrackRankingTests
     }
 
     [Fact]
-    public void Image_subtitles_are_counted_not_listed()
+    public void Picture_subtitles_are_listed_and_other_formats_counted()
     {
-        var cat = TrackCatalog.From([Sub(1, "eng"), Sub(2, "eng", "hdmv_pgs_subtitle"), Sub(3, "fre", "dvd_subtitle")], false);
-        Assert.Single(cat.Subtitles);
-        Assert.Equal(2, cat.ImageSubtitleCount);
+        var cat = TrackCatalog.From(
+            [Sub(1, "eng"), Sub(2, "eng", "hdmv_pgs_subtitle"), Sub(3, "fre", "dvd_subtitle"), Sub(4, "eng", "dvb_subtitle")], false);
+        Assert.Equal([1, 2, 3], cat.Subtitles.Select(s => s.StreamIndex));
+        Assert.Equal([false, true, true], cat.Subtitles.Select(s => s.IsPicture));
+        Assert.Equal(1, cat.UnsupportedSubtitleCount);
+    }
+
+    [Fact]
+    public void TrueHD_profile_30_is_Atmos_without_a_title()
+    {
+        var cat = TrackCatalog.From([Aud(1, "eng", "truehd", 8, profile: 30)], dolbyDecoderPresent: true);
+        Assert.Equal("English · Dolby Atmos", cat.Audio[0].Label);
+        Assert.True(cat.Audio[0].IsAtmos);
+        Assert.False(cat.Audio[0].PlaysObjects);
+    }
+
+    [Fact]
+    public void TrueHD_without_profile_or_title_is_not_Atmos()
+    {
+        var cat = TrackCatalog.From([Aud(1, "eng", "truehd", 8)], dolbyDecoderPresent: true);
+        Assert.False(cat.Audio[0].IsAtmos);
+        Assert.Equal("English · TrueHD 7.1", cat.Audio[0].Label);
     }
 
     [Fact]

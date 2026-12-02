@@ -14,6 +14,8 @@ public static class LanguageTag
         ["alb"] = "sq", ["arm"] = "hy", ["baq"] = "eu", ["bur"] = "my", ["chi"] = "zh", ["cze"] = "cs", ["dut"] = "nl",
         ["fre"] = "fr", ["geo"] = "ka", ["ger"] = "de", ["gre"] = "el", ["ice"] = "is", ["mac"] = "mk", ["mao"] = "mi",
         ["may"] = "ms", ["per"] = "fa", ["rum"] = "ro", ["slo"] = "sk", ["tib"] = "bo", ["wel"] = "cy",
+        // Norwegian: the Bokmål, Nynorsk and macrolanguage codes, for when the culture list lacks them.
+        ["nob"] = "nb", ["nno"] = "nn", ["nor"] = "no",
     };
 
     private static readonly Lazy<(HashSet<string> TwoLetter, Dictionary<string, string> ThreeToTwo)> Cultures = new(BuildCultures);
@@ -53,8 +55,13 @@ public static class LanguageTag
     public static bool Same(string? a, string? b)
     {
         var pa = Primary(a);
-        return pa is not null && pa == Primary(b);
+        var pb = Primary(b);
+        if (pa is null || pb is null) return false;
+        return pa == pb || (IsNorwegian(pa) && IsNorwegian(pb));
     }
+
+    // Norwegian is written as Bokmål (nb), Nynorsk (nn) or the macrolanguage (no), and files carry any of them.
+    private static bool IsNorwegian(string primary) => primary is "nb" or "nn" or "no";
 
     /// <summary>The language's name in the display language, or "Unknown".</summary>
     public static string DisplayName(string? tag)
