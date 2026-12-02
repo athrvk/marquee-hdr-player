@@ -155,6 +155,23 @@ sealed class ScreenView
     /// </summary>
     public PictureOverlay Pictures { get; }
 
+    /// <summary>The bar as last drawn (live only; false before the first render and when not live). UI thread.</summary>
+    public bool BarShown => _barShown;
+
+    /// <summary>
+    /// The bar was just shown or hidden (<see cref="BarShown"/> changed; live only, UI thread): the window re-places the
+    /// picture subtitles above it or back down, as the subtitle line's lift follows it. Nothing else moves them here.
+    /// </summary>
+    public event Action? BarShownChanged;
+
+#if DEBUG
+    /// <summary>
+    /// Debug builds only: every tick of the bar's times (250 ms, live only; UI thread), shown or not, for the window's
+    /// <c>MARQUEE_DEV_PICTURES</c> script.
+    /// </summary>
+    public event Action? DevTick;
+#endif
+
     public event Action? PanelButtonClicked;
     public event Action? FullscreenButtonClicked;
 
@@ -279,6 +296,8 @@ sealed class ScreenView
         Subtitles.SetBottomOffset(state.BarVisible ? BottomBar.ControlsHeight : 0);
         // The tick keeps running (the flyout's timeline): it updates the bar's times only while the bar shows.
         _barShown = state.BarVisible;
+        // The picture subtitles follow the bar as the line does: the window re-places them for the bar just drawn.
+        if (state.BarVisible != previous?.BarVisible) BarShownChanged?.Invoke();
         if (state.BarVisible && previous is not { BarVisible: true }) UpdateTimes();
 
         // The notice is not a card: with the first-run card up it shows below it (and below the buffering line there).
@@ -416,6 +435,9 @@ sealed class ScreenView
         if (_closed) return;
         if (_barShown) UpdateTimes();
         if (++_ticks % TimelineTicks == 0) TimelineTick?.Invoke();
+#if DEBUG
+        DevTick?.Invoke();
+#endif
     }
 
     /// <summary>The bar's times and line, from the window's position (a pending seek's target) and duration.</summary>

@@ -159,6 +159,9 @@ public sealed partial class MainWindow : Window
 #if DEBUG
     // MARQUEE_DEV_STATS: Copy debug info runs once, at the first MediaOpened (UI thread).
     bool _devCopyPending;
+    // MARQUEE_DEV_PICTURES: the script's next step and the item it runs on (UI thread).
+    DevPicturesStep _devPictures;
+    MediaPipeline? _devPicturesPipeline;
 #endif
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
@@ -212,12 +215,9 @@ public sealed partial class MainWindow : Window
         _view.WatchAgainClicked += () => WatchAgain("the card's button");
         _view.PlayNextClicked += () => PlayNext("the card's button");
         _view.RetryClicked += () => Retry("the card's button");
-        _view.ScrubCommitted += target =>
-        {
-            if (!PlaybackReady) return;
-            UserSeek(); // ends the Home window and any late jump
-            SeekTo(target, "scrub");
-        };
+        _view.ScrubCommitted += target => ScrubTo(target, "scrub");
+        // The picture subtitles follow the bar as the subtitle line does (never the stats panel).
+        _view.BarShownChanged += () => PlacePicture(forTheBar: true);
         _view.CloseClicked += () =>
         {
             AppLog.Info("card: Close");
@@ -284,7 +284,16 @@ public sealed partial class MainWindow : Window
         if (_launch?.Source is not null) RefreshMediaControls();
 #if DEBUG
         DevStatsAtLaunch(launch);
+        DevPicturesAtLaunch(launch);
 #endif
+    }
+
+    /// <summary>A scrub on the bar's line (a click, or a drag's release), UI thread: ignored before an item has opened.</summary>
+    void ScrubTo(TimeSpan target, string why)
+    {
+        if (!PlaybackReady) return;
+        UserSeek(); // ends the Home window and any late jump
+        SeekTo(target, why);
     }
 
     /// <summary>
@@ -1805,6 +1814,67 @@ public sealed partial class MainWindow : Window
         RenderStats();
         OnMenuInvoked(MenuAction.CopyDebugInfo, null);
     }
+
+    /// <summary>
+    /// Debug builds only: <c>MARQUEE_DEV_PICTURES=1</c> in the environment (read once, here) runs a short script on the first
+    /// item for an agent's unattended picture-subtitle check (the planner's ruling; no flag). It is driven by the bar's 250 ms
+    /// tick reading the shown position (a pending seek's target), never by timers of its own:
+    /// the bar held up from 2.5 s to 4.5 s, one seek back to 0.5 s after the 5 s clear, then on that second pass one seek
+    /// forward to 3.2 s at 1.5 s, and one S press at 3.5 s. The seeks take the bar's scrub path and the press the S key's.
+    /// Each step logs <c>dev pictures: &lt;step&gt;</c>. Never in a check mode; it stops if the item changes.
+    /// </summary>
+    void DevPicturesAtLaunch(LaunchArgs? launch)
+    {
+        if (launch is { IsCheckMode: true } || Environment.GetEnvironmentVariable("MARQUEE_DEV_PICTURES") != "1") return;
+        _devPictures = DevPicturesStep.HoldBar;
+        _view.DevTick += DevPicturesTick;
+    }
+
+    void DevPicturesTick()
+    {
+        if (_closed || _devPictures == DevPicturesStep.Done || _pipeline is not { } pipeline) return;
+        _devPicturesPipeline ??= pipeline;
+        if (!ReferenceEquals(pipeline, _devPicturesPipeline))
+        {
+            if (_devPictures == DevPicturesStep.ReleaseBar) _screen.SetPointerOverBar(false);
+            _devPictures = DevPicturesStep.Done;
+            AppLog.Info("dev pictures: stopped, the item changed");
+            return;
+        }
+        if (ShownTimes() is not { Position: var at }) return;
+        double s = at.TotalSeconds;
+        switch (_devPictures)
+        {
+            case DevPicturesStep.HoldBar when s >= 2.5:
+                AppLog.Info("dev pictures: bar held");
+                _screen.SetPointerOverBar(true);
+                _devPictures = DevPicturesStep.ReleaseBar;
+                break;
+            case DevPicturesStep.ReleaseBar when s >= 4.5:
+                AppLog.Info("dev pictures: bar released");
+                _screen.SetPointerOverBar(false);
+                _devPictures = DevPicturesStep.SeekBack;
+                break;
+            case DevPicturesStep.SeekBack when s >= 5.5:
+                AppLog.Info("dev pictures: seek back to 0.5 s");
+                _devPictures = DevPicturesStep.SeekForward;
+                ScrubTo(TimeSpan.FromSeconds(0.5), "scrub");
+                break;
+            // The second pass: the position is the seek's target (0.5 s) at once, so a seek that never happened never matches.
+            case DevPicturesStep.SeekForward when s is >= 1.5 and < 3.2:
+                AppLog.Info("dev pictures: seek forward to 3.2 s");
+                _devPictures = DevPicturesStep.PressS;
+                ScrubTo(TimeSpan.FromSeconds(3.2), "scrub");
+                break;
+            case DevPicturesStep.PressS when s is >= 3.5 and < 5:
+                AppLog.Info("dev pictures: S");
+                _devPictures = DevPicturesStep.Done;
+                NextSubtitleKey();
+                break;
+        }
+    }
+
+    enum DevPicturesStep { Off, HoldBar, ReleaseBar, SeekBack, SeekForward, PressS, Done }
 #endif
 
     // ---- Track keys A, S, C (design "Track keys"). No-ops before the source opens, after teardown, and in the overlay check
@@ -1857,8 +1927,11 @@ public sealed partial class MainWindow : Window
     {
         if (MenuOwnsKeys) return; // the open menu takes the key: not handled, so it reaches the menu
         e.Handled = true;
-        SubtitleKey("S", (tracks, sel) => TrackCycle.NextSubtitle(tracks, sel.Subtitle));
+        NextSubtitleKey();
     }
+
+    /// <summary>S: the next subtitle track, then Off, then wraps.</summary>
+    void NextSubtitleKey() => SubtitleKey("S", (tracks, sel) => TrackCycle.NextSubtitle(tracks, sel.Subtitle));
 
     void OnCaptionsKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
@@ -2079,11 +2152,20 @@ public sealed partial class MainWindow : Window
     /// Places the monitor-sized player in the window. Full screen: the identity. In a window: the picture inside the player
     /// (letterboxed there by Stretch=Uniform) is scaled uniformly and centred to fit the window, where Stretch=Uniform on a
     /// window-sized player would have put it; the player's own letterbox may reach past the window's edges. The overlays lay
-    /// out against the window, never against the player. UI thread.
+    /// out against the window, never against the player. Then the picture subtitles are re-placed for the window as it is
+    /// now (<see cref="PlacePicture"/>): this runs on a resize, full screen, another monitor or scale, and the video's natural
+    /// size arriving or changing. UI thread.
     /// </summary>
     void PlaceVideo()
     {
         if (_closed) return;
+        FitVideo();
+        PlacePicture(forTheBar: false);
+    }
+
+    /// <summary>The player's transform for <see cref="PlaceVideo"/>; nothing while the window or the player has no size.</summary>
+    void FitVideo()
+    {
         double mw = Player.Width, mh = Player.Height, ww = VideoHost.ActualWidth, wh = VideoHost.ActualHeight;
         if (!(mw > 0 && mh > 0 && ww > 0 && wh > 0)) return;
         if (AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen)
@@ -2780,7 +2862,7 @@ public sealed partial class MainWindow : Window
         else
         {
             pipeline.ShowSubtitlesWith(_subtitleOverlay.Show);
-            pipeline.ShowPicturesWith(shown => ShowPicture(pipeline, shown));
+            pipeline.ShowPicturesWith(shown => ShowPicture(pipeline, shown), id => OnPictureImagesArrived(pipeline, id));
             pipeline.Router.Show(selection.Subtitle?.StreamIndex);
             AppLog.Info($"subtitles: subtitle tracks={pipeline.Tracks.Subtitles.Count} unsupported subtitle streams={pipeline.Tracks.UnsupportedSubtitleCount} " +
                 $"initial={selection.Subtitle?.Label ?? "off"} (audio {source.SelectedAudio?.Label ?? "none"})");
@@ -2810,16 +2892,63 @@ public sealed partial class MainWindow : Window
             NotePictureHidden();
             return;
         }
-        overlay.Show(s.PictureId, picture, CurrentPictureFrame());
+        var frame = CurrentPictureFrame();
+        overlay.Show(s.PictureId, picture, frame);
         _pictureStream = s.StreamIndex;
-        if (AppLog.Detailed)
+        if (!AppLog.Detailed) return;
+        if (frame is null)
         {
-            var rects = string.Join("; ", overlay.Placed.Select(r => string.Create(CultureInfo.InvariantCulture,
-                $"{r.X:0.##},{r.Y:0.##},{r.Width:0.##},{r.Height:0.##}")));
-            AppLog.Detail(string.Create(CultureInfo.InvariantCulture,
-                $"picture: shown event {s.PictureId} stream {s.StreamIndex} at {picture.Start.TotalSeconds:0.###} s: " +
-                $"{overlay.Placed.Count} image(s) [{rects}]"));
+            // Drawn by PlacePicture once the window and the video have a size (its re-placed line).
+            AppLog.Detail($"picture: held event {s.PictureId} stream {s.StreamIndex} (no video size yet)");
+            return;
         }
+        // The cue timeline's start: an event that began before the origin entered at 0.
+        var start = picture.Start < TimeSpan.Zero ? TimeSpan.Zero : picture.Start;
+        AppLog.Detail(string.Create(CultureInfo.InvariantCulture,
+            $"picture: shown event {s.PictureId} stream {s.StreamIndex} at {start.TotalSeconds:0.###} s: ") +
+            DescribePlaced(overlay.Placed, frame.Value));
+    }
+
+    /// <summary>
+    /// Re-places the picture the overlay holds for the window as it is now (UI thread): the window's size, full screen, the
+    /// monitor, the video's size and the bar just drawn. A held event (no video size before) is drawn here. Logs a detail
+    /// line when the images moved (so a resize's many size changes write one line per new place), and on every bar change
+    /// (<paramref name="forTheBar"/>), moved or not.
+    /// </summary>
+    void PlacePicture(bool forTheBar)
+    {
+        if (_closed) return;
+        var overlay = _view.Pictures;
+        if (overlay.Id is not { } id) return;
+        var before = overlay.Placed;
+        var frame = CurrentPictureFrame();
+        overlay.Place(frame);
+        if (frame is not { } f || overlay.Placed.Count == 0) return;
+        bool moved = !overlay.Placed.SequenceEqual(before);
+        if (!moved && !forTheBar) return;
+        AppLog.Detail($"picture: re-placed event {id}{(forTheBar ? $" for the bar ({(_view.BarShown ? "shown" : "hidden")}" +
+            $"{(moved ? "" : ", unmoved")})" : "")}: {DescribePlaced(overlay.Placed, f)}");
+    }
+
+    /// <summary>
+    /// The images' late arrival in the store (UI thread, the pipeline still current): the router's picture is this event and
+    /// the overlay doesn't hold it (its images were not in the store when its cue entered), so it is drawn now.
+    /// </summary>
+    void OnPictureImagesArrived(MediaPipeline pipeline, long id)
+    {
+        if (!IsCurrent(pipeline) || pipeline.Router.Picture is not { } shown || shown.PictureId != id) return;
+        if (_view.Pictures.IsShowing(id)) return;
+        ShowPicture(pipeline, shown);
+        if (_view.Pictures.IsShowing(id)) AppLog.Detail($"picture: images arrived for event {id}, drawn late");
+    }
+
+    /// <summary>For the log: the placed host rectangles (DIPs, <c>0.##</c>), the host's size and the bar's lift height.</summary>
+    static string DescribePlaced(IReadOnlyList<PixelRect> placed, PictureFrame frame)
+    {
+        var rects = string.Join("; ", placed.Select(r => string.Create(CultureInfo.InvariantCulture,
+            $"{r.X:0.##},{r.Y:0.##},{r.Width:0.##},{r.Height:0.##}")));
+        return string.Create(CultureInfo.InvariantCulture,
+            $"{placed.Count} image(s) [{rects}] in host {frame.HostWidth:0.##}x{frame.HostHeight:0.##}, bar {frame.BarHeight:0.##}");
     }
 
     /// <summary>Logs the clear of the picture that was drawn, if one was (UI thread).</summary>
@@ -2859,8 +2988,9 @@ public sealed partial class MainWindow : Window
             return null;
         }
         if (PicturePlacement.PictureRect(hostWidth, hostHeight, naturalWidth, naturalHeight) is not { } picture) return null;
+        // The bar as the view last drew it, so the pictures lift with the bar on screen (as the subtitle line does).
         return new PictureFrame(picture, hostWidth, hostHeight, video.Width, video.Height,
-            _screen.State.BarVisible ? BottomBar.ControlsHeight : 0);
+            _view.BarShown ? BottomBar.ControlsHeight : 0);
     }
 
     /// <summary>

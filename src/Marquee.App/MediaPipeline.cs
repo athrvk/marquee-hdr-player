@@ -47,6 +47,8 @@ sealed class MediaPipeline : IDisposable
     SourceHandlers? _handlers;
     Action<string?>? _textShown;
     Action<ShownPicture?>? _pictureShown;
+    // The store's ImagesArrived handler (pump thread), kept to unwire it.
+    Action<long>? _imagesArrived;
     int _cueCount;
     int _disposed;
 
@@ -270,19 +272,44 @@ sealed class MediaPipeline : IDisposable
     }
 
     /// <summary>
-    /// Draws the router's picture with <paramref name="show"/> (the window's store lookup and the picture overlay); unwired by
-    /// <see cref="Dispose"/>. Raised on the UI thread, as the text is.
+    /// Draws the router's picture with <paramref name="show"/> (the window's store lookup and the picture overlay), and hands
+    /// <paramref name="imagesArrived"/> each event id whose images reach the store (<see cref="ImageStore.ImagesArrived"/>:
+    /// raised on the pump thread, queued here to the UI thread, dropped once this pipeline is no longer the window's; a
+    /// handler's exception is logged, never thrown). Both are raised on the UI thread and unwired by <see cref="Unsubscribe"/>.
     /// </summary>
-    public void ShowPicturesWith(Action<ShownPicture?> show)
+    public void ShowPicturesWith(Action<ShownPicture?> show, Action<long> imagesArrived)
     {
         _pictureShown = show;
         Router.PictureChanged += show;
+        _imagesArrived = id =>
+        {
+            // The pump's put must go on whatever happens here: the store would log and swallow it, but nothing is thrown.
+            try
+            {
+                _ui.TryEnqueue(() =>
+                {
+                    try
+                    {
+                        if (_isCurrent(this)) imagesArrived(id);
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Warn($"picture: drawing the late images of event {id} failed: {ex.Message}");
+                    }
+                });
+            }
+            catch (Exception)
+            {
+                // The dispatcher is gone (the window closed): nothing to draw.
+            }
+        };
+        Source.Pictures.ImagesArrived += _imagesArrived;
     }
 
     /// <summary>
     /// Unsubscribes what this pipeline wired: the window's handlers but the log (so the source's teardown is still logged;
-    /// <see cref="Dispose"/> drops it after), the cue handler, the subtitle line, the picture overlay and the store's
-    /// presented track. The source stays open (<see cref="Dispose"/> closes it); a second call does nothing.
+    /// <see cref="Dispose"/> drops it after), the cue handler, the subtitle line, the picture overlay, the store's late
+    /// images and its presented track. The source stays open (<see cref="Dispose"/> closes it); a second call does nothing.
     /// </summary>
     public void Unsubscribe()
     {
@@ -305,6 +332,11 @@ sealed class MediaPipeline : IDisposable
         {
             Router.PictureChanged -= picture;
             _pictureShown = null;
+        }
+        if (_imagesArrived is { } arrived)
+        {
+            Source.Pictures.ImagesArrived -= arrived;
+            _imagesArrived = null;
         }
         Router.PresentedChanged -= Source.Pictures.SetPresented;
     }

@@ -14,7 +14,9 @@ namespace Marquee.App;
 /// are SDR content, like the subtitle line. A <see cref="Canvas"/> over the whole window, not hit-testable; its element is
 /// added to the root when constructed (the screen view makes it right after the subtitle line, in the same layer).
 /// <para>
-/// UI thread only. The images are made once per event; <see cref="Place"/> only moves and sizes them.
+/// UI thread only. The images are made once per event; <see cref="Place"/> only moves and sizes them. The window calls it
+/// again whenever the frame changes: a resize, full screen, another monitor, the video's size, and the bar showing or hiding
+/// (the stats panel never moves them).
 /// </para>
 /// </summary>
 sealed class PictureOverlay
@@ -37,6 +39,9 @@ sealed class PictureOverlay
 
     /// <summary>The overlay holds event <paramref name="id"/> (drawn, or waiting for a frame to place it).</summary>
     public bool IsShowing(long id) => _id == id;
+
+    /// <summary>The id of the event the overlay holds (drawn, or waiting for a frame), or null when it holds none.</summary>
+    public long? Id => _id;
 
     /// <summary>
     /// Shows event <paramref name="id"/>'s <paramref name="picture"/> placed in <paramref name="frame"/>, or hides the overlay
