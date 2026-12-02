@@ -48,10 +48,19 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
     public Func<PumpSample, TimeSpan, PumpSample?>? TrimStart { get; init; }
 
     /// <summary>
-    /// Makes this a sink lane (M3: a text subtitle track): each packet of the stream goes straight to it, on the pump thread,
-    /// instead of to a queue (<see cref="Capacity"/> and <see cref="Convert"/> are then unused). See the pump's class notes.
+    /// Makes this a sink lane (a subtitle track, text or picture): each packet of the stream goes straight to it, on the pump
+    /// thread, instead of to a queue (<see cref="Capacity"/> and <see cref="Convert"/> are then unused), with the generation
+    /// the pump checked it in (the one it was read in, still current when it was handed on). Build one with
+    /// <see cref="ForSink"/>. See the pump's class notes.
     /// </summary>
-    public Action<DemuxPacket>? Sink { get; init; }
+    public Action<DemuxPacket, int>? Sink { get; init; }
+
+    /// <summary>A sink lane for stream <paramref name="index"/> (see <see cref="Sink"/>): no queue, no conversion.</summary>
+    public static PumpStream ForSink(int index, Action<DemuxPacket, int> sink)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        return new PumpStream(index, 0, static _ => []) { Sink = sink };
+    }
 
     /// <summary>
     /// The samples the stream's decoder still holds at the end of the media (PCM: the frames a decoder with a delay keeps
@@ -143,13 +152,14 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// created with: <see cref="ReadAsync(int, int?)"/> and <see cref="QueuedCount"/> take the key, not the stream it plays.
 /// </para>
 /// <para>
-/// Sink lanes (M3: text subtitles): a stream given with <see cref="PumpStream.Sink"/> is not a lane at all. Its packets go to
-/// the sink on the pump thread as they are read, so it never queues, is never waited on or read, never ends, and plays no
-/// part in overflow, starvation, the per-stream end, EOF parking, idleness, the demux position or the <see cref="SeekGate"/>:
-/// a sparse subtitle track can't hold up playback, and the lanes behave exactly as they would without it. Only a packet read
-/// in the current generation is handed on (one read before a seek is dropped). After a seek the sink is fed from wherever the
-/// demuxer landed (the seek callback flushes its decoder); after a phantom recovery it sees packets again, so its consumer
-/// de-duplicates. An exception from a sink skips that packet only (logged): a sink never fails or ends playback. Sinks are
+/// Sink lanes (subtitles: text since M3, picture since M8): a stream given with <see cref="PumpStream.Sink"/> is not a lane at
+/// all. Its packets go to the sink on the pump thread as they are read, so it never queues, is never waited on or read, never
+/// ends, and plays no part in overflow, starvation, the per-stream end, EOF parking, idleness, the demux position or the
+/// <see cref="SeekGate"/>: a sparse subtitle track can't hold up playback, and the lanes behave exactly as they would without
+/// it. Only a packet read in the current generation is handed on (one read before a seek is dropped), and with that
+/// generation, the one checked: a seek requested while the sink runs bumps the pump's, never the packet's. After a seek the
+/// sink is fed from wherever the demuxer landed (the seek callback flushes its decoder); after a phantom recovery it sees
+/// packets again, so its consumer de-duplicates. An exception from a sink skips that packet only (logged): a sink never fails or ends playback. Sinks are
 /// fixed for the pump's life: an audio-lane swap never touches them.
 /// </para>
 /// </summary>
@@ -645,14 +655,15 @@ internal sealed class PacketPump : IDisposable
 
     /// <summary>
     /// Hands a sink lane's packet on (see the class notes): only if no seek has moved the pump past the generation it was
-    /// read in. A sink's exception skips the packet (logged); it never fails the pump.
+    /// read in, and with that generation (a seek may bump the pump's while the sink runs). A sink's exception skips the packet
+    /// (logged); it never fails the pump.
     /// </summary>
     private void Feed(PumpStream sink, DemuxPacket packet, int generation)
     {
         if (generation != Volatile.Read(ref _generation)) return; // read before a seek
         try
         {
-            sink.Sink!(packet);
+            sink.Sink!(packet, generation);
         }
         catch (Exception ex)
         {

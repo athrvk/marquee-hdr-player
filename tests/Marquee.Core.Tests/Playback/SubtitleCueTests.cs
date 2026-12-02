@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Marquee.Core.Audio;
+using Marquee.Core.Demux;
 using Marquee.Core.IO;
 using Marquee.Core.Playback;
 using Marquee.Core.Subtitles;
@@ -36,10 +37,15 @@ public class SubtitleCueTests
         private readonly ConcurrentQueue<MarqueeSource.DecodedCue> _decoded = new();
         private int _pumpEnds;
 
-        public Cues(MarqueeSource source)
+        /// <param name="onDecoded">Also called with each decoded cue, on the pump thread, right after it was raised or dropped.</param>
+        public Cues(MarqueeSource source, Action<MarqueeSource.DecodedCue>? onDecoded = null)
         {
             _source = source;
-            source.SubtitleCueDecoded = _decoded.Enqueue;
+            source.SubtitleCueDecoded = d =>
+            {
+                _decoded.Enqueue(d);
+                onDecoded?.Invoke(d);
+            };
             source.Ended += (reason, _) =>
             {
                 if (reason == EndReason.EndOfMedia) Interlocked.Increment(ref _pumpEnds);
@@ -67,8 +73,12 @@ public class SubtitleCueTests
         public SubtitleCue[] Of(int stream) => Raised.Where(c => c.StreamIndex == stream).OrderBy(c => c.Start).ToArray();
 
         public override string ToString() =>
-            $"pump ends={PumpEnds} endedWith={_source.EndedWith?.ToString() ?? "none"} raised=[{string.Join(" | ", Raised.Select(c => $"{c.StreamIndex}@{c.Start}+{c.Duration} '{c.Text}'"))}] " +
+            $"pump ends={PumpEnds} endedWith={_source.EndedWith?.ToString() ?? "none"} raised=[{string.Join(" | ", Raised.Select(Describe))}] " +
             $"decoded={Decoded.Length} duplicates={Decoded.Count(d => d.Duplicate)}";
+
+        private static string Describe(SubtitleCue c) =>
+            $"{c.StreamIndex}@{c.Start}+{c.Duration} " +
+            (c.PictureId is { } id ? $"{(c.IsClear ? "clear" : "pic")}{id}{(c.OpenEnded ? " open" : "")}" : $"'{c.Text}'");
     }
 
     private static void AssertCues(
@@ -159,24 +169,205 @@ public class SubtitleCueTests
         Assert.All(again, d => Assert.True(d.Duplicate, $"cue {d.Cue} after the seek was not a duplicate"));
     }
 
+    // ---- Picture subtitles (M8) ----
+
+    /// <summary><see cref="SyntheticClips.PicturePgsMkv"/> and its VobSub copy: video 0, audio 1, picture tracks 2 (A) and 3 (B).</summary>
+    private const int PictureA = 2, PictureB = 3;
+
+    private static (int X, int Y, int W, int H) Rect(PictureImage i) => (i.X, i.Y, i.Width, i.Height);
+
+    private static (int X, int Y, int W, int H) Rect(PgsSup.Picture p) => (p.X, p.Y, p.Width, p.Height);
+
+    /// <summary>
+    /// Takes every sample the pump queues for the played streams until each ends, with no player: the pump reads the whole
+    /// file (every sink fed) at its own pace.
+    /// </summary>
+    private static async Task DrainAsync(MarqueeSource source)
+    {
+        async Task Drain(int stream)
+        {
+            while (await source.TakeQueuedAsync(stream).WaitAsync(Guard.HangGuard) is not null) { }
+        }
+        await Task.WhenAll(Drain(source.Video!.Index), Drain(source.Audio!.Index));
+    }
+
+    /// <summary>The size in bytes of a picture event of the file, decoded on its own (the palette's length is FFmpeg's).</summary>
+    private static long PictureEventSize(string path, int stream, TimeSpan start)
+    {
+        using var file = new FileByteSource(path);
+        using var demuxer = MediaDemuxer.Open(file);
+        using var decoder = new PictureSubtitleDecoder(demuxer.Streams[stream], 0, 0);
+        while (demuxer.TryReadPacket(out var packet))
+        {
+            if (packet.StreamIndex != stream) continue;
+            foreach (var e in decoder.Decode(packet))
+                if (e.Start == start) return e.SizeBytes;
+        }
+        throw new InvalidOperationException($"stream {stream} has no picture event at {start}");
+    }
+
+    /// <summary>
+    /// A track's picture cues, in order: each a picture cue with no text, starting at its second (±1 ms), an event or a clear,
+    /// open-ended (PGS gives no durations) and so lasting <see cref="SubtitleCue.MaxOpenPictureDuration"/>.
+    /// </summary>
+    private static void AssertOpenPictureCues((double Seconds, bool Clear)[] expected, SubtitleCue[] actual, string what)
+    {
+        Assert.True(expected.Length == actual.Length, $"{what}: {actual.Length} cues, expected {expected.Length}");
+        for (int i = 0; i < expected.Length; i++)
+        {
+            var cue = actual[i];
+            Assert.True(cue.IsPicture, $"{what} cue {i} is not a picture cue");
+            Assert.Equal("", cue.Text);
+            Assert.Equal(expected[i].Clear, cue.IsClear);
+            Assert.True((cue.Start - TimeSpan.FromSeconds(expected[i].Seconds)).Duration() <= Tick,
+                $"{what} cue {i} starts at {cue.Start}, expected {expected[i].Seconds} s");
+            Assert.True(cue.OpenEnded, $"{what} cue {i} is not open-ended");
+            Assert.Equal(SubtitleCue.MaxOpenPictureDuration, cue.Duration);
+        }
+    }
+
+    /// <summary>The store has the cue's event under its id: same track and start (the cue timeline), the canvas and the images.</summary>
+    private static PictureEvent AssertStored(MarqueeSource source, SubtitleCue cue, params PgsSup.Picture[] pictures)
+    {
+        Assert.True(source.Pictures.TryGet(cue.PictureId!.Value, out var stored), $"no event in the store for {cue}");
+        Assert.Equal(cue.StreamIndex, stored.StreamIndex);
+        Assert.Equal(cue.Start, stored.Start);
+        Assert.Equal((PgsSup.CanvasWidth, PgsSup.CanvasHeight), (stored.CanvasWidth, stored.CanvasHeight));
+        Assert.Equal(pictures.Select(Rect).ToHashSet(), stored.Images.Select(Rect).ToHashSet());
+        Assert.All(stored.Images, i => Assert.Equal(i.Width * i.Height, i.Indices.Length));
+        return stored;
+    }
+
+    /// <summary>
+    /// <see cref="SyntheticClips.PicturePgsMkv"/>'s picture cues, all raised: track A shows <see cref="PgsSup.Bottom"/> at 1 s,
+    /// <see cref="PgsSup.Bottom"/> and <see cref="PgsSup.Top"/> at 3 s and clears at 5 s; track B shows <see cref="PgsSup.Sdh"/>
+    /// at 2 s and clears at 4 s. Each event's images are in the store under its cue's id (with the default cap every one
+    /// fits); a clear has no store entry. Every cue has its own id.
+    /// </summary>
+    private static void AssertPgsPictures(MarqueeSource source, Cues cues)
+    {
+        Assert.Equal(TimeSpan.Zero, source.StartPosition); // so the cues sit where the .sup put them
+        var a = cues.Of(PictureA);
+        var b = cues.Of(PictureB);
+        AssertOpenPictureCues([(1, false), (3, false), (5, true)], a, $"track A: {cues}");
+        AssertOpenPictureCues([(2, false), (4, true)], b, $"track B: {cues}");
+        Assert.Equal(5, cues.Raised.Length);
+        Assert.Equal(5, cues.Raised.Select(c => c.PictureId).Distinct().Count());
+
+        Assert.Null(AssertStored(source, a[0], PgsSup.Bottom).Duration);
+        Assert.Null(AssertStored(source, a[1], PgsSup.Bottom, PgsSup.Top).Duration);
+        Assert.Null(AssertStored(source, b[0], PgsSup.Sdh).Duration);
+        foreach (var clear in new[] { a[2], b[1] })
+            Assert.False(source.Pictures.TryGet(clear.PictureId!.Value, out _), $"the clear {clear} has a store entry");
+    }
+
     [Trait("Category", "Playback")]
     [FfmpegFact]
-    public async Task An_image_subtitle_track_yields_no_cues_and_playback_ends_normally()
+    public async Task A_pgs_track_yields_picture_cues_whose_images_are_in_the_store()
     {
-        using var source = Open(SyntheticClips.PgsOnlyMkv());
-        Assert.True(Assert.Single(source.Tracks.Subtitles).IsPicture);
+        using var source = Open(SyntheticClips.PicturePgsMkv());
+        Assert.Equal([PictureA, PictureB], source.Tracks.Subtitles.Select(s => s.StreamIndex).ToArray());
+        Assert.All(source.Tracks.Subtitles, s => Assert.True(s.IsPicture));
         Assert.Equal(0, source.Tracks.UnsupportedSubtitleCount);
         var cues = new Cues(source);
-        var length = TimeSpan.FromSeconds(4);
 
-        var result = await MarqueeSourceTests.PlayAsync(source, length);
+        var result = await MarqueeSourceTests.PlayAsync(source);
 
-        MarqueeSourceTests.AssertPlayedToEnd(source, result, length);
+        MarqueeSourceTests.AssertPlayedToEnd(source, result);
         await Guard.WaitUntilAsync(() => cues.ReachedEnd, $"the pump reading to the end: {cues}");
         Assert.Equal(EndReason.EndOfMedia, source.EndedWith); // one end, recorded whichever way it was seen
         Assert.True(cues.PumpEnds <= 1, $"one run to the end raised Ended {cues.PumpEnds} times");
-        Assert.Empty(cues.Raised);
-        Assert.Empty(cues.Decoded);
+        AssertPgsPictures(source, cues);
+    }
+
+    [Trait("Category", "Playback")]
+    [FfmpegFact]
+    public async Task A_vobsub_track_yields_picture_cues_with_durations()
+    {
+        using var source = Open(SyntheticClips.PictureVobSubMkv());
+        Assert.All(source.Tracks.Subtitles, s => Assert.True(s.IsPicture));
+        var cues = new Cues(source);
+
+        await DrainAsync(source);
+
+        await Guard.WaitUntilAsync(() => cues.ReachedEnd, $"the pump reading to the end: {cues}");
+        var a = cues.Of(PictureA);
+        Assert.True(a.Length == 2, $"track A: {cues}");
+        var near = TimeSpan.FromSeconds(0.1);
+        for (int i = 0; i < 2; i++)
+        {
+            var cue = a[i];
+            Assert.True(cue.IsPicture && !cue.IsClear && !cue.OpenEnded, $"track A cue {i}: {cues}");
+            Assert.True((cue.Start - TimeSpan.FromSeconds(1 + 2 * i)).Duration() <= near, $"track A cue {i} starts at {cue.Start}");
+            Assert.True((cue.Duration - TimeSpan.FromSeconds(2)).Duration() <= near, $"track A cue {i} lasts {cue.Duration}");
+            Assert.True(source.Pictures.TryGet(cue.PictureId!.Value, out var stored), $"no event in the store for {cue}");
+            Assert.Equal(cue.Start, stored.Start);
+            Assert.Equal(cue.Duration, stored.Duration);
+            Assert.Equal((PgsSup.CanvasWidth, PgsSup.CanvasHeight), (stored.CanvasWidth, stored.CanvasHeight));
+            Assert.NotEmpty(stored.Images);
+        }
+    }
+
+    [Trait("Category", "Playback")]
+    [FfmpegFact]
+    public async Task A_picture_cue_is_raised_once_and_a_reread_refills_the_store_under_its_id()
+    {
+        var path = SyntheticClips.PicturePgsMkv();
+        // A cap that holds the 3 s event (both images) and nothing else: putting it drops the 1 s event, and refilling the
+        // 1 s event after the seek back drops the 3 s one in turn (and the 3 s event's re-read drops the 1 s one again).
+        long cap = PictureEventSize(path, PictureA, TimeSpan.FromSeconds(3));
+        using var source = GuardedOpen.Open(new FileByteSource(path), NoDolby, s => new PcmDecoder(s), pictureStoreCapBytes: cap);
+        Assert.Equal(cap, source.Pictures.CapBytes);
+        var refills = new ConcurrentQueue<(MarqueeSource.DecodedCue Decoded, bool Stored)>();
+        var cues = new Cues(source, d =>
+        {
+            // Looked up right here, on the pump thread, right after the refill's put: a later put under this cap drops it.
+            if (d.Generation > 0 && d.Cue.StreamIndex == PictureA && !d.Cue.IsClear &&
+                (d.Cue.Start - TimeSpan.FromSeconds(1)).Duration() <= Tick)
+                refills.Enqueue((d, source.Pictures.TryGet(d.Cue.PictureId!.Value, out _)));
+        });
+        var landed = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+        source.SeekLanded += (_, actual) => landed.TrySetResult(actual);
+        long firstId = 0;
+
+        var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: async session =>
+        {
+            await Guard.WaitUntilAsync(() => cues.ReachedEnd, $"the pump reading to the end: {cues}");
+            Assert.Equal(5, cues.Raised.Length); // all of them, before the seek
+            firstId = cues.Of(PictureA)[0].PictureId!.Value;
+            // Not vacuous: the 1 s event is gone from the store before the seek, so only a refill can bring it back.
+            Assert.False(source.Pictures.TryGet(firstId, out _), $"the 1 s event is still stored under the cap: {cues}");
+            session.Position = TimeSpan.Zero;
+            session.MediaPlayer.Play(); // as in Seeking_back_to_the_start_after_the_end_raises_no_cue_twice
+            Assert.Equal(TimeSpan.Zero, await Guard.ResultAsync(landed.Task, "the seek back to 0 landing"));
+            await Guard.WaitUntilAsync(() => !refills.IsEmpty, $"the 1 s event read again after the seek: {cues}");
+        });
+
+        Assert.True(result.Failure is null, result.ToString());
+        Assert.NotEmpty(refills);
+        Assert.All(refills, r =>
+        {
+            Assert.True(r.Decoded.Duplicate, $"the re-read {r.Decoded.Cue} was raised again");
+            Assert.Equal(firstId, r.Decoded.Cue.PictureId);
+            Assert.True(r.Stored, $"the re-read put no images back under id {firstId}");
+        });
+        Assert.Equal(5, cues.Raised.Length);
+        Assert.Equal(5, cues.Raised.Select(c => c.PictureId).Distinct().Count());
+    }
+
+    [Trait("Category", "Playback")]
+    [FfmpegFact]
+    public async Task Picture_cues_flow_from_a_non_seekable_source()
+    {
+        using var source = GuardedOpen.Open(
+            new NonSeekableSource(new FileByteSource(SyntheticClips.PicturePgsMkv())), NoDolby, s => new PcmDecoder(s));
+        Assert.False(source.Mss.CanSeek);
+        var cues = new Cues(source);
+
+        await DrainAsync(source);
+
+        await Guard.WaitUntilAsync(() => cues.ReachedEnd, $"the pump reading to the end: {cues}");
+        AssertPgsPictures(source, cues);
     }
 
     [FfmpegFact]
