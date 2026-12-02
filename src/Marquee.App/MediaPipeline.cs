@@ -41,9 +41,6 @@ sealed record TrackCarry(AudioTrack? Audio, SubtitleTrack? Subtitle, bool Subtit
 /// </summary>
 sealed class MediaPipeline : IDisposable
 {
-    /// <summary>Ends the id of a cue that came without a duration (the next cue on its track replaces it, see <see cref="CueRouter.Enter"/>).</summary>
-    const string OpenEndedMark = ":open";
-
     readonly DispatcherQueue _ui;
     readonly Func<MediaPipeline, bool> _isCurrent;
     readonly Action<SubtitleCue> _cueHandler;
@@ -333,13 +330,13 @@ sealed class MediaPipeline : IDisposable
     /// </summary>
     void AddCue(IReadOnlyDictionary<int, TimedMetadataTrack> tracks, SubtitleCue raw, bool detail = true)
     {
-        if (CueRouter.ClampToOrigin(raw) is not { } cue)
+        if (SubtitleCue.ClampToOrigin(raw) is not { } cue)
         {
             if (detail) DetailLater($"subtitle cue dropped: stream {raw.StreamIndex} ended before the start ({raw.Start.TotalSeconds:0.###} s +{raw.Duration.TotalSeconds:0.###} s)");
             return;
         }
         if (!tracks.TryGetValue(cue.StreamIndex, out var track)) return;
-        var id = $"{cue.StreamIndex}:{cue.Start.Ticks}:{Interlocked.Increment(ref _cueCount)}{(cue.OpenEnded ? OpenEndedMark : "")}";
+        var id = CueId.Format(cue, Interlocked.Increment(ref _cueCount));
         try
         {
             var timed = new TimedTextCue { Id = id, StartTime = cue.Start, Duration = cue.Duration };
@@ -361,7 +358,7 @@ sealed class MediaPipeline : IDisposable
         _ui.TryEnqueue(() =>
         {
             if (!_isCurrent(this)) return;
-            Router.Enter(stream, id, text, replacedByNext: id.EndsWith(OpenEndedMark, StringComparison.Ordinal));
+            Router.Enter(stream, id, text, replacedByNext: CueId.Parse(id)?.OpenEnded ?? false);
             AppLog.Detail($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
         });
     }

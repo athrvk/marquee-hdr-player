@@ -229,15 +229,15 @@ public class CueRouterTests
     public void A_cue_starting_before_the_origin_is_shown_from_zero_or_dropped_when_it_ends_by_then()
     {
         var spanning = new SubtitleCue(A, TimeSpan.FromSeconds(-1), TimeSpan.FromSeconds(3), "spans");
-        Assert.Equal(spanning with { Start = TimeSpan.Zero, Duration = TimeSpan.FromSeconds(2) }, CueRouter.ClampToOrigin(spanning));
+        Assert.Equal(spanning with { Start = TimeSpan.Zero, Duration = TimeSpan.FromSeconds(2) }, SubtitleCue.ClampToOrigin(spanning));
 
-        Assert.Null(CueRouter.ClampToOrigin(new SubtitleCue(A, TimeSpan.FromSeconds(-2), TimeSpan.FromSeconds(2), "ends at 0")));
-        Assert.Null(CueRouter.ClampToOrigin(new SubtitleCue(A, TimeSpan.FromSeconds(-3), TimeSpan.FromSeconds(1), "over")));
+        Assert.Null(SubtitleCue.ClampToOrigin(new SubtitleCue(A, TimeSpan.FromSeconds(-2), TimeSpan.FromSeconds(2), "ends at 0")));
+        Assert.Null(SubtitleCue.ClampToOrigin(new SubtitleCue(A, TimeSpan.FromSeconds(-3), TimeSpan.FromSeconds(1), "over")));
 
         var ordinary = new SubtitleCue(A, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), "fine");
-        Assert.Same(ordinary, CueRouter.ClampToOrigin(ordinary));
+        Assert.Same(ordinary, SubtitleCue.ClampToOrigin(ordinary));
         var atZero = new SubtitleCue(A, TimeSpan.Zero, TimeSpan.FromSeconds(1), "at zero");
-        Assert.Same(atZero, CueRouter.ClampToOrigin(atZero));
+        Assert.Same(atZero, SubtitleCue.ClampToOrigin(atZero));
     }
 
     [Fact]
@@ -274,7 +274,7 @@ public class CueRouterTests
             Assert.True(open.OpenEnded);
             Assert.Equal(SubtitleCue.MaxOpenDuration, open.Duration);
 
-            var clamped = CueRouter.ClampToOrigin(SubtitleCue.FromDecoded(A, TimeSpan.FromSeconds(-3), none, "began before 0"));
+            var clamped = SubtitleCue.ClampToOrigin(SubtitleCue.FromDecoded(A, TimeSpan.FromSeconds(-3), none, "began before 0"));
             Assert.NotNull(clamped);
             Assert.True(clamped!.OpenEnded);
             Assert.Equal(TimeSpan.FromSeconds(7), clamped.Duration); // shortened, still open-ended
@@ -286,7 +286,281 @@ public class CueRouterTests
     {
         var timed = SubtitleCue.FromDecoded(A, TimeSpan.FromSeconds(4), SubtitleCue.MaxOpenDuration, "ten seconds");
         Assert.False(timed.OpenEnded);
-        Assert.False(CueRouter.ClampToOrigin(timed with { Start = TimeSpan.FromSeconds(-1) })!.OpenEnded);
+        Assert.False(SubtitleCue.ClampToOrigin(timed with { Start = TimeSpan.FromSeconds(-1) })!.OpenEnded);
         Assert.False(SubtitleCue.FromDecoded(A, TimeSpan.Zero, TimeSpan.FromSeconds(2), "short").OpenEnded);
+    }
+
+    [Fact]
+    public void FromPicture_without_a_duration_is_open_ended_for_60_s()
+    {
+        foreach (TimeSpan? none in new TimeSpan?[] { null, TimeSpan.Zero })
+        {
+            var cue = SubtitleCue.FromPicture(A, TimeSpan.FromSeconds(4), none, 17, clear: false);
+            Assert.True(cue.OpenEnded);
+            Assert.Equal(SubtitleCue.MaxOpenPictureDuration, cue.Duration);
+            Assert.Equal(TimeSpan.FromSeconds(60), cue.Duration);
+            Assert.Equal(17, cue.PictureId);
+            Assert.True(cue.IsPicture);
+            Assert.False(cue.IsClear);
+            Assert.Equal("", cue.Text);
+        }
+        Assert.True(SubtitleCue.FromPicture(A, TimeSpan.Zero, null, 18, clear: true).IsClear);
+    }
+
+    [Fact]
+    public void FromPicture_with_a_duration_keeps_it()
+    {
+        var cue = SubtitleCue.FromPicture(A, TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(2.5), 17, clear: false);
+        Assert.False(cue.OpenEnded);
+        Assert.Equal(TimeSpan.FromSeconds(2.5), cue.Duration);
+        Assert.Equal(TimeSpan.FromSeconds(4), cue.Start);
+        Assert.False(SubtitleCue.FromDecoded(A, TimeSpan.Zero, TimeSpan.FromSeconds(1), "text").IsPicture);
+    }
+
+    [Fact]
+    public void ClampToOrigin_keeps_the_picture_id_and_flags()
+    {
+        foreach (bool clear in new[] { false, true })
+        {
+            var cue = SubtitleCue.FromPicture(A, TimeSpan.FromSeconds(-1), null, 42, clear);
+            var clamped = SubtitleCue.ClampToOrigin(cue);
+            Assert.NotNull(clamped);
+            Assert.Equal(TimeSpan.Zero, clamped!.Start);
+            Assert.Equal(TimeSpan.FromSeconds(59), clamped.Duration);
+            Assert.Equal(42, clamped.PictureId);
+            Assert.True(clamped.OpenEnded);
+            Assert.Equal(clear, clamped.IsClear);
+            Assert.Equal(A, clamped.StreamIndex);
+        }
+    }
+
+    private static (CueRouter Router, List<ShownPicture?> Pictures, List<string?> Texts) MakePictures()
+    {
+        var (router, texts) = Make();
+        var pictures = new List<ShownPicture?>();
+        router.PictureChanged += p => pictures.Add(p);
+        return (router, pictures, texts);
+    }
+
+    private static TimeSpan S(double seconds) => TimeSpan.FromSeconds(seconds);
+
+    [Fact]
+    public void A_picture_cue_shows_its_picture_on_the_presented_track()
+    {
+        var (router, pictures, texts) = MakePictures();
+        router.Show(A);
+        Assert.Empty(pictures); // nothing to show yet: no null event either
+
+        router.EnterPicture(A, "p1", S(1), 7, clear: false, replacedByNext: true);
+
+        Assert.Equal(new ShownPicture(A, 7), router.Picture);
+        Assert.Equal(new ShownPicture?[] { new ShownPicture(A, 7) }, pictures);
+        Assert.Null(router.Text);
+        Assert.Empty(texts);
+    }
+
+    [Fact]
+    public void A_later_picture_replaces_the_earlier_one()
+    {
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "p1", S(1), 1, clear: false, replacedByNext: false);
+        router.EnterPicture(A, "p2", S(3), 2, clear: false, replacedByNext: false);
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+
+        router.EnterPicture(A, "p3", S(4), 3, clear: false, replacedByNext: true);
+        Assert.Equal(new ShownPicture(A, 3), router.Picture);
+        Assert.Equal(new ShownPicture?[] { new(A, 1), new(A, 2), new(A, 3) }, pictures);
+    }
+
+    [Fact]
+    public void A_clear_shows_nothing()
+    {
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "p1", S(1), 1, clear: false, replacedByNext: true);
+        router.EnterPicture(A, "c2", S(3), 2, clear: true, replacedByNext: true);
+
+        Assert.Null(router.Picture);
+        Assert.Equal(new ShownPicture?[] { new(A, 1), null }, pictures);
+
+        router.EnterPicture(A, "p3", S(5), 3, clear: false, replacedByNext: true);
+        Assert.Equal(new ShownPicture(A, 3), router.Picture);
+    }
+
+    [Fact]
+    public void Out_of_order_entries_leave_the_latest_start_on_screen()
+    {
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "b", S(5), 2, clear: false, replacedByNext: false);
+        router.EnterPicture(A, "a", S(3), 1, clear: false, replacedByNext: true); // re-entered late, after a seek
+
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+        router.Exit(A, "a"); // a was dropped: its exit changes nothing
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+        router.Exit(A, "b"); // and a does not come back
+        Assert.Null(router.Picture);
+        Assert.Equal(new ShownPicture?[] { new(A, 2), null }, pictures);
+    }
+
+    [Fact]
+    public void An_exit_of_the_winner_shows_the_next_latest_active()
+    {
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "late", S(3), 2, clear: false, replacedByNext: false);
+        router.EnterPicture(A, "early", S(1), 1, clear: false, replacedByNext: false); // out of order, with a duration: kept
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+
+        router.Exit(A, "late");
+        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+        router.Exit(A, "early");
+        Assert.Null(router.Picture);
+        Assert.Equal(new ShownPicture?[] { new(A, 2), new(A, 1), null }, pictures);
+    }
+
+    [Fact]
+    public void An_open_ended_picture_is_dropped_when_a_later_one_enters()
+    {
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "open", S(1), 1, clear: false, replacedByNext: true);
+        router.EnterPicture(A, "timed", S(3), 2, clear: false, replacedByNext: false);
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+
+        router.Exit(A, "timed");
+        Assert.Null(router.Picture);
+        router.Exit(A, "open"); // its late exit raises nothing
+        Assert.Equal(new ShownPicture?[] { new(A, 1), new(A, 2), null }, pictures);
+    }
+
+    [Fact]
+    public void An_open_ended_cue_with_an_earlier_start_than_an_active_cue_is_dropped_at_once()
+    {
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "late", S(5), 3, clear: false, replacedByNext: false);
+        router.EnterPicture(A, "first", S(1), 1, clear: false, replacedByNext: true); // dropped at once: 5 s is active
+        router.EnterPicture(A, "second", S(3), 2, clear: false, replacedByNext: true); // dropped at once, too
+
+        router.Exit(A, "late");
+        Assert.Null(router.Picture);
+        Assert.Equal(new ShownPicture?[] { new(A, 3), null }, pictures);
+    }
+
+    [Fact]
+    public void A_picture_entering_again_with_the_same_id_replaces_itself()
+    {
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "p1", S(1), 1, clear: false, replacedByNext: false);
+        router.EnterPicture(A, "p1", S(1), 1, clear: false, replacedByNext: false);
+        router.Exit(A, "p1");
+        Assert.Null(router.Picture);
+        Assert.Equal(new ShownPicture?[] { new(A, 1), null }, pictures);
+    }
+
+    [Fact]
+    public void Two_pictures_with_the_same_start_show_the_one_entered_last()
+    {
+        var (router, _, _) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "x", S(2), 1, clear: false, replacedByNext: false);
+        router.EnterPicture(A, "y", S(2), 2, clear: false, replacedByNext: false);
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+        router.Exit(A, "y");
+        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+    }
+
+    [Fact]
+    public void Switching_between_a_picture_track_and_a_text_track_swaps_what_shows()
+    {
+        var (router, pictures, texts) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "p1", S(1), 7, clear: false, replacedByNext: true);
+        router.Enter(B, "b1", "Privet");
+
+        router.Show(B);
+        Assert.Equal("Privet", router.Text);
+        Assert.Null(router.Picture);
+
+        router.Show(A);
+        Assert.Null(router.Text);
+        Assert.Equal(new ShownPicture(A, 7), router.Picture);
+
+        Assert.Equal(new ShownPicture?[] { new(A, 7), null, new(A, 7) }, pictures);
+        Assert.Equal(new string?[] { "Privet", null }, texts);
+    }
+
+    [Fact]
+    public void Picture_cues_on_a_track_not_presented_change_nothing_on_screen()
+    {
+        var (router, pictures, texts) = MakePictures();
+        router.Show(A);
+        router.Enter(A, "a1", "Hello");
+        router.EnterPicture(B, "p1", S(1), 7, clear: false, replacedByNext: true);
+        router.EnterPicture(B, "p2", S(2), 8, clear: false, replacedByNext: false);
+        router.Exit(B, "p2");
+
+        Assert.Equal("Hello", router.Text);
+        Assert.Null(router.Picture);
+        Assert.Empty(pictures);
+        Assert.Equal(new string?[] { "Hello" }, texts);
+
+        router.EnterPicture(4, "unknown", S(1), 9, clear: false, replacedByNext: false); // not a track of this source
+        Assert.Empty(pictures);
+    }
+
+    [Fact]
+    public void ClearCurrent_blanks_the_picture()
+    {
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        router.EnterPicture(A, "p1", S(1), 7, clear: false, replacedByNext: false);
+
+        router.ClearCurrent();
+        Assert.Null(router.Picture);
+        Assert.True(router.IsPresented(A));
+
+        router.Exit(A, "p1"); // the forgotten cue's late exit
+        router.ClearCurrent(); // nothing showing: no event
+        Assert.Equal(new ShownPicture?[] { new(A, 7), null }, pictures);
+
+        router.EnterPicture(A, "p1", S(1), 7, clear: false, replacedByNext: false); // re-entered at the new position
+        Assert.Equal(new ShownPicture(A, 7), router.Picture);
+    }
+
+    [Fact]
+    public void PresentedChanged_fires_only_on_a_change()
+    {
+        var (router, _, _) = MakePictures();
+        var presented = new List<int?>();
+        router.PresentedChanged += s => presented.Add(s);
+
+        router.Show(A);
+        router.Show(A);
+        router.Show(B);
+        router.ClearCurrent();
+        router.Show(null);
+        router.Show(null);
+        Assert.Throws<ArgumentException>(() => router.Show(4));
+
+        Assert.Equal(new int?[] { A, B, null }, presented);
+    }
+
+    [Fact]
+    public void PresentedChanged_is_raised_after_the_text_and_picture_are_updated()
+    {
+        var (router, _, _) = MakePictures();
+        router.EnterPicture(A, "p1", S(1), 7, clear: false, replacedByNext: false);
+        router.Enter(B, "b1", "Privet");
+        var seen = new List<(int?, string?, ShownPicture?)>();
+        router.PresentedChanged += s => seen.Add((s, router.Text, router.Picture));
+
+        router.Show(A);
+        router.Show(B);
+
+        Assert.Equal(new (int?, string?, ShownPicture?)[] { (A, null, new ShownPicture(A, 7)), (B, "Privet", null) }, seen);
     }
 }

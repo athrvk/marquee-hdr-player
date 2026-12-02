@@ -2,19 +2,34 @@ using Marquee.Core.Tracks;
 
 namespace Marquee.Core.Subtitles;
 
+/// <summary>The picture on screen: a picture track's event, named by its <see cref="SubtitleCue.PictureId"/>.</summary>
+public readonly record struct ShownPicture(int StreamIndex, long PictureId);
+
 /// <summary>
-/// Decides which subtitle text is on screen. Every text track's cues enter and exit (all of them are app-presented); this
-/// shows the presented track's active cues (entered, not yet exited), or nothing (Off): joined with <c>\n</c>, oldest
-/// first, at most 2 lines on screen. The newest cues win: whole cues are taken newest first while the total stays within 2
-/// lines (the newest always shows), and a cue is never cut in half. An exit removes only that cue, so a nested cue's exit
-/// leaves the outer one on screen, and an exited cue never comes back unless it enters again (Windows re-enters cues after
-/// a backward seek; a re-entered cue counts as newly entered). A cue that came without a duration is entered with
+/// Decides which subtitle is on screen: the presented track's text (<see cref="Text"/>) or picture (<see cref="Picture"/>), or
+/// nothing (Off). Every track's cues enter and exit (all of them are app-presented), whether or not the track is presented. A
+/// track only ever gets one kind of cue, so one of <see cref="Text"/> and <see cref="Picture"/> is always null.
+/// <para>
+/// <b>Text cues</b> (<see cref="Enter"/>): the presented track's active cues (entered, not yet exited), joined with <c>\n</c>,
+/// oldest first, at most 2 lines on screen. The newest cues win: whole cues are taken newest first while the total stays within
+/// 2 lines (the newest always shows), and a cue is never cut in half. An exit removes only that cue, so a nested cue's exit
+/// leaves the outer one on screen, and an exited cue never comes back unless it enters again (Windows re-enters cues after a
+/// backward seek; a re-entered cue counts as newly entered). A cue that came without a duration is entered with
 /// <c>replacedByNext</c> (see <see cref="SubtitleCue.MaxOpenDuration"/>): the next cue on its track replaces it on screen
 /// instead of joining it.
+/// </para>
+/// <para>
+/// <b>Picture cues</b> (<see cref="EnterPicture"/>): of the track's active picture cues, the one with the latest start wins
+/// (Media Foundation can re-enter cues out of order after a seek, so entry order could leave an old image up; on equal starts
+/// the one entered last wins), and a winning clear shows nothing. Entering a cue drops the same id and every open-ended cue
+/// with an earlier start; an open-ended cue that enters with an earlier start than an active cue is dropped at once. An
+/// event replaces the previous one, never joins it.
+/// </para>
 /// <para>
 /// Not thread-safe: use it from one thread, the UI thread (marshal <c>CueEntered</c>/<c>CueExited</c> there first).
-/// <see cref="TextChanged"/> is raised on that thread, only when the text changes. <see cref="TrackOrdinal"/> reads only
-/// immutable state and is safe from any thread.
+/// <see cref="TextChanged"/>, <see cref="PictureChanged"/> and <see cref="PresentedChanged"/> are raised on that thread, only
+/// on a change, after every property already has its new value. <see cref="TrackOrdinal"/> reads only immutable state and
+/// is safe from any thread.
 /// </para>
 /// </summary>
 public sealed class CueRouter
@@ -24,13 +39,17 @@ public sealed class CueRouter
 
     private readonly Dictionary<int, int> _ordinals = [];
 
-    // Per track: the entered cues that have not exited yet, in entry order (whether or not the track is presented).
+    // Per track: the entered text cues that have not exited yet, in entry order (whether or not the track is presented).
     private readonly Dictionary<int, List<ActiveCue>> _active = [];
+    // Per track: the entered picture cues that have not exited yet (and were not dropped), in entry order.
+    private readonly Dictionary<int, List<ActivePicture>> _pictures = [];
     private int? _presented;
 
     private sealed record ActiveCue(string Id, string Text, int Lines, bool ReplacedByNext);
 
-    /// <param name="tracks">The text subtitle tracks, in the order their timed metadata tracks were added.</param>
+    private sealed record ActivePicture(string Id, TimeSpan Start, long PictureId, bool IsClear, bool OpenEnded);
+
+    /// <param name="tracks">The subtitle tracks, in the order their timed metadata tracks were added.</param>
     public CueRouter(IReadOnlyList<SubtitleTrack> tracks)
     {
         for (int i = 0; i < tracks.Count; i++) _ordinals.Add(tracks[i].StreamIndex, i);
@@ -39,8 +58,17 @@ public sealed class CueRouter
     /// <summary>The text on screen changed: the new text (lines separated by <c>\n</c>), or null for none.</summary>
     public event Action<string?>? TextChanged;
 
+    /// <summary>The picture on screen changed: the new one, or null for none.</summary>
+    public event Action<ShownPicture?>? PictureChanged;
+
+    /// <summary>The presented track changed (raised by <see cref="Show"/>): its stream index, or null when subtitles are off.</summary>
+    public event Action<int?>? PresentedChanged;
+
     /// <summary>The text on screen, or null.</summary>
     public string? Text { get; private set; }
+
+    /// <summary>The picture on screen, or null.</summary>
+    public ShownPicture? Picture { get; private set; }
 
     /// <summary>The presented track's stream index, or null when subtitles are off.</summary>
     public int? Presented => _presented;
@@ -49,7 +77,7 @@ public sealed class CueRouter
     public int TrackOrdinal(int streamIndex) =>
         _ordinals.TryGetValue(streamIndex, out int i)
             ? i
-            : throw new ArgumentException($"stream {streamIndex} is not a text subtitle track of this source", nameof(streamIndex));
+            : throw new ArgumentException($"stream {streamIndex} is not a subtitle track of this source", nameof(streamIndex));
 
     public bool IsPresented(int streamIndex) => _presented == streamIndex;
 
@@ -62,12 +90,13 @@ public sealed class CueRouter
         if (streamIndex is { } s) TrackOrdinal(s);
         if (_presented == streamIndex) return;
         _presented = streamIndex;
-        SetText(streamIndex is { } shown ? Compose(shown) : null);
+        if (streamIndex is { } shown) Update(Compose(shown), Winner(shown), presentedChanged: true);
+        else Update(null, null, presentedChanged: true);
     }
 
     /// <summary>
-    /// A cue entered (its start was reached). <paramref name="replacedByNext"/>: it came without a duration, so the next cue on
-    /// its track replaces it on screen (it is dropped when that cue enters).
+    /// A text cue entered (its start was reached). <paramref name="replacedByNext"/>: it came without a duration, so the next
+    /// cue on its track replaces it on screen (it is dropped when that cue enters).
     /// </summary>
     public void Enter(int streamIndex, string id, string text, bool replacedByNext = false)
     {
@@ -75,39 +104,45 @@ public sealed class CueRouter
         if (!_active.TryGetValue(streamIndex, out var cues)) _active[streamIndex] = cues = [];
         cues.RemoveAll(c => c.Id == id || c.ReplacedByNext);
         cues.Add(new ActiveCue(id, text, text.Count(ch => ch == '\n') + 1, replacedByNext));
-        if (_presented == streamIndex) SetText(Compose(streamIndex));
-    }
-
-    /// <summary>A cue exited (its end was reached). Ignored unless it is one of its track's active cues.</summary>
-    public void Exit(int streamIndex, string id)
-    {
-        if (!_active.TryGetValue(streamIndex, out var cues) || cues.RemoveAll(c => c.Id == id) == 0) return;
-        if (_presented == streamIndex) SetText(Compose(streamIndex));
+        if (_presented == streamIndex) Update(Compose(streamIndex), Picture);
     }
 
     /// <summary>
-    /// A seek landed: forgets every track's active cues and blanks the line, so no stale cue stays on screen. The presented
-    /// track stays. Media Foundation re-enters the cues that are active at the new position, and those show again; a late
-    /// exit of a forgotten cue is ignored.
+    /// A picture cue entered (its start was reached): event <paramref name="pictureId"/>, or a <paramref name="clear"/>.
+    /// <paramref name="replacedByNext"/>: it came without a duration (open-ended), so a cue with a later start replaces it (it
+    /// is dropped when that cue enters, and dropped at once when one is already active).
+    /// </summary>
+    public void EnterPicture(int streamIndex, string id, TimeSpan start, long pictureId, bool clear, bool replacedByNext)
+    {
+        if (!_ordinals.ContainsKey(streamIndex)) return;
+        if (!_pictures.TryGetValue(streamIndex, out var cues)) _pictures[streamIndex] = cues = [];
+        cues.RemoveAll(c => c.Id == id || (c.OpenEnded && c.Start < start));
+        if (!(replacedByNext && cues.Any(c => c.Start > start)))
+            cues.Add(new ActivePicture(id, start, pictureId, clear, replacedByNext));
+        if (_presented == streamIndex) Update(Text, Winner(streamIndex));
+    }
+
+    /// <summary>A cue (text or picture) exited (its end was reached). Ignored unless it is one of its track's active cues.</summary>
+    public void Exit(int streamIndex, string id)
+    {
+        bool removed = _active.TryGetValue(streamIndex, out var texts) && texts.RemoveAll(c => c.Id == id) > 0;
+        removed |= _pictures.TryGetValue(streamIndex, out var pictures) && pictures.RemoveAll(c => c.Id == id) > 0;
+        if (removed && _presented == streamIndex) Update(Compose(streamIndex), Winner(streamIndex));
+    }
+
+    /// <summary>
+    /// A seek landed: forgets every track's active cues and blanks the screen (text and picture), so no stale cue stays on
+    /// screen. The presented track stays. Media Foundation re-enters the cues that are active at the new position, and those
+    /// show again; a late exit of a forgotten cue is ignored.
     /// </summary>
     public void ClearCurrent()
     {
         _active.Clear();
-        SetText(null);
+        _pictures.Clear();
+        Update(null, null);
     }
 
-    /// <summary>
-    /// A cue that started before the 0-based origin: shown from 0 for what is left of it, or null (dropped) when it ended by 0.
-    /// Any other cue is returned as it is.
-    /// </summary>
-    public static SubtitleCue? ClampToOrigin(SubtitleCue cue)
-    {
-        if (cue.Start >= TimeSpan.Zero) return cue;
-        var end = cue.Start + cue.Duration;
-        return end > TimeSpan.Zero ? cue with { Start = TimeSpan.Zero, Duration = end } : null;
-    }
-
-    /// <summary>The track's active cues, newest first while they fit in <see cref="MaxLines"/> lines, shown oldest first.</summary>
+    /// <summary>The track's active text cues, newest first while they fit in <see cref="MaxLines"/> lines, shown oldest first.</summary>
     private string? Compose(int streamIndex)
     {
         if (!_active.TryGetValue(streamIndex, out var cues) || cues.Count == 0) return null;
@@ -116,10 +151,25 @@ public sealed class CueRouter
         return string.Join('\n', cues.Skip(first).Select(c => c.Text));
     }
 
-    private void SetText(string? text)
+    /// <summary>The track's active picture cue with the latest start (the last entered on a tie), or null when that is a clear.</summary>
+    private ShownPicture? Winner(int streamIndex)
     {
-        if (string.Equals(Text, text, StringComparison.Ordinal)) return;
+        if (!_pictures.TryGetValue(streamIndex, out var cues) || cues.Count == 0) return null;
+        var winner = cues[0];
+        foreach (var c in cues)
+            if (c.Start >= winner.Start) winner = c;
+        return winner.IsClear ? null : new ShownPicture(streamIndex, winner.PictureId);
+    }
+
+    /// <summary>Sets the text and the picture, then raises the events for what changed.</summary>
+    private void Update(string? text, ShownPicture? picture, bool presentedChanged = false)
+    {
+        bool textChanged = !string.Equals(Text, text, StringComparison.Ordinal);
+        bool pictureChanged = Picture != picture;
         Text = text;
-        TextChanged?.Invoke(text);
+        Picture = picture;
+        if (presentedChanged) PresentedChanged?.Invoke(_presented);
+        if (textChanged) TextChanged?.Invoke(text);
+        if (pictureChanged) PictureChanged?.Invoke(picture);
     }
 }
