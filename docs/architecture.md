@@ -870,7 +870,7 @@ flowchart LR
   blanks the screen; Media Foundation then re-enters the cues active at the landing.
 - **A landing past what was read.** `SeekLanded` carries the read position: the latest subtitle packet time the pump handed to a
   decoder before the seek. When the landing is past it, a PGS event read before it may have its clear in the unread gap, so the
-  router skips that landing's re-entries of open-ended events that start before it (logged as `picture: skipped event …`): a
+  router skips that landing's re-entries of open-ended events that start at or before it (logged as `picture: skipped event …`): a
   missed line until the next event, not a stale one. Clears, timed events and text are untouched.
 
 ### The image store

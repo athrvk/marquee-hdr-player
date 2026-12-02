@@ -597,7 +597,7 @@ public class CueRouterTests
     // ---- A seek that lands past what was read (M8 final wave, item A) ----
     // The landing and the read position R are on the cue timeline (0-based). A PGS event read before the seek may have its
     // clear in the unread gap between R and the landing, and Media Foundation re-enters it there (its 60 s window covers the
-    // landing): it would stay up until the track's next event. So after such a landing an open-ended event read before R is
+    // landing): it would stay up until the track's next event. So after such a landing an open-ended event read by R is
     // skipped (a missed line instead of a stale one).
 
     [Fact]
@@ -654,16 +654,35 @@ public class CueRouterTests
     }
 
     [Fact]
-    public void An_event_starting_at_or_after_the_read_position_is_not_skipped()
+    public void An_event_at_the_read_position_is_skipped_one_after_it_is_not()
     {
         var (router, _, _) = MakePictures();
         router.Show(A);
         router.ClearCurrent(landing: S(110), readPosition: S(104));
 
-        Assert.True(router.EnterPicture(A, "at", S(104), 1, clear: false, replacedByNext: true));
-        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+        // At R: it was the last packet read before the seek (a PGS event starts at its packet's time), so it was read too.
+        Assert.False(router.EnterPicture(A, "at", S(104), 1, clear: false, replacedByNext: true));
+        Assert.Null(router.Picture);
+        // After R: read after the seek, so its clear comes in reading order.
         Assert.True(router.EnterPicture(A, "after", S(108), 2, clear: false, replacedByNext: true));
         Assert.Equal(new ShownPicture(A, 2), router.Picture);
+    }
+
+    [Fact]
+    public void The_last_event_read_before_the_seek_with_its_clear_unread_is_not_left_stale()
+    {
+        // Read before the seek: L1 at 99, its clear at 103, then L2 at 104, the last packet (R = 104); L2's clear is unread. The
+        // skip lands at 110, and Media Foundation re-enters all three (their 60 s windows cover the landing).
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        router.ClearCurrent(landing: S(110), readPosition: S(104));
+
+        Assert.False(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.True(router.EnterPicture(A, "c1", S(103), 2, clear: true, replacedByNext: true));
+        Assert.False(router.EnterPicture(A, "l2", S(104), 3, clear: false, replacedByNext: true));
+
+        Assert.Null(router.Picture); // a missed line, not L2 left up
+        Assert.DoesNotContain(pictures, p => p is not null); // nothing was shown at any point
     }
 
     [Fact]

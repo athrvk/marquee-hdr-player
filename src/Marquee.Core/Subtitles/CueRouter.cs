@@ -32,8 +32,10 @@ public readonly record struct ShownPicture(int StreamIndex, long PictureId);
 /// is open-ended (its clear is a cue of its own), and when the seek lands past the read position its clear may lie in the
 /// unread gap. Media Foundation re-enters the event there (its window covers the landing), so it would stay up until the
 /// track's next event. Until the next landing (or <see cref="ClearCurrent()"/>, <see cref="DisarmSkip"/>), an open-ended
-/// event (not a clear) that starts before the read position is then skipped: a missed line instead of a stale one. Clears,
-/// timed events, text cues and events from the read position on enter as usual.
+/// event (not a clear) that starts at or before the read position is then skipped: a missed line instead of a stale one. The
+/// last event read starts at the read position (a PGS event starts at its packet's time), and its clear is unread; an event
+/// whose clear was read is harmless to skip, as that clear starts later and wins. Clears, timed events, text cues and events
+/// after the read position enter as usual.
 /// </para>
 /// <para>
 /// Not thread-safe: use it from one thread, the UI thread (marshal <c>CueEntered</c>/<c>CueExited</c> there first).
@@ -54,7 +56,7 @@ public sealed class CueRouter
     // Per track: the entered picture cues that have not exited yet (and were not dropped), in entry order.
     private readonly Dictionary<int, List<ActivePicture>> _pictures = [];
     private int? _presented;
-    // Armed by a landing past the read position: open-ended events that start before this are skipped (see the class notes).
+    // Armed by a landing past the read position: open-ended events that start at or before this are skipped (see the class notes).
     private TimeSpan? _skipReadBefore;
 
     private sealed record ActiveCue(string Id, string Text, int Lines, bool ReplacedByNext);
@@ -181,7 +183,7 @@ public sealed class CueRouter
     /// Whether a picture cue starting at <paramref name="start"/> was read before a seek that landed past the read position
     /// (the one place this boundary is decided).
     /// </summary>
-    private bool ReadBeforeTheSeek(TimeSpan start) => _skipReadBefore is { } read && start < read;
+    private bool ReadBeforeTheSeek(TimeSpan start) => _skipReadBefore is { } read && start <= read;
 
     /// <summary>The track's active text cues, newest first while they fit in <see cref="MaxLines"/> lines, shown oldest first.</summary>
     private string? Compose(int streamIndex)

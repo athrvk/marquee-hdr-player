@@ -252,7 +252,9 @@ Decisions made while building, each checked against the code. Where one differs 
     a retarget) keeps the later of the two. With no subtitle packet in that generation, R is none.
   - `MarqueeSource.SeekLanded` hands R out with the landing, on the cue timeline (0-based, clamped at 0).
   - `OnSeekLanded` arms the skip in the same UI step as the clear (`CueRouter.ClearCurrent(actual, R)`). When `actual > R`, an
-    open-ended event (not a clear) that starts before R is skipped on its re-entries, logged as `picture: skipped event <id> after a
-    seek past the read position`. Clears, timed (VobSub) events, text cues and events from R on are untouched. The next landing,
+    open-ended event (not a clear) that starts at or before R (`start <= R`) is skipped on its re-entries, logged as `picture: skipped
+    event <id> after a seek past the read position`. The last event read starts at R (a PGS event starts at its packet's time)
+    and its clear is unread; one whose clear was read is harmless to skip, since that clear starts later and wins. Clears, timed
+    (VobSub) events, text cues and events after R are untouched. The next landing,
     a failed seek and a new pipeline (replace, Retry) disarm it.
   - The trade: a missed line until the track's next event, which M3 already accepts for a forward seek, instead of a stale one.
