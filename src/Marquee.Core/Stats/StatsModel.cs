@@ -1,0 +1,218 @@
+using System.Globalization;
+using System.Text;
+using Marquee.Core.Demux;
+using Marquee.Core.Logging;
+using Marquee.Core.Screen;
+
+namespace Marquee.Core.Stats;
+
+public sealed record StatsRow(string Label, string Value);
+
+/// <summary>
+/// The stats-for-nerds model: turns a once-a-second <see cref="StatsInput"/> into labelled rows plus two 60-sample
+/// rings (download speed, buffer ahead), and into masked debug text. Pure logic; time comes from the injected clock.
+/// </summary>
+public sealed class StatsModel(TimeProvider clock)
+{
+    public const int RingLength = 60;
+
+    private const string Dash = "—";
+    private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+    private string? _location;
+    private long? _lastBytes;
+    private DateTimeOffset _lastBytesAt;
+    private double? _lastSpeed;
+
+    public IReadOnlyList<StatsRow> Rows { get; private set; } = [];
+    public SampleRing Speed { get; } = new(RingLength);
+    public SampleRing Buffer { get; } = new(RingLength);
+
+    public void Reset()
+    {
+        Speed.Clear();
+        Buffer.Clear();
+        _lastBytes = null;
+        _lastSpeed = null;
+        Rows = [];
+    }
+
+    public void Tick(StatsInput input)
+    {
+        var now = clock.GetUtcNow();
+        _location = input.Location;
+        var kind = SourceKind(input.Location);
+
+        if (input.BytesDelivered is long bytes)
+        {
+            if (_lastBytes is long prev && bytes >= prev)
+            {
+                var seconds = (now - _lastBytesAt).TotalSeconds;
+                if (seconds > 0)
+                {
+                    _lastSpeed = (bytes - prev) / seconds;
+                    Speed.Add(_lastSpeed.Value);
+                }
+            }
+            else if (_lastBytes is long)
+            {
+                _lastSpeed = null; // the counter went backwards: a new source, restart the baseline
+            }
+            _lastBytes = bytes;
+            _lastBytesAt = now;
+        }
+
+        if (input.VideoAhead is TimeSpan ahead) Buffer.Add(ahead.TotalSeconds);
+
+        var speedText = kind == "File" || _lastSpeed is null
+            ? Dash
+            : string.Create(Inv, $"{_lastSpeed.Value / 1_000_000:0.0} MB/s");
+
+        Rows =
+        [
+            new("Video", VideoRow(input.Video)),
+            new("Frames", input.ViewportWidth > 0 && input.ViewportHeight > 0
+                ? string.Create(Inv, $"viewport {input.ViewportWidth}×{input.ViewportHeight}") : Dash),
+            new("Dolby", DolbyRow(input)),
+            new("Colour", ColourRow(input)),
+            new("Audio", AudioRow(input)),
+            new("Volume", input.Muted
+                ? string.Create(Inv, $"{input.VolumePercent} % · muted")
+                : string.Create(Inv, $"{input.VolumePercent} % · not muted")),
+            new("Subtitles", SubtitleRow(input)),
+            new("Source", SourceRow(kind, input.Retries)),
+            new("Speed", speedText),
+            new("Read-ahead", ReadAheadRow(input)),
+            new("Buffer", input.VideoAhead is TimeSpan b ? string.Create(Inv, $"{b.TotalSeconds:0.0} s") : Dash),
+            new("Position", PositionRow(input)),
+        ];
+    }
+
+    public string DebugText(string version, string? userProfile)
+    {
+        var sb = new StringBuilder();
+        foreach (var row in Rows)
+            sb.AppendLine(LogMasker.Mask($"{row.Label,-10} {row.Value}", userProfile));
+        // Not a panel row: the masked location helps a bug report (ids and query are stripped, local paths keep a file name).
+        if (!string.IsNullOrWhiteSpace(_location))
+            sb.AppendLine(LogMasker.Mask($"{"Location",-10} {_location}", userProfile));
+        sb.AppendLine(LogMasker.Mask($"Marquee {version}", userProfile));
+        sb.AppendLine(LogMasker.Mask(clock.GetLocalNow().ToString("yyyy-MM-dd HH:mm:ss", Inv), userProfile));
+        return sb.ToString();
+    }
+
+    private static string SourceKind(string? location)
+    {
+        if (string.IsNullOrWhiteSpace(location)) return Dash;
+        if (Uri.TryCreate(location, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+            return uri.Host == "127.0.0.1" && uri.Port == 11470 ? "Stremio" : "Web";
+        return "File";
+    }
+
+    private static string SourceRow(string kind, int? retries) =>
+        kind is "File" or Dash
+            ? kind
+            : retries is int r ? string.Create(Inv, $"{kind} · {r} {(r == 1 ? "retry" : "retries")}") : kind;
+
+    private static string ReadAheadRow(StatsInput i)
+    {
+        if (i.ReadAheadBuffered is not long buffered || i.ReadAheadCapacity is not long cap) return Dash;
+        return string.Create(Inv, $"{buffered / 1_048_576.0:0.0} / {cap / 1_048_576} MB");
+    }
+
+    private static string PositionRow(StatsInput i)
+    {
+        var total = i.Duration ?? TimeSpan.Zero;
+        var text = CardModel.Elapsed(i.Position, total);
+        if (CardModel.Total(total) is string t) text += " / " + t;
+        return string.Create(Inv, $"{text} · seeks {i.Seeks}");
+    }
+
+    private static string SubtitleRow(StatsInput i)
+    {
+        if (i.Subtitle is null) return "Off";
+        var parts = new List<string> { i.Subtitle.Label };
+        if (i.SubtitleCodec is { Length: > 0 } c) parts.Add(SubtitleCodecName(c));
+        parts.Add(i.Subtitle.IsFile ? "file" : "embedded");
+        return string.Join(" · ", parts);
+    }
+
+    private static string VideoRow(StreamInfo? v)
+    {
+        if (v is null) return Dash;
+        var parts = new List<string>();
+        var codec = VideoCodecName(v.CodecName);
+        var profile = v.CodecName.Equals("hevc", StringComparison.OrdinalIgnoreCase)
+            ? v.Profile switch { 1 => "Main", 2 => "Main 10", _ => null }
+            : null;
+        parts.Add(profile is null ? codec : codec + " " + profile);
+        if (v.Width > 0 && v.Height > 0) parts.Add(string.Create(Inv, $"{v.Width}×{v.Height}"));
+        if (v.FrameRate > 0) parts.Add(string.Create(Inv, $"{v.FrameRate:0.###} fps"));
+        if (v.BitRate > 0) parts.Add(string.Create(Inv, $"{v.BitRate / 1_000_000.0:0.0} Mb/s"));
+        return string.Join(" · ", parts);
+    }
+
+    private static string DolbyRow(StatsInput i)
+    {
+        var d = i.Video?.Dovi;
+        if (d is null) return Dash;
+        if (i.DvLayersDropped)
+            return string.Create(Inv, $"Vision {d.Profile} · enhancement layer dropped (HDR10 base)");
+
+        var version = d.Profile == 8 ? string.Create(Inv, $"{d.Profile}.{d.BlCompatibilityId}") : d.Profile.ToString(Inv);
+        var text = string.Create(Inv, $"Vision {version} (level {d.Level})");
+        var compat = d.BlCompatibilityId switch { 1 => "HDR10-compatible", 2 => "SDR-compatible", 4 => "HLG-compatible", _ => null };
+        if (compat is not null && d.Profile == 8) text += ", " + compat;
+        text += i.DvCodecString is not null ? " · tags on"
+            : !i.DolbyVisionInstalled ? " · tags off (Dolby Vision Extensions missing)"
+            : " · tags off";
+        return text;
+    }
+
+    private static string ColourRow(StatsInput i)
+    {
+        if (i.Video is null) return Dash;
+        var parts = new List<string>
+        {
+            i.Video.ColorTransfer switch { 16 => "PQ", 18 => "HLG", _ => "SDR" },
+        };
+        var primaries = i.Video.ColorPrimaries switch { 9 => "BT.2020", 1 => "BT.709", _ => null };
+        if (primaries is not null) parts.Add(primaries);
+        parts.Add(i.HdrOn ? "Windows HDR on" + (i.HdrSwitchedByMarquee ? " (auto)" : "") : "Windows HDR off");
+        return string.Join(" · ", parts);
+    }
+
+    private static string AudioRow(StatsInput i)
+    {
+        if (i.Audio is null) return Dash;
+        var a = i.Audio;
+        var head = new List<string> { AudioCodecName(a.CodecName) };
+        var layout = a.Channels switch { 1 => "1.0", 2 => "2.0", 6 => "5.1", 8 => "7.1", > 0 => string.Create(Inv, $"{a.Channels} ch"), _ => null };
+        if (layout is not null) head.Add(layout);
+        if (i.AudioTrack?.IsAtmos == true)
+            head.Add(a.CodecName.Equals("eac3", StringComparison.OrdinalIgnoreCase) ? "Atmos (JOC)" : "Atmos");
+        var parts = new List<string> { string.Join(' ', head) };
+        var bitRate = i.AudioTrack?.BitRate > 0 ? i.AudioTrack.BitRate : a.BitRate;
+        if (bitRate > 0) parts.Add(string.Create(Inv, $"{bitRate / 1000} kb/s"));
+        parts.Add(i.AudioCompressed
+            ? (i.DolbyDecoderPresent ? "to Windows (Dolby decoder)" : "to Windows")
+            : "decoded to PCM");
+        return string.Join(" · ", parts);
+    }
+
+    private static string VideoCodecName(string c) => c.ToLowerInvariant() switch
+    {
+        "hevc" => "HEVC", "h264" => "H.264", "av1" => "AV1", "vp9" => "VP9", _ => c.ToUpperInvariant(),
+    };
+
+    private static string AudioCodecName(string c) => c.ToLowerInvariant() switch
+    {
+        "eac3" => "E-AC-3", "ac3" => "AC-3", "truehd" => "TrueHD", "aac" => "AAC", "dts" or "dca" => "DTS",
+        "flac" => "FLAC", "opus" => "Opus", _ => c.ToUpperInvariant(),
+    };
+
+    private static string SubtitleCodecName(string c) => c.ToLowerInvariant() switch
+    {
+        "subrip" or "srt" => "SRT", "ass" or "ssa" => "ASS", "webvtt" => "WebVTT", "mov_text" => "mov_text", _ => c.ToUpperInvariant(),
+    };
+}
