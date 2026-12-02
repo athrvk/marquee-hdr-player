@@ -85,7 +85,7 @@ jobs:
             'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1',
             'HKCU:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1'
           ) | ForEach-Object {
-            if (Test-Path $_) { (Get-ItemProperty $_).DisplayVersion }
+            if (Test-Path $_) { (Get-ItemProperty $_ -ErrorAction SilentlyContinue).DisplayVersion }
           } | Where-Object { $_ } | Select-Object -First 1
           if (-not $pv) {
             # Fall back to the first real file version.
@@ -97,7 +97,7 @@ jobs:
           }
           if (-not $pv) { throw 'Inno Setup version could not be read' }
           Write-Host "Inno Setup version: $pv"
-          if (-not $pv.StartsWith('6.7')) { throw "Inno Setup is $pv, expected 6.7.x" }
+          if ($pv -notmatch '^6\.7(\.|$)') { throw "Inno Setup is $pv, expected 6.7.x" }
           $src = (Resolve-Path publish/Marquee).Path
           $out = (Resolve-Path dist).Path
           & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=$src" "/O$out" installer/Marquee.iss

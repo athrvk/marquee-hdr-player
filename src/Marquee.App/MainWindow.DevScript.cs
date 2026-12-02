@@ -129,7 +129,8 @@ public sealed partial class MainWindow
         }
         else if (!ReferenceEquals(pipeline, run.Pipeline))
         {
-            // A replace's gap (no pipeline) is an item change too.
+            // A replace's gap (no pipeline) is an item change too. The paused player is gone: nothing to resume.
+            run.SnapPaused = false;
             DevStop(run);
             AppLog.Info("dev script: stopped, the item changed");
             return;
