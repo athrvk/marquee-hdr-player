@@ -379,11 +379,12 @@ public class VideoFormatBuilderTests
     private static DemuxPacket Key(byte[] data) => new(0, data, TimeSpan.Zero, null, TimeSpan.Zero, true);
 
     // ---- A Dolby Vision profile 8.1 keyframe, byte for byte (M8 final wave, B1) ----
-    // The expected bytes are written by hand, never captured from the code. docs/dolby-vision-and-atmos.md: Annex-B samples
-    // (4-byte start codes), the RPU (NAL type 62, header 0x7C 0x01) left in place, the parameter sets (VPS 32, SPS 33, PPS 34)
-    // in front of each keyframe, and the stream tagged dvhe.08 + RPU NAL type 62. The recipe says nothing about an access unit
-    // delimiter (NAL type 35, header 0x46 0x01); the HEVC spec does: it must be the access unit's first NAL unit, so the
-    // parameter sets go right behind it (D3). Order: AUD, VPS, SPS, PPS, IDR (type 19, header 0x26 0x01), RPU.
+    // The expected bytes are written by hand, never captured from the code. docs/dolby-vision-and-atmos.md gives Annex-B
+    // samples (4-byte start codes), the RPU (NAL type 62, header 0x7C 0x01) left in place, and the stream tagged dvhe.08 + RPU
+    // NAL type 62. The parameter sets (VPS 32, SPS 33, PPS 34) in front of each keyframe come from the design (the Annex-B
+    // conversion with the VPS/SPS/PPS sequence header) and D3 (m8-picture-subtitles-sweep.md): an access unit delimiter (NAL
+    // type 35, header 0x46 0x01) must be the access unit's first NAL unit (the HEVC spec), so the parameter sets go right
+    // behind it. Order: AUD, VPS, SPS, PPS, IDR (type 19, header 0x26 0x01), RPU.
 
     // hvcC with one tiny VPS/SPS/PPS each (see HvcC): 0x40 0x01 0x77, 0x42 0x01 0x77, 0x44 0x01 0x77; NAL lengths in 4 bytes.
     private static readonly byte[] DvKeyframeWithAud =
