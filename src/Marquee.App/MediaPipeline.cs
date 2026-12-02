@@ -53,11 +53,12 @@ sealed class MediaPipeline : IDisposable
     int _disposed;
 
     MediaPipeline(
-        MarqueeSource source, MediaPlaybackItem item, Dictionary<int, TimedMetadataTrack> tracks, CueRouter router,
-        TrackSelection selection, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent, ResilientHttpSource? http,
-        long? contentLength)
+        MarqueeSource source, TrackCatalog tracksSeen, MediaPlaybackItem item, Dictionary<int, TimedMetadataTrack> tracks,
+        CueRouter router, TrackSelection selection, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent,
+        ResilientHttpSource? http, long? contentLength)
     {
         Source = source;
+        Tracks = tracksSeen;
         _http = http;
         ContentLength = contentLength;
         Item = item;
@@ -69,6 +70,12 @@ sealed class MediaPipeline : IDisposable
     }
 
     public MarqueeSource Source { get; }
+
+    /// <summary>
+    /// The tracks every consumer sees (selection, router, panel, keys): the source's catalog with the embedded subtitle tracks
+    /// that could be added, then the subtitle files next to a local video. Use it, not <c>Source.Tracks</c>.
+    /// </summary>
+    public TrackCatalog Tracks { get; }
 
     // The http source under the read-ahead (the outer byte source), kept for what its first response said.
     readonly ResilientHttpSource? _http;
@@ -104,6 +111,11 @@ sealed class MediaPipeline : IDisposable
     /// <c>AddCue</c> marshal to the UI thread from the pump while it holds the source's cue lock. The cues raised so far are
     /// replayed to the handler here, on this thread; later ones come on the pump thread.
     /// <para>
+    /// For a local file, the subtitle files next to it (<see cref="ReadSubtitleFiles"/>) join as tracks after the embedded
+    /// ones, before the item is built, with all their cues added once the pipeline exists. <see cref="Tracks"/> is the
+    /// catalog with them, which the selection and the router are built on.
+    /// </para>
+    /// <para>
     /// <paramref name="carry"/> (Retry) puts the carried audio stream first and restores the subtitle choice; without it the
     /// audio is the ranked pick and the subtitles follow the rule. <paramref name="isCurrent"/> tells a cue that reaches the
     /// UI thread whether this pipeline is still the window's.
@@ -122,6 +134,9 @@ sealed class MediaPipeline : IDisposable
             AppLog.Info("open: an HLS or DASH address, not opened (no request made)");
             throw new UnsupportedMediaException(ErrorMessages.UnsupportedStreamType);
         }
+        // A file that is missing, a folder, empty or unreadable fails here with its own line ("Marquee can't open this file",
+        // no Retry), before the byte source (whose full-path step would otherwise fail as "unexpected").
+        if (LocalSource.IsLocal(location)) LocalSource.Check(location);
         var (bytes, http, file) = CreateByteSource(location);
         MarqueeSource source;
         try
@@ -137,6 +152,12 @@ sealed class MediaPipeline : IDisposable
                 $"the open failed with {ex.GetType().Name}: {ex.Message}");
             throw new UnsupportedMediaException(ErrorMessages.UnsupportedStreamType);
         }
+        catch (Exception ex) when (LocalSource.IsUnopenableMedia(location, ex))
+        {
+            // A local file that isn't media (or is corrupt): "Marquee can't open this file", no Retry, like a missing one.
+            AppLog.Info($"open: the file isn't playable media: {ex.Message}");
+            throw new UnopenableFileException(location, ex);
+        }
         long? contentLength = http is not null
             ? http.FirstResponse is { Length: > 0 } response ? response.Length : null
             : FileLength(file);
@@ -146,26 +167,50 @@ sealed class MediaPipeline : IDisposable
             MediaPipeline? pipeline = null;
             var media = MediaSource.CreateFromMediaStreamSource(source.Mss);
             var tracks = new Dictionary<int, TimedMetadataTrack>();
-            foreach (var sub in source.Tracks.Subtitles)
+
+            // Every subtitle track, embedded or file, is added on its own: one that fails is left out of the catalog.
+            bool AddTrack(SubtitleTrack sub)
             {
-                var track = new TimedMetadataTrack(
-                    sub.StreamIndex.ToString(CultureInfo.InvariantCulture), LanguageTag.Primary(sub.Language) ?? "und", TimedMetadataKind.Subtitle)
+                try
                 {
-                    Label = sub.Label,
-                };
-                int stream = sub.StreamIndex;
-                track.CueEntered += (_, e) => pipeline?.OnCueEntered(stream, e.Cue);
-                track.CueExited += (_, e) => pipeline?.OnCueExited(stream, e.Cue);
-                media.ExternalTimedMetadataTracks.Add(track);
-                tracks.Add(stream, track);
+                    var track = new TimedMetadataTrack(
+                        sub.StreamIndex.ToString(CultureInfo.InvariantCulture), LanguageTag.Primary(sub.Language) ?? "und", TimedMetadataKind.Subtitle)
+                    {
+                        Label = sub.Label,
+                    };
+                    int stream = sub.StreamIndex;
+                    track.CueEntered += (_, e) => pipeline?.OnCueEntered(stream, e.Cue);
+                    track.CueExited += (_, e) => pipeline?.OnCueExited(stream, e.Cue);
+                    media.ExternalTimedMetadataTracks.Add(track);
+                    tracks.Add(stream, track);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Warn($"subtitles: track {sub.Label} skipped: {ex.GetType().Name}");
+                    return false;
+                }
             }
+
+            var embedded = source.Tracks.Subtitles.Where(AddTrack).ToList();
+            // Subtitle files next to a local video (file is its full path): read whole, before the item is built (the M3 rule).
+            var files = file is null ? [] : ReadSubtitleFilesGuarded(file);
+            var withFiles = files.Where(f => AddTrack(f.Track)).ToList();
+            var catalog = (source.Tracks with { Subtitles = embedded }).WithFiles([.. withFiles.Select(f => f.Track)]);
+
             var item = new MediaPlaybackItem(media);
             var selection = carry is null
-                ? new TrackSelection(source.Tracks, env.PreferredLanguage, source.SelectedAudio)
+                ? new TrackSelection(catalog, env.PreferredLanguage, source.SelectedAudio)
                 : new TrackSelection(
-                    source.Tracks, env.PreferredLanguage, source.SelectedAudio, carry.Subtitle, carry.SubtitleExplicit, carry.LastSubtitle);
+                    catalog, env.PreferredLanguage, source.SelectedAudio, carry.Subtitle, carry.SubtitleExplicit, carry.LastSubtitle);
             pipeline = new MediaPipeline(
-                source, item, tracks, new CueRouter(source.Tracks.Subtitles), selection, ui, isCurrent, http, contentLength);
+                source, catalog, item, tracks, new CueRouter(catalog.Subtitles), selection, ui, isCurrent, http, contentLength);
+            // A file track's cues are all added up front, through the path the embedded cues take (no per-cue lines).
+            foreach (var f in withFiles)
+            {
+                foreach (var cue in f.Cues) pipeline.AddCue(tracks, cue, detail: false);
+                AppLog.Info($"subtitles: file track {f.Track.Label} (stream {f.Track.StreamIndex}): {f.Cues.Count} cues");
+            }
             source.SubtitleCueReady += pipeline._cueHandler;
             return pipeline;
         }
@@ -258,11 +303,11 @@ sealed class MediaPipeline : IDisposable
     /// must be quick and do no file I/O (its log lines are queued to the UI thread). A cue that began before the 0-based origin
     /// is shown from 0, or dropped when it ended by then.
     /// </summary>
-    void AddCue(IReadOnlyDictionary<int, TimedMetadataTrack> tracks, SubtitleCue raw)
+    void AddCue(IReadOnlyDictionary<int, TimedMetadataTrack> tracks, SubtitleCue raw, bool detail = true)
     {
         if (CueRouter.ClampToOrigin(raw) is not { } cue)
         {
-            LogLater($"subtitle cue dropped: stream {raw.StreamIndex} ended before the start ({raw.Start.TotalSeconds:0.###} s +{raw.Duration.TotalSeconds:0.###} s)");
+            if (detail) DetailLater($"subtitle cue dropped: stream {raw.StreamIndex} ended before the start ({raw.Start.TotalSeconds:0.###} s +{raw.Duration.TotalSeconds:0.###} s)");
             return;
         }
         if (!tracks.TryGetValue(cue.StreamIndex, out var track)) return;
@@ -272,7 +317,7 @@ sealed class MediaPipeline : IDisposable
             var timed = new TimedTextCue { Id = id, StartTime = cue.Start, Duration = cue.Duration };
             foreach (var line in cue.Text.Split('\n')) timed.Lines.Add(new TimedTextLine { Text = line });
             track.AddCue(timed);
-            LogLater($"subtitle cue added: {id} ({cue.Start.TotalSeconds:0.###} s +{cue.Duration.TotalSeconds:0.###} s)");
+            if (detail) DetailLater($"subtitle cue added: {id} ({cue.Start.TotalSeconds:0.###} s +{cue.Duration.TotalSeconds:0.###} s)");
         }
         catch (Exception ex)
         {
@@ -289,7 +334,7 @@ sealed class MediaPipeline : IDisposable
         {
             if (!_isCurrent(this)) return;
             Router.Enter(stream, id, text, replacedByNext: id.EndsWith(OpenEndedMark, StringComparison.Ordinal));
-            AppLog.Info($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
+            AppLog.Detail($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
         });
     }
 
@@ -300,7 +345,7 @@ sealed class MediaPipeline : IDisposable
         {
             if (!_isCurrent(this)) return;
             Router.Exit(stream, id);
-            AppLog.Info($"subtitle cue exited: {id}");
+            AppLog.Detail($"subtitle cue exited: {id}");
         });
     }
 
@@ -310,6 +355,67 @@ sealed class MediaPipeline : IDisposable
         var at = DateTime.Now;
         try { _ui.TryEnqueue(() => AppLog.Info($"{message} (at {at:HH:mm:ss.fff})")); }
         catch { /* diagnostics only */ }
+    }
+
+    /// <summary>A per-cue line, as <see cref="LogLater"/> but detailed (<c>--log</c> only): nothing is queued without it.</summary>
+    void DetailLater(string message)
+    {
+        if (!AppLog.Detailed) return;
+        var at = DateTime.Now;
+        try { _ui.TryEnqueue(() => AppLog.Detail($"{message} (at {at:HH:mm:ss.fff})")); }
+        catch { /* diagnostics only */ }
+    }
+
+    /// <summary>
+    /// <see cref="ReadSubtitleFiles"/>, which never fails the open: anything it throws is logged by type (a message may carry a
+    /// path) and gives no file tracks.
+    /// </summary>
+    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues)> ReadSubtitleFilesGuarded(string videoPath)
+    {
+        try { return ReadSubtitleFiles(videoPath); }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"subtitles: files not read: {ex.GetType().Name}");
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// The subtitle files next to the video at <paramref name="videoPath"/> (a full path), each read whole into cues, as file
+    /// tracks (stream 1000 + its place in the found list, so a Retry finds the same index). A file with no cues is dropped;
+    /// a file that fails is skipped. Both are logged; neither fails the open.
+    /// <para>
+    /// The cue times are used as they are, not shifted by the source's start position as embedded cues are: a subtitle
+    /// file's 0 is the video's first frame (it knows nothing of the container's clock), and Media Foundation's 0-based
+    /// timeline puts its 0 at the first sample too. An MPEG-TS file that starts at 1.4 s still shows a file cue at 00:00:05
+    /// five seconds in, where the position reads 0:05.
+    /// </para>
+    /// </summary>
+    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues)> ReadSubtitleFiles(string videoPath)
+    {
+        var result = new List<(SubtitleTrack, IReadOnlyList<SubtitleCue>)>();
+        var found = SidecarFiles.FindOnDisk(videoPath, m => AppLog.Info($"subtitles: {m}"));
+        for (int i = 0; i < found.Count; i++)
+        {
+            var file = found[i];
+            try
+            {
+                var track = TrackCatalog.FileTrack(file, i);
+                var cues = SidecarReader.Read(file, track.StreamIndex, m => AppLog.Info($"subtitles: {m}"));
+                if (cues.Count == 0)
+                {
+                    AppLog.Info($"subtitles: file {Path.GetFileName(file.Path)} dropped: no cues");
+                    continue;
+                }
+                result.Add((track, cues));
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"subtitles: track {file.Label} skipped: {ex.GetType().Name}");
+            }
+        }
+        if (found.Count > 0) AppLog.Info($"subtitles: {found.Count} file(s) next to the video, {result.Count} with cues");
+        return result;
     }
 
     /// <summary>The byte source for <paramref name="source"/>, with the http source under its read-ahead, or the file's full path.</summary>

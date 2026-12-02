@@ -79,6 +79,34 @@ public class FirstRunStoreTests : IDisposable
         Assert.Equal(new FirstRunState("0.5.0", AutoHdr: false), store.Load());
     }
 
+    [Fact]
+    public void The_dolby_hint_flag_round_trips_and_keeps_the_rest()
+    {
+        var store = new FirstRunStore(FilePath);
+        Assert.True(store.Save(new FirstRunState("0.5.0", AutoHdr: false)));
+        Assert.False(store.Load().DolbyHintShown);
+        Assert.True(store.SetDolbyHintShown());
+        Assert.Equal(new FirstRunState("0.5.0", AutoHdr: false, DolbyHintShown: true), new FirstRunStore(FilePath).Load());
+    }
+
+    [Fact]
+    public void A_file_from_before_the_dolby_hint_reads_as_not_shown()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(FilePath, """{"DismissedForVersion":"0.5.0","AutoHdr":false}""");
+        Assert.Equal(new FirstRunState("0.5.0", AutoHdr: false, DolbyHintShown: false), new FirstRunStore(FilePath).Load());
+    }
+
+    [Fact]
+    public void Changing_the_other_fields_keeps_the_dolby_hint_flag()
+    {
+        var store = new FirstRunStore(FilePath);
+        Assert.True(store.SetDolbyHintShown());
+        Assert.True(store.SetAutoHdr(false));
+        Assert.True(store.Dismiss("0.5.0"));
+        Assert.Equal(new FirstRunState("0.5.0", AutoHdr: false, DolbyHintShown: true), store.Load());
+    }
+
     [Theory]
     [InlineData(false, null, "0.5.0", true)]
     [InlineData(true, null, "0.5.0", false)]

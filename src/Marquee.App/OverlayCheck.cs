@@ -95,7 +95,8 @@ sealed class OverlayCheck
         {
             case Phase.Paused: _card.ShowPaused(null, SampleChips); break;
             case Phase.TitleBlock: _card.ShowPaused(SampleTitle, SampleChips); break;
-            case Phase.Finished: _card.ShowFinished(CardModel.FinishedLine(SampleTitle)); break;
+            // M6: the fuller Finished card (the Up next line, Play next first); the plain one is the same card without them.
+            case Phase.Finished: _card.ShowFinished(CardModel.FinishedLine(SampleTitle), CardModel.UpNextLine(1, 4, "The Ridge")); break;
             case Phase.Error: _card.ShowError(SampleError, RetryButton.Enabled); break;
             default: _card.Hide(); break;
         }

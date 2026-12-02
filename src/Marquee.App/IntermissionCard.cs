@@ -16,7 +16,7 @@ enum RetryButton { Enabled, Disabled, Hidden }
 /// The intermission card (design "Paused", "Finished", "Error card"): the 45% black dim over the frame plus the card at the
 /// top-left, in the look the owner approved over Dolby Vision in the M1 overlay check (margin 72,64; 14 px semi-bold caption;
 /// chips as 1 px white bordered rounded boxes, 13 px semi-bold). Variants: Paused ("PAUSED" and the chips; the language chip
-/// opens the panel), Finished ("Finished", Watch again, Close) and Error (the friendly cause, Retry, Close). The buttons are
+/// opens the panel), Finished ("Finished", Watch again, Close; M6: an "Up next" line and Play next first) and Error (the friendly cause, Retry, Close). The buttons are
 /// drawn like the chips; they are not XAML Buttons, so they never take keyboard focus (or Space and Enter) from the window.
 /// Its type and button helpers are shared with the ready screen and the first-run card (M5), so every card speaks one style.
 /// <para>
@@ -65,6 +65,9 @@ sealed class IntermissionCard
     public event Action<Chip>? ChipClicked;
 
     public event Action? WatchAgainClicked;
+
+    /// <summary>The Finished card's Play next (shown only with an "Up next" line).</summary>
+    public event Action? PlayNextClicked;
 
     public event Action? RetryClicked;
 
@@ -160,15 +163,42 @@ sealed class IntermissionCard
         return block;
     }
 
-    /// <summary>The Finished card: its line (<see cref="CardModel.FinishedLine"/>: "Finished · Northbound · S1 E3"), Watch again and Close.</summary>
-    public void ShowFinished(string line)
+    /// <summary>
+    /// The Finished card: its line (<see cref="CardModel.FinishedLine"/>: "Finished · Northbound · S1 E3"), Watch again and
+    /// Close. M6 (design "Up next"): with <paramref name="upNext"/> (<see cref="CardModel.UpNextLine"/>: "Up next: S1 · E4 ·
+    /// Episode name"), that line follows, quieter, and Play next leads the buttons as the primary (the outlined box), with
+    /// Watch again and Close as secondaries (the same control without the outline, as the first-run card's Not now). The
+    /// buttons never take keyboard focus: the window's Enter, Space and media Play pick Play next while it shows.
+    /// </summary>
+    public void ShowFinished(string line, string? upNext)
     {
         Begin();
         var heading = Heading(line);
         heading.MaxWidth = TitleMaxWidth;
         heading.TextTrimming = TextTrimming.CharacterEllipsis;
         _card.Children.Add(heading);
-        _card.Children.Add(Actions(("Watch again", () => WatchAgainClicked?.Invoke()), ("Close", () => CloseClicked?.Invoke())));
+        if (upNext is null)
+        {
+            _card.Children.Add(Actions(("Watch again", () => WatchAgainClicked?.Invoke()), ("Close", () => CloseClicked?.Invoke())));
+            return;
+        }
+        _card.Children.Add(new TextBlock
+        {
+            Text = upNext,
+            FontFamily = new FontFamily(TextFont),
+            FontSize = 18,
+            Foreground = White,
+            Opacity = 0.8,
+            MaxWidth = TitleMaxWidth,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.NoWrap,
+            Margin = new Thickness(0, -4, 0, 0), // under the heading, as its second line
+        });
+        var row = Row();
+        row.Children.Add(Button("Play next", () => PlayNextClicked?.Invoke()));
+        row.Children.Add(QuietButton("Watch again", () => WatchAgainClicked?.Invoke()));
+        row.Children.Add(QuietButton("Close", () => CloseClicked?.Invoke()));
+        _card.Children.Add(row);
     }
 
     /// <summary>
@@ -263,6 +293,15 @@ sealed class IntermissionCard
     internal static Border Button(string text, Action click)
     {
         var box = Box(text, 14, ButtonPadding);
+        Clickable(box, click);
+        return box;
+    }
+
+    /// <summary>A secondary button: <see cref="Button"/> without the outline (it keeps the 1 px, so a row of both lines up).</summary>
+    internal static Border QuietButton(string text, Action click)
+    {
+        var box = Box(text, 14, ButtonPadding);
+        box.BorderBrush = new SolidColorBrush(Color.FromArgb(0x00, 255, 255, 255));
         Clickable(box, click);
         return box;
     }

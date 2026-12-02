@@ -150,6 +150,18 @@ internal sealed class SeekGate
         return ready;
     }
 
+    /// <summary>
+    /// Samples a stream's decoder released at the end of the media, after <see cref="FixAtEnd"/> (the start is known):
+    /// each dropped, trimmed or kept as any sample after the start is.
+    /// </summary>
+    public List<(PumpStream Stream, PumpSample Sample)> AtEnd(PumpStream stream, IReadOnlyList<PumpSample> samples)
+    {
+        var ready = new List<(PumpStream, PumpSample)>();
+        foreach (var sample in samples)
+            if (Pass(stream, sample) is { } kept) ready.Add((stream, kept));
+        return ready;
+    }
+
     /// <summary>Records a packet as handed on to its lane (the phantom recovery's resume point).</summary>
     public void Handed(PumpStream stream, DemuxPacket packet) =>
         _lastHanded[stream.Index] = (packet.Timestamp, packet.Data.Length);

@@ -8,18 +8,19 @@ namespace Marquee.App;
 /// <summary>
 /// The ready screen (design M5 "Launched with no source"): Marquee launched with nothing to play (the Start menu, right after
 /// install). The window's black, and on the cards' grid (72,64) a calm block: the "Marquee" wordmark (56 px, Display,
-/// semi-bold, tracked in slightly as display type is), the one line, "Play something in Stremio and it opens here" (18 px,
-/// Text, softer), and after a pause a quiet "Setup" link (a settings glyph and the label, dimmer still) in the screen's
-/// <see cref="HoverStyle"/>, which reopens the first-run card. The first-run card takes this place while it is open
-/// (<see cref="Hide"/>, then <see cref="Show"/>). Only the text and the link take the pointer: a click anywhere else reaches
-/// the picture layer as before (a double-click still toggles full screen). UI thread only.
+/// semi-bold, tracked in slightly as display type is), the one line, "Play something in Stremio, or drop a video here" (18 px,
+/// Text, softer), and after a pause two quiet text links in a row (a glyph and the label, dimmer still) in the screen's
+/// <see cref="HoverStyle"/>: "Open file" (M6: Windows' file picker) and "Setup", which reopens the first-run card. The
+/// first-run card takes this place while it is open (<see cref="Hide"/>, then <see cref="Show"/>). Only the text and the
+/// links take the pointer: a click anywhere else reaches the picture layer as before (a double-click still toggles full
+/// screen). UI thread only.
 /// </summary>
 sealed class ReadyScreen
 {
     /// <summary>Above the picture; below the bottom bar (20), the cards (30, <see cref="FirstRunCard.ZIndex"/>) and the panel.</summary>
     public const int ZIndex = 5;
 
-    public const string Line = "Play something in Stremio and it opens here";
+    public const string Line = "Play something in Stremio, or drop a video here";
 
     readonly StackPanel _panel;
 
@@ -53,7 +54,17 @@ sealed class ReadyScreen
             Opacity = 0.62,
             Margin = new Thickness(0, 8, 0, 0),
         });
-        _panel.Children.Add(SetupLink());
+        var links = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 12,
+            // The links' padding is pulled back, so the first glyph lines up with the text above.
+            Margin = new Thickness(-10, 36, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+        links.Children.Add(TextLink("", "Open file", () => OpenClicked?.Invoke())); // Segoe Fluent Icons: OpenFile
+        links.Children.Add(TextLink("", "Setup", () => SetupClicked?.Invoke()));    // Segoe Fluent Icons: Settings
+        _panel.Children.Add(links);
         Canvas.SetZIndex(_panel, ZIndex);
         root.Children.Add(_panel);
     }
@@ -61,22 +72,28 @@ sealed class ReadyScreen
     /// <summary>The Setup link was clicked: the window reopens the first-run card.</summary>
     public event Action? SetupClicked;
 
+    /// <summary>The Open file link was clicked: the window opens Windows' file picker.</summary>
+    public event Action? OpenClicked;
+
     public bool IsShown => _panel.Visibility == Visibility.Visible;
+
+    /// <summary>The block's laid-out bottom while it shows (the notice line goes below it), else null.</summary>
+    public double? Bottom => IsShown ? _panel.Margin.Top + _panel.ActualHeight : null;
 
     public void Show() => _panel.Visibility = Visibility.Visible;
 
     public void Hide() => _panel.Visibility = Visibility.Collapsed;
 
     /// <summary>
-    /// A link, not a button: no outline, a settings glyph and the label (the buttons' 14 px semi-bold), dimmer than the line,
-    /// with the hover tint behind it. Its padding is pulled back by a negative margin, so the glyph lines up with the text above.
+    /// A link, not a button: no outline, a glyph and the label (the buttons' 14 px semi-bold), dimmer than the line, with the
+    /// hover tint behind it. The row's negative margin pulls the first link's padding back (see the constructor).
     /// </summary>
-    Border SetupLink()
+    static Border TextLink(string glyph, string label, Action clicked)
     {
         var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         content.Children.Add(new TextBlock
         {
-            Text = "", // Segoe Fluent Icons: Settings
+            Text = glyph,
             FontFamily = new FontFamily("Segoe Fluent Icons"),
             FontSize = 13,
             Foreground = IntermissionCard.White,
@@ -85,7 +102,7 @@ sealed class ReadyScreen
         });
         content.Children.Add(new TextBlock
         {
-            Text = "Setup",
+            Text = label,
             FontFamily = new FontFamily(IntermissionCard.TextFont),
             FontSize = 14,
             FontWeight = FontWeights.SemiBold,
@@ -97,11 +114,10 @@ sealed class ReadyScreen
         var link = new Border
         {
             Padding = new Thickness(10, 6, 12, 6),
-            Margin = new Thickness(-10, 36, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Left,
             Child = content,
         };
-        IntermissionCard.Clickable(link, () => SetupClicked?.Invoke());
+        IntermissionCard.Clickable(link, clicked);
         return link;
     }
 }

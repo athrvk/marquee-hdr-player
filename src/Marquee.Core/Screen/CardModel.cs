@@ -101,6 +101,16 @@ public static class CardModel
         return line;
     }
 
+    /// <summary>
+    /// The Finished card's line for the next episode in the folder (design M6 "Up next"): "Up next: S1 · E5", plus
+    /// " · Episode name" when the series' meta names it.
+    /// </summary>
+    public static string UpNextLine(int season, int episode, string? name)
+    {
+        var line = string.Create(CultureInfo.InvariantCulture, $"Up next: S{season} · E{episode}");
+        return string.IsNullOrWhiteSpace(name) ? line : line + " · " + name.Trim();
+    }
+
     /// <summary>Elapsed time. The format follows the total; with an unknown total it follows the position.</summary>
     public static string Elapsed(TimeSpan position, TimeSpan total) =>
         Format(position, total > TimeSpan.Zero ? total : position);

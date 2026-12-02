@@ -355,7 +355,9 @@ public class ResilientHttpSourceTests
 
         Assert.Equal(-1, Bounded(() => source.Length));
         Assert.Equal(data, Bounded(() => ReadAll(source)));
-        Assert.Equal(1, handler.RequestCount);
+        // With the total unknown, the end of the part isn't the end of the file: the next range is asked for, and the
+        // server's 416 past the last byte is the end.
+        Assert.Equal([0L, data.Length], handler.RangeStarts);
     }
 
     [Fact]
@@ -444,6 +446,39 @@ public class ResilientHttpSourceTests
         Assert.Equal((data.Length + cap - 1) / cap, handler.RequestCount);
         Assert.All(handler.RangeStarts.Select((start, i) => (start, i)), r => Assert.Equal((long)r.i * cap, r.start));
         Assert.All(Enumerable.Range(0, clock.TimersCreated), i => Assert.Equal(Spec.StallTimeout, clock.Timer(i).DueTime));
+    }
+
+    [Fact]
+    public void A_206_with_an_unknown_total_is_not_the_end()
+    {
+        // Two ranges, each "bytes a-b/*" with the part's Content-Length: the end of the first part is not the end of the
+        // file. The source asks for the rest at once, and only the server's 416 past the last byte ends it. The clock never
+        // moves, so finishing at all, with no Retrying or Failed, proves neither request was a retry.
+        const int cap = 50_000;
+        var data = RandomBytes(2 * cap);
+        var handler = new FakeHttpHandler(data) { MaxResponseBytes = cap, UnknownTotal = true };
+        using var rig = Create(handler);
+        var (source, _, probe) = rig;
+
+        var read = Guard.Result(ReadAllInBackground(source), "reading the unknown-total 206s");
+
+        Assert.Equal(data, read);
+        Assert.Equal([0L, cap, data.Length], handler.RangeStarts);
+        Assert.Empty(probe.States);
+        Assert.Equal(0, Bounded(() => source.Read(new byte[100]))); // still the end, without asking again
+        Assert.Equal(3, handler.RequestCount);
+    }
+
+    [Fact]
+    public void A_206_with_an_unknown_total_reports_unknown_length()
+    {
+        var data = RandomBytes(80_000);
+        var handler = new FakeHttpHandler(data) { UnknownTotal = true };
+        using var rig = Create(handler);
+        var (source, _, _) = rig;
+
+        Assert.Equal(-1, Bounded(() => source.Length)); // not position + Content-Length: that is the part, not the file
+        Assert.Equal(-1, source.FirstResponse!.Length);
     }
 
     [Fact]

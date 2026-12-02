@@ -494,6 +494,44 @@ public class MarqueeSourceTests
         Assert.True(result.ResumedPosition > result.PausedPosition, $"resume did not carry on from the pause: {result}");
         Assert.Equal(0, Volatile.Read(ref starts));
     }
+
+    [FfmpegFact]
+    public async Task The_end_of_a_pcm_lane_carries_the_drained_audio()
+    {
+        // No Dolby decoder: the E-AC-3 track goes through FFmpeg's decoder to PCM. Nobody plays the source, so the test
+        // takes both lanes' samples itself, to the end; the audio served must reach the track's own end within one frame.
+        var path = SyntheticClips.HevcEac3Mkv();
+        using var source = GuardedOpen.Open(new FileByteSource(path), new PlaybackEnvironment(false, false));
+        var audio = source.Audio!.Index;
+
+        TimeSpan first = TimeSpan.MaxValue, end = TimeSpan.Zero, oneFrame = TimeSpan.Zero;
+        using (var file = new FileByteSource(path))
+        using (var demuxer = MediaDemuxer.Open(file))
+        {
+            while (demuxer.TryReadPacket(out var p))
+            {
+                if (p.StreamIndex != audio) continue;
+                if (p.Timestamp < first) first = p.Timestamp;
+                if (p.Timestamp + p.Duration > end) end = p.Timestamp + p.Duration;
+                if (p.Duration > oneFrame) oneFrame = p.Duration;
+            }
+        }
+        Assert.True(oneFrame > TimeSpan.Zero);
+
+        var video = Task.Run(async () => { while (await source.TakeQueuedAsync(source.Video!.Index) is not null) { } });
+        var total = TimeSpan.Zero;
+        var servedEnd = TimeSpan.Zero;
+        while (await source.TakeQueuedAsync(audio).WaitAsync(Guard.HangGuard) is { } sample)
+        {
+            total += sample.Duration;
+            if (sample.Timestamp + sample.Duration > servedEnd) servedEnd = sample.Timestamp + sample.Duration;
+        }
+        await video.WaitAsync(Guard.HangGuard);
+
+        Assert.True(total >= end - first - oneFrame, $"PCM {total} for a track {first}..{end}");
+        Assert.True(servedEnd >= end - oneFrame, $"PCM served to {servedEnd} for a track ending at {end}");
+    }
+
     [FfmpegFact]
     public void Start_position_is_zero_for_a_file_that_starts_at_zero()
     {

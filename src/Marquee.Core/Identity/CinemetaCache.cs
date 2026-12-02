@@ -2,8 +2,18 @@ using System.Text.Json;
 
 namespace Marquee.Core.Identity;
 
-/// <summary>What Cinemeta says a release is.</summary>
-public sealed record CinemetaMatch(string Id, string Type, string Name, int? Year, string? EpisodeTitle, string? Synopsis);
+/// <summary>
+/// What Cinemeta says a release is. <see cref="EpisodeTitle"/> is the current episode's name;
+/// <see cref="EpisodeNames"/> holds every named episode of a series, keyed "S{season}E{episode}" (null for a film).
+/// </summary>
+public sealed record CinemetaMatch(
+    string Id, string Type, string Name, int? Year, string? EpisodeTitle, string? Synopsis,
+    IReadOnlyDictionary<string, string>? EpisodeNames = null)
+{
+    /// <summary>The name of the given episode, or null when unknown.</summary>
+    public string? EpisodeName(int season, int episode) =>
+        EpisodeNames is not null && EpisodeNames.TryGetValue($"S{season}E{episode}", out var n) ? n : null;
+}
 
 /// <summary>
 /// A small JSON file of Cinemeta answers: an answer (a match, or "no match") stays fresh for <see cref="AnswerLife"/>,
@@ -19,6 +29,15 @@ public sealed class CinemetaCache(string path, TimeProvider clock, Action<string
         public bool Failure { get; set; }
         public long At { get; set; }
         public CinemetaMatch? Match { get; set; }
+    }
+
+    /// <summary>The on-disk format version; a file with any other version (or none) is an empty cache.</summary>
+    private const int FormatVersion = 2;
+
+    private sealed class FileModel
+    {
+        public int Version { get; set; }
+        public Dictionary<string, Entry?>? Entries { get; set; }
     }
 
     private readonly object _gate = new();
@@ -65,7 +84,8 @@ public sealed class CinemetaCache(string path, TimeProvider clock, Action<string
                 var dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 var tmp = path + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(entries));
+                File.WriteAllText(tmp, JsonSerializer.Serialize(
+                    new FileModel { Version = FormatVersion, Entries = entries.ToDictionary(kv => kv.Key, kv => (Entry?)kv.Value) }));
                 File.Move(tmp, path, overwrite: true);
             }
         }
@@ -86,9 +106,9 @@ public sealed class CinemetaCache(string path, TimeProvider clock, Action<string
         if (_entries is not null) return _entries;
         try
         {
-            var loaded = File.Exists(path)
-                ? JsonSerializer.Deserialize<Dictionary<string, Entry?>>(File.ReadAllText(path)) ?? []
-                : [];
+            // A file without Version 2 (v0.5.0's bare dictionary included) is an empty cache, overwritten on the next put.
+            var file = File.Exists(path) ? JsonSerializer.Deserialize<FileModel>(File.ReadAllText(path)) : null;
+            var loaded = file is { Version: FormatVersion, Entries: not null } ? file.Entries : [];
             // A null entry is malformed: drop it so it never blocks a write.
             _entries = loaded.Where(kv => kv.Value is not null).ToDictionary(kv => kv.Key, kv => kv.Value!);
         }

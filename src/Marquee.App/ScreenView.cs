@@ -32,6 +32,8 @@ namespace Marquee.App;
 sealed class ScreenView
 {
     static readonly TimeSpan TimesInterval = TimeSpan.FromMilliseconds(250);
+    // The media flyout's timeline (M6) rides the same tick: one TimelineTick every 20 ticks (5 s).
+    const int TimelineTicks = 20;
 
     readonly ScreenModel _model;
     readonly CursorGrid _root;
@@ -41,6 +43,7 @@ sealed class ScreenView
     readonly Func<(TimeSpan Position, TimeSpan Duration)?> _times;
     readonly Func<IReadOnlyList<Chip>> _chips;
     readonly Func<TitleInfo?> _title;
+    readonly Func<string?> _upNext;
     readonly IntermissionCard? _card;
     readonly Thickness _bufferingMargin;
     bool _bufferingBelowSetup;
@@ -48,6 +51,8 @@ sealed class ScreenView
     readonly NoticeLine? _notice;
     readonly BottomBar? _bar;
     readonly DispatcherQueueTimer _tick;
+    int _ticks;
+    bool _barShown;
     int _renderQueued;
     bool _closed;
     bool _showTotal;
@@ -56,6 +61,7 @@ sealed class ScreenView
     Card _cardKind = Card.None;
     IReadOnlyList<Chip> _cardChips = [];
     TitleInfo? _cardTitle;
+    string? _cardUpNext;
     string? _cardError;
     bool _cardRetrying, _cardCanRetry;
     (string? Text, NoticeSpot Spot) _shownNotice;
@@ -65,11 +71,13 @@ sealed class ScreenView
     /// <param name="chips">The paused card's chips for the current selection.</param>
     /// <param name="title">What's playing (the paused card's title block, the Finished line), or null while unknown. When it
     /// changes, the window calls <see cref="Refresh"/>: a card showing then is redrawn with it.</param>
+    /// <param name="upNext">The Finished card's "Up next" line (M6), or null when no next episode is offered; read each time
+    /// the card is drawn (UI thread). When it changes, the window calls <see cref="Refresh"/>.</param>
     /// <param name="canRetry">Read each time the error card is drawn (UI thread): false while there is nothing to reopen (no
     /// media was given, and none was handed over since), so the error card has no Retry.</param>
     public ScreenView(CursorGrid root, ScreenModel model, DispatcherQueue queue, bool live,
         Func<(TimeSpan Position, TimeSpan Duration)?> times, Func<IReadOnlyList<Chip>> chips, Func<TitleInfo?> title,
-        Func<bool> canRetry)
+        Func<string?> upNext, Func<bool> canRetry)
     {
         _root = root;
         _model = model;
@@ -79,6 +87,7 @@ sealed class ScreenView
         _times = times;
         _chips = chips;
         _title = title;
+        _upNext = upNext;
         if (live)
         {
             _card = new IntermissionCard(root); // first: its dim goes directly above the picture
@@ -109,6 +118,7 @@ sealed class ScreenView
             _bar.ScrubCommit += OnScrubCommit;
             _card!.ChipClicked += chip => ChipClicked?.Invoke(chip);
             _card.WatchAgainClicked += () => WatchAgainClicked?.Invoke();
+            _card.PlayNextClicked += () => PlayNextClicked?.Invoke();
             _card.RetryClicked += () => RetryClicked?.Invoke();
             _card.CloseClicked += () => CloseClicked?.Invoke();
         }
@@ -116,7 +126,9 @@ sealed class ScreenView
         _tick = queue.CreateTimer();
         _tick.Interval = TimesInterval;
         _tick.IsRepeating = true;
-        _tick.Tick += (_, _) => UpdateTimes();
+        _tick.Tick += (_, _) => OnTick();
+        // Live, the tick runs for the window's life (M6): the bar's times while it shows, the flyout's timeline always.
+        if (live) _tick.Start();
 
         root.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnPointerMoved), handledEventsToo: true);
         model.Changed += QueueRender;
@@ -135,11 +147,18 @@ sealed class ScreenView
     public void SetFullscreen(bool fullscreen) => _bar?.SetFullscreen(fullscreen);
     public event Action<Chip>? ChipClicked;
     public event Action? WatchAgainClicked;
+    public event Action? PlayNextClicked;
     public event Action? RetryClicked;
     public event Action? CloseClicked;
 
     /// <summary>A scrub on the bar's line (a click, or a drag's release): the position to seek to. Never for an unknown duration.</summary>
     public event Action<TimeSpan>? ScrubCommitted;
+
+    /// <summary>
+    /// Every 5 s on the bar's tick, shown or not (live only; UI thread): the window updates the media flyout's timeline
+    /// (design M6 "Media keys and the media flyout"), with no timer of its own.
+    /// </summary>
+    public event Action? TimelineTick;
 
     /// <summary>A new error line reached the screen (also when not live), on the UI thread.</summary>
     public event Action<string>? ErrorShown;
@@ -204,12 +223,9 @@ sealed class ScreenView
 
         _bar!.Show(state.BarVisible);
         Subtitles.SetBottomOffset(state.BarVisible ? BottomBar.ControlsHeight : 0);
-        if (state.BarVisible)
-        {
-            if (previous is not { BarVisible: true }) UpdateTimes();
-            _tick.Start();
-        }
-        else _tick.Stop();
+        // The tick keeps running (the flyout's timeline): it updates the bar's times only while the bar shows.
+        _barShown = state.BarVisible;
+        if (state.BarVisible && previous is not { BarVisible: true }) UpdateTimes();
 
         // The notice is not a card: with the first-run card up it shows below it (and below the buffering line there).
         var notice = (Notice: state.Notice, Spot: NoticePlacement.For(state));
@@ -233,6 +249,9 @@ sealed class ScreenView
             : _bufferingMargin;
     }
 
+    /// <summary>The ready screen's laid-out bottom while it shows, else null (set by the window when it makes one).</summary>
+    public Func<double?> ReadyBottom { get; set; } = () => null;
+
     /// <summary>The space between the paused card's last line and the notice under it.</summary>
     const double NoticeGap = 24;
 
@@ -252,7 +271,11 @@ sealed class ScreenView
             NoticeSpot.BelowBuffering => NoticeLine.TopBelowCard,
             NoticeSpot.BelowSetupCard => belowSetup,
             NoticeSpot.BelowSetupCardAndBuffering => belowSetup + (NoticeLine.TopBelowCard - _bufferingMargin.Top),
-            _ => NoticeLine.Top,
+            // M6: a drop's notice can come while the error or Finished card, or the ready screen, holds the cards' top:
+            // below the card, as under the paused card; below the ready block, as below the first-run card.
+            _ => _cardKind is Card.Error or Card.Finished && _card is { } shown
+                ? Math.Max(NoticeLine.TopBelowCard, Math.Ceiling(shown.Bottom + NoticeGap))
+                : ReadyBottom() is { } ready ? Math.Ceiling(ready + NoticeGap) : NoticeLine.Top,
         };
     }
 
@@ -260,14 +283,16 @@ sealed class ScreenView
     {
         var chips = state.Card == Card.Paused ? _chips() : [];
         var title = state.Card is Card.Paused or Card.Finished ? _title() : null;
+        var upNext = state.Card == Card.Finished ? _upNext() : null;
         var error = state.Card == Card.Error ? state.ErrorMessage : null;
         bool retrying = state.Card == Card.Error && state.Retrying;
         bool canRetry = state.Card == Card.Error && _canRetry();
         if (state.Card == _cardKind && error == _cardError && retrying == _cardRetrying && canRetry == _cardCanRetry
-            && chips.SequenceEqual(_cardChips) && ReferenceEquals(title, _cardTitle)) return;
+            && chips.SequenceEqual(_cardChips) && ReferenceEquals(title, _cardTitle) && upNext == _cardUpNext) return;
         _cardKind = state.Card;
         _cardChips = chips;
         _cardTitle = title;
+        _cardUpNext = upNext;
         _cardError = error;
         _cardRetrying = retrying;
         _cardCanRetry = canRetry;
@@ -280,8 +305,9 @@ sealed class ScreenView
                 break;
             case Card.Finished:
                 var line = CardModel.FinishedLine(title);
-                _card!.ShowFinished(line);
-                AppLog.Info($"screen: finished card \"{line}\"");
+                _card!.ShowFinished(line, upNext);
+                AppLog.Info($"screen: finished card \"{line}\"" +
+                    (upNext is null ? " [Watch again | Close]" : $", up next \"{upNext}\" [Play next | Watch again | Close]"));
                 break;
             case Card.Error:
                 _card!.ShowError(error ?? "", !canRetry ? RetryButton.Hidden : retrying ? RetryButton.Disabled : RetryButton.Enabled);
@@ -327,6 +353,14 @@ sealed class ScreenView
     {
         if (_closed || KnownDuration() is not { } duration) return;
         ScrubCommitted?.Invoke(At(fraction, duration));
+    }
+
+    /// <summary>The tick (every 250 ms while live): the bar's times while it shows, and every 20th tick <see cref="TimelineTick"/>.</summary>
+    void OnTick()
+    {
+        if (_closed) return;
+        if (_barShown) UpdateTimes();
+        if (++_ticks % TimelineTicks == 0) TimelineTick?.Invoke();
     }
 
     /// <summary>The bar's times and line, from the window's position (a pending seek's target) and duration.</summary>

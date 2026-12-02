@@ -669,6 +669,68 @@ public class PacketPumpTests
 
     private static PumpStream VideoLane(int capacity) => Passthrough(Video, capacity) with { IsVideo = true };
 
+    /// <summary>
+    /// An audio lane whose decoder holds one frame at the end: its drain yields a 250 ms sample at <paramref name="at"/>
+    /// and records the thread it ran on; its conversion records its thread too.
+    /// </summary>
+    private static PumpStream DrainingAudio(TimeSpan at, ConcurrentQueue<string> calls) =>
+        new PumpStream(Audio, 100, p =>
+        {
+            calls.Enqueue($"convert {Environment.CurrentManagedThreadId}");
+            return [PumpSample.From(p)];
+        })
+        {
+            Drain = () =>
+            {
+                calls.Enqueue($"drain {Environment.CurrentManagedThreadId}");
+                return [new PumpSample(new byte[8], at, null, TimeSpan.FromMilliseconds(250), true)];
+            },
+        };
+
+    [Fact]
+    public async Task A_lane_drain_is_queued_once_at_the_end_and_again_after_a_seek()
+    {
+        var packets = Interleaved(4); // audio to 3.75 s + 0.25 s
+        var reader = new TimelineReader(packets, Video);
+        var calls = new ConcurrentQueue<string>();
+        var held = TimeSpan.FromSeconds(4);
+        using var pump = SeekablePump(reader, [VideoLane(100), DrainingAudio(held, calls)]);
+        pump.Start();
+
+        var first = new List<TimeSpan>();
+        while (await pump.ReadAsync(Audio).WaitAsync(Wait) is { } a) first.Add(a.Timestamp);
+        Assert.Equal([.. packets.Where(p => p.StreamIndex == Audio).Select(p => p.Timestamp), held], first);
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+
+        // A seek after the end: the lane plays on from the new start, and the next end drains again, once.
+        Assert.Equal(TimeSpan.FromSeconds(2), await pump.SeekAsync(TimeSpan.FromSeconds(2.5)).WaitAsync(Wait));
+        var second = new List<TimeSpan>();
+        while (await pump.ReadAsync(Audio).WaitAsync(Wait) is { } a) second.Add(a.Timestamp);
+        Assert.Equal(
+            [.. packets.Where(p => p.StreamIndex == Audio && p.Timestamp >= TimeSpan.FromSeconds(2)).Select(p => p.Timestamp), held],
+            second);
+
+        Assert.Equal(2, calls.Count(c => c.StartsWith("drain", StringComparison.Ordinal)));
+        // On the pump thread, the one that runs the conversions.
+        Assert.Single(calls.Select(c => c.Split(' ')[1]).Distinct());
+    }
+
+    [Fact]
+    public async Task A_pump_that_cannot_seek_queues_the_drain_before_its_streams_end()
+    {
+        var calls = new ConcurrentQueue<string>();
+        var reader = new FakeReader([Packet(Audio, 0), Packet(Audio, 1)]);
+        using var pump = new PacketPump(reader.TryRead, [DrainingAudio(TimeSpan.FromMilliseconds(2), calls)]);
+        pump.Start();
+
+        var got = new List<TimeSpan>();
+        while (await pump.ReadAsync(Audio).WaitAsync(Wait) is { } a) got.Add(a.Timestamp);
+
+        Assert.Equal([TimeSpan.FromMilliseconds(0), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(2)], got);
+        Assert.Single(calls, c => c.StartsWith("drain", StringComparison.Ordinal));
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+    }
+
     [Fact]
     public async Task Seek_while_pump_blocked_in_read_completes_by_interrupting_a_read_that_is_never_released()
     {
@@ -808,6 +870,8 @@ public class PacketPumpTests
         while (await pump.ReadAsync(Video).WaitAsync(Wait) is not null) videoCount++;
         Assert.Equal(20, videoCount);
         Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+        // The pump wakes the readers before it raises Ended, so the event may still be on its way.
+        Guard.WaitUntil(() => ended.Count == 1, "first end raised");
         Assert.Single(ended);
         Guard.WaitUntil(() => pump.IsIdle || pump.Exited.IsCompleted, "the pump parking at the end");
         Assert.False(pump.Exited.IsCompleted, "a seekable pump must park at the end, not exit");
@@ -1594,5 +1658,89 @@ public class PacketPumpTests
         Assert.Equal((generation, interrupts), (other.Generation, blocked.Interrupts));
         Assert.Equal(TimeSpan.FromSeconds(4), await other.SeekAsync(TimeSpan.FromSeconds(5)).WaitAsync(Wait));
         Assert.Equal(TimeSpan.FromSeconds(4), await seek.WaitAsync(Wait));
+    }
+
+    // ---- Timestamp jumps ----
+
+    [Fact]
+    public async Task A_bogus_timestamp_jump_does_not_end_the_lane()
+    {
+        // One corrupt video packet at +3 h in the middle of 30 s. Only audio is read, so video fills and the overflow
+        // budget runs out: real pressure, the state in which a stale lane is ended. Were the demux position to take the
+        // +3 h, audio would look hours stale and be ended at once; it must play to its real end instead.
+        var logs = new ConcurrentQueue<string>();
+        var packets = Interleaved(30);
+        var bogus = Frame(Video, 3 * 60 * 60 * 1000, 500, keyframe: false);
+        packets.Insert(packets.FindIndex(p => p.StreamIndex == Video && p.Timestamp == TimeSpan.FromSeconds(15)) + 1, bogus);
+        var reader = new TimelineReader(packets, Video);
+        using var pump = SeekablePump(reader, [VideoLane(2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
+        pump.Start();
+
+        var audio = new List<TimeSpan>();
+        while (await pump.ReadAsync(Audio).WaitAsync(Wait) is { } sample) audio.Add(sample.Timestamp);
+
+        Assert.Equal(packets.Where(p => p.StreamIndex == Audio).Select(p => p.Timestamp), audio);
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+        Assert.Equal(0, Count(logs, "ended"));
+        var jump = Assert.Single(logs, l => l.Contains("jump", StringComparison.Ordinal));
+        Assert.Contains("stream 0", jump);
+
+        // The bogus packet itself was delivered, in file order.
+        var video = new List<TimeSpan>();
+        while (await pump.ReadAsync(Video).WaitAsync(Wait) is { } sample) video.Add(sample.Timestamp);
+        Assert.Equal(packets.Where(p => p.StreamIndex == Video).Select(p => p.Timestamp), video);
+    }
+
+    [Fact]
+    public async Task A_bogus_first_packet_of_a_lane_after_a_seek_does_not_end_the_other_lane()
+    {
+        // A seek resets every lane, so the audio lane has no last timestamp when its first packet after the seek comes in
+        // at +3 h. It is measured against the demux position (the video keyframe at 30 s) instead. Only video is read, so
+        // audio fills and the overflow budget runs out: were the demux position to take the +3 h, video would look hours
+        // stale and be ended under that pressure, and the picture would stop until the next seek.
+        var logs = new ConcurrentQueue<string>();
+        var packets = Interleaved(60);
+        int keyframe = packets.FindIndex(p => p.StreamIndex == Video && p.Timestamp == TimeSpan.FromSeconds(30));
+        packets.Insert(keyframe + 1, Frame(Audio, 3 * 60 * 60 * 1000, 250, keyframe: true));
+        var reader = new TimelineReader(packets, Video);
+        using var pump = SeekablePump(reader, [VideoLane(2), Passthrough(Audio, 2)], overflowLimitBytes: 1000, log: logs.Enqueue);
+        pump.Start();
+
+        Assert.Equal(TimeSpan.FromSeconds(30), await pump.SeekAsync(TimeSpan.FromSeconds(30)).WaitAsync(Wait));
+        var video = new List<TimeSpan>();
+        while (await pump.ReadAsync(Video).WaitAsync(Wait) is { } sample) video.Add(sample.Timestamp);
+
+        Assert.Equal(
+            packets.Where(p => p.StreamIndex == Video && p.Timestamp >= TimeSpan.FromSeconds(30)).Select(p => p.Timestamp), video);
+        Assert.Equal(EndReason.EndOfMedia, pump.EndedWith);
+        Assert.Equal(0, Count(logs, "ended"));
+        var jump = Assert.Single(logs, l => l.Contains("jump", StringComparison.Ordinal));
+        Assert.Contains("stream 1", jump);
+        Assert.Contains("demux at 00:00:30", jump); // the demux position stayed on the real timeline
+
+        // The bogus packet was still delivered, first in the audio lane after the seek.
+        Assert.Equal(TimeSpan.FromHours(3), (await pump.ReadAsync(Audio).WaitAsync(Wait))!.Timestamp);
+    }
+
+    [Fact]
+    public async Task A_jump_is_logged_once_per_lane_until_a_seek()
+    {
+        // Two bogus video packets in one run: one log line. A seek starts a new generation, and the same jump is logged again.
+        var logs = new ConcurrentQueue<string>();
+        var packets = Interleaved(20);
+        packets.Insert(packets.FindIndex(p => p.StreamIndex == Video && p.Timestamp == TimeSpan.FromSeconds(10)) + 1,
+            Frame(Video, 3 * 60 * 60 * 1000, 500, keyframe: false));
+        packets.Insert(packets.FindIndex(p => p.StreamIndex == Video && p.Timestamp == TimeSpan.FromSeconds(12)) + 1,
+            Frame(Video, 4 * 60 * 60 * 1000, 500, keyframe: false));
+        var reader = new TimelineReader(packets, Video);
+        using var pump = SeekablePump(reader, [VideoLane(200), Passthrough(Audio, 200)], log: logs.Enqueue);
+        pump.Start();
+
+        Guard.WaitUntil(() => pump.EndedWith == EndReason.EndOfMedia, "the first run to the end");
+        Assert.Equal(1, Count(logs, "jump"));
+
+        Assert.Equal(TimeSpan.FromSeconds(4), await pump.SeekAsync(TimeSpan.FromSeconds(4)).WaitAsync(Wait));
+        Guard.WaitUntil(() => pump.EndedWith == EndReason.EndOfMedia, "the run after the seek to the end");
+        Assert.Equal(2, Count(logs, "jump"));
     }
 }

@@ -49,6 +49,14 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
     /// instead of to a queue (<see cref="Capacity"/> and <see cref="Convert"/> are then unused). See the pump's class notes.
     /// </summary>
     public Action<DemuxPacket>? Sink { get; init; }
+
+    /// <summary>
+    /// The samples the stream's decoder still holds at the end of the media (PCM: the frames a decoder with a delay keeps
+    /// back), or null for a stream with nothing to drain. Called on the pump thread when the reader reaches the end, once
+    /// per run to the end and before the lane ends; never for an ended lane. The seek callback must reset the decoder, so
+    /// that the next end drains again. An <see cref="InvalidDataException"/> from it drains nothing (logged).
+    /// </summary>
+    public Func<IEnumerable<PumpSample>>? Drain { get; init; }
 }
 
 /// <summary>
@@ -69,6 +77,13 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// Foundation never asks for a stream again after a null sample, so this is deliberately conservative: a track merely
 /// muxed late keeps receiving packets, and without pressure nothing is ended. An ended lane's <see cref="ReadAsync"/>
 /// returns null once drained, it no longer counts as starving, and late packets for it are dropped (logged once).
+/// </para>
+/// <para>
+/// Timestamp jumps: one corrupt packet far in the future (hours ahead, in a damaged file) would otherwise move the demux
+/// position there for good, so every other lane would look hours stale and be ended at the first pressure. So a packet more
+/// than <see cref="TimestampJumpCap"/> past both its lane's last timestamp and the demux position (for a lane's first packet
+/// since a seek, past the demux position) is delivered as usual but moves neither (logged once per lane per generation).
+/// Only the very first packet of a generation, with nothing to measure from, is never a jump.
 /// </para>
 /// <para>
 /// Soft budget: at high bitrates the budget can run out before the demux is 10 s past an ended track, and the pump
@@ -147,6 +162,12 @@ internal sealed class PacketPump : IDisposable
     /// <summary>How far the demux position must move past a lane's last packet before that lane may be ended.</summary>
     public static readonly TimeSpan LaneEndAfter = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// How far past both its lane's last timestamp and the demux position a packet may jump and still count: one further
+    /// ahead is a bogus timestamp (see the class notes), delivered but not recorded.
+    /// </summary>
+    public static readonly TimeSpan TimestampJumpCap = TimeSpan.FromMinutes(10);
+
     private readonly PacketReader _reader;
     private readonly Dictionary<int, Lane> _lanes; // by the index each lane was created with; never changes
     private readonly Lane _anchorLane; // the video lane, else the first (the audio lane); the SeekGate's anchor at creation
@@ -173,7 +194,7 @@ internal sealed class PacketPump : IDisposable
     private bool _parked;        // guarded by _gate: at the end of the media, waiting for a seek
     // Guarded by _gate; for the per-stream end, and (with each lane's Reset) what a seek resets.
     private TimeSpan? _firstTimestamp; // the first packet timestamp of any selected lane
-    private TimeSpan? _demuxPosition;  // the newest packet timestamp of any selected lane
+    private TimeSpan? _demuxPosition;  // the newest packet timestamp of any selected lane (bogus jumps aside)
     private bool _softBudgetExceeded;  // in a soft-budget episode: overflow past the budget, logged once
     private int _generation;           // written under _gate; bumped by each SeekAsync
     private PendingSeek? _pending;     // guarded by _gate: kept until a demuxer seek for it succeeds
@@ -516,6 +537,7 @@ internal sealed class PacketPump : IDisposable
                     {
                         if (_seek is null)
                         {
+                            if (DrainLanes(generation) == PushResult.Stopped) return;
                             Log("end of stream");
                             reason = EndReason.EndOfMedia;
                             return;
@@ -733,6 +755,8 @@ internal sealed class PacketPump : IDisposable
             var pushed = PushAll(held, generation);
             if (pushed != PushResult.Added) return pushed;
         }
+        var drained = DrainLanes(generation);
+        if (drained != PushResult.Added) return drained;
 
         List<TaskCompletionSource> waiters;
         lock (_gate)
@@ -749,6 +773,41 @@ internal sealed class PacketPump : IDisposable
         Log("end of stream"); // before the waiters see null
         foreach (var w in waiters) w.TrySetResult();
         RaiseEnded(EndReason.EndOfMedia, null);
+        return PushResult.Added;
+    }
+
+    /// <summary>
+    /// The end of the media: queues what each open lane's decoder still holds (see <see cref="PumpStream.Drain"/>), after
+    /// the start is known, through the seek gate like any other sample. Stale (nothing drained) when a seek came in first:
+    /// its callback resets the decoders, and the end after it drains again. Pump thread only.
+    /// </summary>
+    private PushResult DrainLanes(int generation)
+    {
+        foreach (var lane in _routes.Values)
+        {
+            if (lane.Stream.Drain is not { } drain) continue;
+            lock (_gate)
+            {
+                if (_stopping) return PushResult.Stopped;
+                if (generation != _generation || _pending is not null) return PushResult.Stale;
+                if (lane.Ended) continue; // its late packets are dropped too
+            }
+
+            List<PumpSample> samples;
+            try
+            {
+                samples = drain().ToList();
+            }
+            catch (InvalidDataException ex)
+            {
+                Log($"could not drain stream {lane.Stream.Index} at the end: {ex.Message}");
+                continue;
+            }
+            if (samples.Count == 0) continue;
+
+            var pushed = PushAll(_seekGate.AtEnd(lane.Stream, samples), generation);
+            if (pushed != PushResult.Added) return pushed;
+        }
         return PushResult.Added;
     }
 
@@ -787,24 +846,54 @@ internal sealed class PacketPump : IDisposable
 
     /// <summary>
     /// Records a packet of a selected lane as soon as it is read, before its conversion (which may yield no samples):
-    /// the lane's last timestamp and the demux position. False when the packet is from before a seek (nothing is
-    /// recorded) or the lane has been ended: the packet is dropped, and the first such drop per lane is logged.
+    /// the lane's last timestamp and the demux position. A bogus jump (more than <see cref="TimestampJumpCap"/> past both,
+    /// or past the demux position for a lane with no packet yet; never the generation's first packet) records neither but
+    /// is still delivered; the first per lane per generation is logged.
+    /// False when the packet is from before a seek (nothing is recorded) or the lane has been ended: the packet is
+    /// dropped, and the first such drop per lane is logged.
     /// </summary>
     private bool Arrived(Lane lane, DemuxPacket packet, int generation)
     {
         var t = packet.Timestamp;
+        string? jumpLog = null;
         lock (_gate)
         {
             if (generation != _generation) return false;
             _firstTimestamp ??= t;
-            if (_demuxPosition is not { } position || t > position) _demuxPosition = t;
-            if (!lane.Ended)
+            // Measured from the lane's last timestamp (and then also past the demux position), else, for the lane's first
+            // packet in this generation, from the demux position; the generation's very first packet has no reference.
+            bool jump = lane.LastTimestamp is { } laneLast
+                ? t - laneLast > TimestampJumpCap && (_demuxPosition is not { } demux || t - demux > TimestampJumpCap)
+                : _demuxPosition is { } reference && t - reference > TimestampJumpCap;
+            if (!jump && (_demuxPosition is not { } position || t > position)) _demuxPosition = t;
+            if (lane.Ended)
+            {
+                if (lane.LateDropLogged) return false;
+                lane.LateDropLogged = true;
+            }
+            else if (!jump)
             {
                 if (lane.LastTimestamp is not { } last || t > last) lane.LastTimestamp = t;
                 return true;
             }
-            if (lane.LateDropLogged) return false;
-            lane.LateDropLogged = true;
+            else if (lane.JumpLogged)
+            {
+                return true;
+            }
+            else
+            {
+                lane.JumpLogged = true;
+                jumpLog = string.Create(CultureInfo.InvariantCulture,
+                    $"stream {lane.Stream.Index}: a packet at {t} jumps more than {TimestampJumpCap.TotalMinutes:0} min " +
+                    $"past its last one at {(lane.LastTimestamp is { } l ? l.ToString() : "none")} (demux at {_demuxPosition}); " +
+                    $"delivered, but neither the " +
+                    $"stream's last timestamp nor the demux position moves (further ones are not logged)");
+            }
+        }
+        if (jumpLog is not null)
+        {
+            Log(jumpLog);
+            return true;
         }
         Log($"dropped a late packet for stream {lane.Stream.Index} at {t}: the stream was already ended " +
             "(further ones are dropped silently)");
@@ -1103,7 +1192,7 @@ internal sealed class PacketPump : IDisposable
         public PumpStream Stream { get; set; } = stream;
         public TaskCompletionSource? Waiter { get; set; }
 
-        /// <summary>The newest packet timestamp seen for this lane, or null before its first packet.</summary>
+        /// <summary>The newest packet timestamp seen for this lane (bogus jumps aside), or null before its first packet.</summary>
         public TimeSpan? LastTimestamp { get; set; }
 
         /// <summary>
@@ -1117,6 +1206,9 @@ internal sealed class PacketPump : IDisposable
 
         /// <summary>Whether a late packet for this ended lane has been logged.</summary>
         public bool LateDropLogged { get; set; }
+
+        /// <summary>Whether a bogus timestamp jump (see <see cref="TimestampJumpCap"/>) has been logged for this lane.</summary>
+        public bool JumpLogged { get; set; }
 
         public int Count => _regular.Count + _overflow.Count;
         public bool HasRoom => Count < Stream.Capacity;
@@ -1159,6 +1251,7 @@ internal sealed class PacketPump : IDisposable
             Served = null;
             Ended = false;
             LateDropLogged = false;
+            JumpLogged = false;
         }
     }
 }

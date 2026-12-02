@@ -1,7 +1,10 @@
 namespace Marquee.Core.Identity;
 
-/// <summary>What <see cref="TitleIdentifier.ResolveAsync"/> found: the card's title and whether Cinemeta confidently matched it.</summary>
-public sealed record IdentifiedTitle(TitleInfo Info, bool FromCinemeta);
+/// <summary>
+/// What <see cref="TitleIdentifier.ResolveAsync"/> found: the card's title and whether Cinemeta confidently matched it, with
+/// the match itself when it did (its series' episode names give the Finished card's "Up next" name).
+/// </summary>
+public sealed record IdentifiedTitle(TitleInfo Info, bool FromCinemeta, CinemetaMatch? Match = null);
 
 /// <summary>Turns a file name into what the card shows: Cinemeta's answer, else the cleaned file name.</summary>
 public static class TitleIdentifier
@@ -22,6 +25,6 @@ public static class TitleIdentifier
             ? new IdentifiedTitle(TitleInfo.FromRelease(release), false)
             : new IdentifiedTitle(
                 new TitleInfo(match.Name, match.Year ?? release.Year, release.Season, release.Episodes, match.EpisodeTitle, match.Synopsis),
-                true);
+                true, match);
     }
 }

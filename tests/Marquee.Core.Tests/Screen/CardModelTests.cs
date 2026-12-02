@@ -182,4 +182,12 @@ public class CardModelTests
         Assert.Equal("Finished · Glass Orchard", CardModel.FinishedLine(new TitleInfo("Glass Orchard", 2021, null, [], null, null)));
         Assert.Equal("Finished · Northbound · S1 E3", CardModel.FinishedLine(new TitleInfo("Northbound", null, 1, [3], "The Pass", null)));
     }
+
+    [Fact]
+    public void UpNextLine_AddsTheEpisodeNameWhenKnown()
+    {
+        Assert.Equal("Up next: S1 · E5", CardModel.UpNextLine(1, 5, null));
+        Assert.Equal("Up next: S1 · E5", CardModel.UpNextLine(1, 5, " "));
+        Assert.Equal("Up next: S2 · E1 · The Thaw", CardModel.UpNextLine(2, 1, "The Thaw"));
+    }
 }

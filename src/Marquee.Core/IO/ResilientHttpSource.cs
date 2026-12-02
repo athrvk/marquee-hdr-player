@@ -10,6 +10,12 @@ namespace Marquee.Core.IO;
 /// reissued from the current position with a Range header, with backoff, until
 /// <see cref="ResilienceOptions.GiveUpAfter"/> of continuous failure has elapsed. All of that time (stall timeouts,
 /// backoff delays, the give-up clock) is measured on the injected <see cref="TimeProvider"/>.
+/// <para>
+/// A 206 that ends where its Content-Range said is a part, not the end: the rest is asked for at once. End of file is
+/// reported only at a known total, at the end of a 200 with no length (the whole body), by a 206 that delivered zero
+/// bytes while the total is unknown, or by a 416 for a range past the end of a resource whose total is unknown
+/// (<c>bytes a-b/*</c>). A 416 for the first request stays fatal.
+/// </para>
 /// </summary>
 public sealed class ResilientHttpSource : IByteSource, ISourceHealth
 {
@@ -194,6 +200,10 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
         while (true)
         {
             await EnsureOpenAsync(token).ConfigureAwait(false);
+            if (_eof)
+            {
+                return 0; // a 416 past the end of a resource whose total is unknown
+            }
 
             using var cts = StallToken(token);
             int n = await _body!.ReadAsync(buffer.AsMemory(0, count), cts.Token).ConfigureAwait(false);
@@ -203,20 +213,30 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
                 return n;
             }
 
-            if (_length >= 0 && _position < _length)
+            if (_length >= 0 && _position >= _length)
             {
-                // A clean short 206: the body ended exactly where its Content-Range said, after delivering bytes.
-                // That is the server chunking the file, not a failure: ask for the rest at once (no backoff, no
-                // Retrying, no give-up clock). A 206 that delivered nothing is a failure, so this cannot spin.
-                if (_position == _responseEnd && _position > _responseStart)
-                {
-                    CloseConnection();
-                    continue;
-                }
+                _eof = true; // the known total
+                return 0;
+            }
 
+            // A clean short 206: the body ended exactly where its Content-Range said, after delivering bytes. That is
+            // the server chunking the file (with a known total, or "bytes a-b/*" with none), not a failure and not the
+            // end: ask for the rest at once (no backoff, no Retrying, no give-up clock). A 206 that delivered nothing
+            // never gets here, so this cannot spin.
+            if (_position == _responseEnd && _position > _responseStart)
+            {
+                CloseConnection();
+                continue;
+            }
+
+            // Short of a known total, or of the part an unknown-total 206 promised after delivering some of it: the
+            // connection dropped.
+            if (_length >= 0 || (_responseEnd >= 0 && _position > _responseStart))
+            {
                 throw new RetryableException("connection closed before end of body");
             }
 
+            // The total is unknown: a 206 with zero bytes, or a 200 (whole body, no length) that ended.
             _eof = true;
             return 0;
         }
@@ -252,7 +272,17 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
                 }
 
                 long? contentLength = response.Content.Headers.ContentLength;
-                _length = range?.Length ?? (contentLength is { } c ? _position + c : -1);
+                if (range is null)
+                {
+                    _length = contentLength is { } c ? _position + c : -1; // no Content-Range: assume the body runs to the end
+                }
+                else if (range.Length is { } total)
+                {
+                    _length = total;
+                }
+                // else "bytes a-b/*": the total is unknown. Content-Length is this part's, not the file's, so the length
+                // stays as it was (unknown, or a total an earlier response gave) and the end of the part is not the end.
+
                 _responseStart = _position;
                 _responseEnd = range?.To is { } to ? to + 1 : contentLength is { } n ? _position + n : -1;
             }
@@ -267,6 +297,14 @@ public sealed class ResilientHttpSource : IByteSource, ISourceHealth
                 _length = response.Content.Headers.ContentLength ?? -1;
                 _responseStart = 0;
                 _responseEnd = -1; // a 200 is the whole body: ending early is a failure
+            }
+            else if (status == HttpStatusCode.RequestedRangeNotSatisfiable && _probed && _length < 0 && _position > 0)
+            {
+                // Asking past the last byte of a resource whose total no response gave: that is the end of the file,
+                // not a failure. (A 416 for the first request, or within a known total, stays fatal.)
+                response.Dispose();
+                _eof = true;
+                return;
             }
             else if (status == HttpStatusCode.NotFound || (int)status >= 500)
             {

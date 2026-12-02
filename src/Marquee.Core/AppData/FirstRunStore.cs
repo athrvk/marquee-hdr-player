@@ -2,8 +2,11 @@ using System.Text.Json;
 
 namespace Marquee.Core.AppData;
 
-/// <summary>First-run card state: the version it was dismissed for, and the auto-HDR consent toggle.</summary>
-public sealed record FirstRunState(string? DismissedForVersion, bool AutoHdr = true);
+/// <summary>
+/// Per-install state: the version the first-run card was dismissed for, the auto-HDR consent toggle, and whether the
+/// one-time Dolby decoder hint has been shown (a file written before that field existed reads as not shown).
+/// </summary>
+public sealed record FirstRunState(string? DismissedForVersion, bool AutoHdr = true, bool DolbyHintShown = false);
 
 /// <summary>Reads and writes <see cref="FirstRunState"/> as JSON. Neither operation ever throws.</summary>
 public sealed class FirstRunStore(string path, Action<string>? log = null)
@@ -54,6 +57,9 @@ public sealed class FirstRunStore(string path, Action<string>? log = null)
     /// not be saved.
     /// </summary>
     public bool Dismiss(string version) => Save(Load() with { DismissedForVersion = version });
+
+    /// <summary>The one-time Dolby decoder hint was shown: saved, the rest kept. False when it could not be saved.</summary>
+    public bool SetDolbyHintShown() => Save(Load() with { DolbyHintShown = true });
 }
 
 /// <summary>When the first-run card is shown.</summary>

@@ -14,7 +14,10 @@ using Microsoft.Graphics.Display;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Media.Playback;
+using Windows.Storage;
+using Windows.Storage.Pickers;
 using AudioTrack = Marquee.Core.Tracks.AudioTrack;
 
 namespace Marquee.App;
@@ -64,8 +67,15 @@ public sealed partial class MainWindow : Window
     readonly AudioCycle _audioCycle = new();
     readonly SkipCoalescer _skips = new(TimeProvider.System, msg => AppLog.Warn($"skip: {msg}"));
     readonly Microsoft.UI.Dispatching.DispatcherQueue _ui;
+    /// <summary>The display auto-HDR last prepared; read and written only by the HDR work (<see cref="OnHdrWorker"/>).</summary>
     DisplayTarget? _hdrTarget;
     bool? _contentIsHdr;
+    /// <summary>The window's monitor when auto-HDR last looked (UI thread): a move within it never queries the displays.</summary>
+    IntPtr _hdrMonitor;
+    /// <summary>The tail of the HDR work, in order on the thread pool (set on the UI thread only).</summary>
+    Task _hdrWork = Task.CompletedTask;
+    /// <summary>The one-time Dolby decoder hint was shown, or is known to be shown on this install (UI thread).</summary>
+    bool _dolbyHintDone;
     volatile bool _closed;
     // M5: the ready screen (made only for a launch without a source) and the first-run card over it or over playback;
     // whether Marquee was the .m3u default when last checked (the card's ✓ on step 2).
@@ -98,6 +108,25 @@ public sealed partial class MainWindow : Window
     // Counts the user's seeks (UI thread; read by the late-identity worker): one between the tracker's late answer and the
     // jump on the UI thread drops the jump.
     int _userSeeks;
+    // M6 (design "Opening a file"): the item's last open failed in a way a Retry can't help (a file that can't be opened,
+    // a dropped or picked playlist with nothing to play), so its error card has Close only. A replacement clears it (UI thread).
+    bool _noRetry;
+    // M6, Up next (design "Up next"): the next episode in the current local file's folder, found off the open path at the
+    // item's first open (UI thread; null while unknown, for a stream, or when none is clearly next). The scan's token: a
+    // replacement (null) or a newer scan for the item drops a late answer. The current item's Cinemeta match, for the next
+    // episode's name (set with _title). All three are per item: Replace resets them.
+    NextUp? _next;
+    object? _nextScan;
+    CinemetaMatch? _match;
+    // Windows' file picker is open (UI thread): a second Ctrl+O or Open file waits for it.
+    bool _pickerOpen;
+    // M6 (design "Media keys and the media flyout"): Windows' media keys and flyout, driven from the play intent (none in
+    // the overlay check, which drives the player itself). A refresh from the screen model's Changed (any thread) is queued
+    // once to the UI thread.
+    readonly MediaControls? _media;
+    int _mediaRefreshQueued;
+    // The drag over the window holds a file Marquee opens (worked out at DragEnter; read by every DragOver; UI thread).
+    bool _dragAccepted;
 
     internal MainWindow(LaunchArgs? launch, string? error, IHdrDisplay display, HdrSession hdr, AppServices services)
     {
@@ -111,13 +140,22 @@ public sealed partial class MainWindow : Window
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         Title = "Marquee";
         SetWindowIcon();
+        // The player's own media commands off before the window takes the system media controls (M6): Marquee drives
+        // them from the play intent, so a held Play shows as Playing and the play/pause key pauses it.
+        _player.CommandManager.IsEnabled = false;
+        if (launch is not { OverlayCheck: true })
+        {
+            _media = new MediaControls(_hwnd, DispatcherQueue);
+            _media.PlayPause += OnMediaKey;
+            _media.Next += () => PlayNext("media key next");
+        }
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1600, 900));
         Player.SetMediaPlayer(_player);
         // The screen's views come first (the card's dim goes directly above the picture), then the panel above them all. In
         // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
         // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
-            () => _title, canRetry: () => _launch?.Source is not null);
+            () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !_noRetry);
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowError);
         _panel = new TrackPanel(Root);
@@ -132,6 +170,7 @@ public sealed partial class MainWindow : Window
         };
         _view.ChipClicked += chip => OpenPanel($"the {chip.Text} chip");
         _view.WatchAgainClicked += () => WatchAgain("the card's button");
+        _view.PlayNextClicked += () => PlayNext("the card's button");
         _view.RetryClicked += () => Retry("the card's button");
         _view.ScrubCommitted += target =>
         {
@@ -159,6 +198,11 @@ public sealed partial class MainWindow : Window
         // The video layer takes the clicks on the picture and on the letterbox (the player inside it is scaled in a window).
         VideoHost.Tapped += OnPlayerTapped;
         VideoHost.DoubleTapped += OnPlayerDoubleTapped;
+        // M6: a video or a playlist dropped anywhere on the window opens (no drop overlay over the picture).
+        Root.AllowDrop = true;
+        Root.DragEnter += OnDragEnter;
+        Root.DragOver += OnDragOver;
+        Root.Drop += OnDrop;
         // The player has the monitor's size; the window's size only changes how it is scaled (SizeVideoToMonitor, PlaceVideo).
         VideoHost.SizeChanged += (_, _) => PlaceVideo();
         Root.Loaded += (_, _) =>
@@ -170,6 +214,11 @@ public sealed partial class MainWindow : Window
         // Changed can be raised under the source's starvation lock (on a Media Foundation thread): the file write is queued
         // to the UI thread, with the time it happened.
         _status.Changed += () => LogLater($"buffering line: {(_status.ShowBuffering ? "shown" : "hidden")}");
+        if (_media is not null)
+        {
+            _screen.Changed += QueueMediaRefresh;
+            _view.TimelineTick += UpdateMediaTimeline;
+        }
         Closed += OnClosed;
         AppWindow.Changed += OnAppWindowChanged;
         ToggleFullscreen();
@@ -178,6 +227,9 @@ public sealed partial class MainWindow : Window
         else if (launch?.Source is null) ShowReady();
         else _ = StartAsync();
         FirstRunAtLaunch(launch);
+        // The launch's item is published at once (Playing: the app's own start is a Play), not on the first screen change,
+        // which a normal start may never make (the card stays None through the opening and Playing).
+        if (_launch?.Source is not null) RefreshMediaControls();
     }
 
     /// <summary>
@@ -221,7 +273,12 @@ public sealed partial class MainWindow : Window
     internal void OnRedirected(LaunchArgs? args)
     {
         AppLog.Info($"activation: redirected (source given: {(args?.Source is null ? "no" : "yes")})");
-        if (_closed) return;
+        if (_closed)
+        {
+            // Posted just before the close began, run after its teardown: a new Marquee opens it (design M6 "Hardening").
+            SingleInstance.KeepWhileClosing(args);
+            return;
+        }
         // Win32, so a minimized window comes back whatever its presenter (it starts full screen).
         if (IsIconic(_hwnd)) ShowWindow(_hwnd, SW_RESTORE);
         Activate();
@@ -243,8 +300,13 @@ public sealed partial class MainWindow : Window
     /// </list>
     /// The new item then opens under the same player as a first open does: the launch's auto-HDR rule (an HDR item after
     /// SDR switches and waits for the display; SDR after an item this session switched restores now), its resume, its title.
+    /// <para>
+    /// M6: a file dropped or picked in the window comes here too (<see cref="OpenLocal"/>), with
+    /// <paramref name="resolvePlaylist"/>: after the teardown, a playlist is read off the UI thread and replaced by its first
+    /// playable entry; one that can't be read, or has nothing to play, shows the error card with Close only.
+    /// </para>
     /// </summary>
-    async void Replace(LaunchArgs args)
+    async void Replace(LaunchArgs args, bool resolvePlaylist = false)
     {
         int ticket = _tickets.Begin();
         try
@@ -288,12 +350,16 @@ public sealed partial class MainWindow : Window
             _screen.Retrying(false);
             _screen.ClearError();
             _screen.Reopening();
+            _noRetry = false;
             _playedOnce = false;
             _subtitleOverlay.Show(null);
             _carry = null;
             _ = _retryPoint.Take(); // a new epoch: a capture the old pipeline still makes is ignored
             _retryPoint.StartLanded(); // the new item starts from its own start, not the old failure's
             _title = null;
+            _match = null;
+            _next = null;
+            _nextScan = null; // a scan still running for the old item drops its answer
             _localName = null;
             _itemStarted = false;
             // The old item's HDR kind is no longer known: a window move before the new item's PrepareDisplayAsync leaves
@@ -312,6 +378,7 @@ public sealed partial class MainWindow : Window
             _launch = args;
             Title = "Marquee";
             _view.Refresh();
+            RefreshMediaControls(); // the old item's title and Next go
 
             // 4. The old pipeline is disposed on a worker (disposing waits briefly for the pump thread).
             if (old is not null)
@@ -321,7 +388,14 @@ public sealed partial class MainWindow : Window
             }
             if (_closed || Superseded(ticket)) return;
 
-            // 5. The new item, as a first open.
+            // 5. A dropped or picked playlist: its first playable entry, read on a worker (a share can be slow to answer).
+            if (resolvePlaylist)
+            {
+                if (await ResolvePlaylistAsync(args.Source!, ticket) is not { } resolved) return;
+                args = resolved;
+            }
+
+            // 6. The new item, as a first open.
             _opening = true;
             try { await OpenAsync(args, ticket, TimeSpan.Zero, carry: null); }
             finally
@@ -335,6 +409,42 @@ public sealed partial class MainWindow : Window
             if (_tickets.IsLatest(ticket)) _opening = false; // or Retry stays blocked for good
             if (!_closed && _tickets.IsLatest(ticket)) ShowError(ErrorMessages.Unexpected);
         }
+    }
+
+    /// <summary>
+    /// <see cref="Replace"/>'s step for a dropped or picked file (UI thread, after the old item's teardown): a playlist is read
+    /// on a worker and replaced by its first playable entry; anything else comes back as it is. The result is the item's launch
+    /// (<c>_launch</c>), or null when this open stops: superseded, closed, or the playlist can't be read or has nothing to play,
+    /// which shows the error card with Close only (a Retry would read the same file again).
+    /// </summary>
+    async Task<LaunchArgs?> ResolvePlaylistAsync(string path, int ticket)
+    {
+        string? error = null;
+        LaunchArgs? parsed = null;
+        try
+        {
+            parsed = await Task.Run(() => LaunchArgs.Parse(["--", path]));
+        }
+        catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException
+                                       or ArgumentException or NotSupportedException)
+        {
+            AppLog.Error($"open: the playlist could not be played: {ex.GetType().Name}: {ex.Message}");
+            // "… has nothing to play." is written for the user; a playlist that can't be read gets the file's line.
+            error = ex is InvalidDataException ? ex.Message : ErrorMessages.CantOpenFile;
+        }
+        if (_closed || Superseded(ticket)) return null;
+        if (parsed?.Source is { } source)
+        {
+            var launch = new LaunchArgs(source, Log: false, OverlayCheck: false, FromPlaylist: parsed.FromPlaylist);
+            _launch = launch;
+            return launch;
+        }
+        // Nothing opens: no tracker for this item (it would have nothing to save), and no Retry.
+        _resume?.Dispose();
+        _resume = null;
+        _noRetry = true;
+        ShowError(error ?? ErrorMessages.CantOpenFile);
+        return null;
     }
 
     /// <summary>A new tracker for the current item: its playback reads the bar's times only while it is the window's.</summary>
@@ -381,6 +491,8 @@ public sealed partial class MainWindow : Window
     {
         _ready = new ReadyScreen(Root);
         _ready.SetupClicked += () => ShowFirstRun("the Setup link");
+        _ready.OpenClicked += () => OpenPicker("the Open file link");
+        _view.ReadyBottom = () => _ready?.Bottom; // a drop's notice goes below the block
         _ready.Show();
         _screen.SetReady(true);
         AppLog.Info("ready screen shown");
@@ -388,10 +500,18 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// The first-run card at launch: while Marquee isn't the .m3u default and the card wasn't dismissed for this version;
-    /// never in a check mode, nor when the command line couldn't be read (then it can't tell a check mode).
+    /// never in a check mode, nor when the command line couldn't be read (then it can't tell a check mode). M6: never on a
+    /// launch that opens a local file (Explorer, Open with): its step is for Stremio's hand-off, and nothing asks for the video
+    /// default (design "Registration for video files"). A playlist launch shows it as before, whatever its entry: Stremio's
+    /// hand-off is a playlist.
     /// </summary>
     void FirstRunAtLaunch(LaunchArgs? launch)
     {
+        if (launch is { IsCheckMode: false, FromPlaylist: false, Source: { } source } && LocalSource.IsLocal(source))
+        {
+            AppLog.Info("first-run card: hidden (local file)");
+            return;
+        }
         _isM3uDefault = IsM3uDefault();
         bool show = launch is { IsCheckMode: false }
             && FirstRun.ShouldShow(_services.FirstRun.Load(), _isM3uDefault, _services.Version);
@@ -481,6 +601,183 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    // ---- Opening a file in the window (design M6 "Opening a file"): a drop, the ready screen's Open file, Ctrl+O. Each goes
+    // through the one replace path a redirected launch takes (latest wins by its ticket). ----
+
+    /// <summary>The extensions a drop accepts: the video types and the playlists Marquee registers for.</summary>
+    static readonly HashSet<string> OpenableTypes =
+        new(RegistrationEntries.VideoTypes.Concat(RegistrationEntries.FileTypes), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The one entry for a file dropped or picked in the window (UI thread): it replaces what is there (<see cref="Replace"/>,
+    /// which also takes the ready screen down), and a playlist plays its first playable entry. Ignored in a check mode, whose
+    /// run is tied to the item it was started on.
+    /// </summary>
+    void OpenLocal(string path, string why)
+    {
+        if (_closed) return;
+        if (_launch is { IsCheckMode: true })
+        {
+            AppLog.Info($"open: {why}, ignored in a check mode");
+            return;
+        }
+        AppLog.Info($"open: {why}");
+        Replace(new LaunchArgs(path, Log: false, OverlayCheck: false), resolvePlaylist: true);
+    }
+
+    /// <summary>Ctrl+O: Windows' file picker, at any time (playback keeps going while it is open).</summary>
+    void OnOpenKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        e.Handled = true;
+        OpenPicker("ctrl+o");
+    }
+
+    /// <summary>
+    /// Windows' file picker (UI thread), owned by the window as an unpackaged app's must be: the video types and the playlists,
+    /// plus every file. Playback keeps going while it is open; a pick replaces the item, Cancel changes nothing.
+    /// </summary>
+    async void OpenPicker(string why)
+    {
+        if (_closed) return;
+        if (_pickerOpen)
+        {
+            AppLog.Info($"picker ({why}): already open");
+            return;
+        }
+        _pickerOpen = true;
+        try
+        {
+            var picker = new FileOpenPicker
+            {
+                SuggestedStartLocation = PickerLocationId.VideosLibrary,
+                ViewMode = PickerViewMode.List,
+            };
+            foreach (var type in RegistrationEntries.VideoTypes.Concat(RegistrationEntries.FileTypes))
+                picker.FileTypeFilter.Add(type);
+            picker.FileTypeFilter.Add("*");
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, _hwnd);
+            AppLog.Info($"picker: open ({why})");
+            var file = await picker.PickSingleFileAsync();
+            if (_closed) return;
+            if (file is null)
+            {
+                AppLog.Info("picker: cancelled");
+                return;
+            }
+            if (string.IsNullOrEmpty(file.Path))
+            {
+                // A virtual item (a phone, a cloud placeholder without a path): nothing Marquee can read.
+                AppLog.Info("picker: the picked item has no file path");
+                _screen.ShowNotice(Notices.CantOpenThatFile);
+                return;
+            }
+            OpenLocal(file.Path, $"picked ({why})");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"picker ({why}) failed: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            _pickerOpen = false;
+        }
+    }
+
+    /// <summary>
+    /// A drag comes over the window: whether it holds a file Marquee opens is worked out once, here (the items are read
+    /// asynchronously, under a deferral), and every <see cref="OnDragOver"/> answers from it. Only such a drag gets the copy
+    /// cursor. One without (files of other types, folders) gets no cursor, so its drop never arrives: the notice line says
+    /// "Marquee can't open that file" as it comes over instead, and nothing else changes. A drag of something other than
+    /// files (text, a link) is left alone. No overlay is drawn over the picture.
+    /// </summary>
+    async void OnDragEnter(object sender, DragEventArgs e)
+    {
+        // The answer is replaced only once worked out (DragEnter can come again as the pointer crosses the window's own
+        // elements; clearing it first would drop the copy cursor meanwhile). A stale "yes" can't open the wrong thing: the
+        // drop reads the items again.
+        var deferral = e.GetDeferral();
+        try
+        {
+            bool files = e.DataView.Contains(StandardDataFormats.StorageItems);
+            _dragAccepted = files && await FirstOpenableAsync(e.DataView) is not null;
+            AnswerDrag(e);
+            if (files && !_dragAccepted && !_closed)
+            {
+                AppLog.Info("drag: no file Marquee opens; notice shown");
+                _screen.ShowNotice(Notices.CantOpenThatFile);
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"drag: reading the items failed: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    void OnDragOver(object sender, DragEventArgs e) => AnswerDrag(e);
+
+    /// <summary>Copy for an acceptable drag, else none; the cursor's glyph only (no caption, no drop overlay).</summary>
+    void AnswerDrag(DragEventArgs e)
+    {
+        bool accept = _dragAccepted && !_closed;
+        e.AcceptedOperation = accept ? DataPackageOperation.Copy : DataPackageOperation.None;
+        if (e.DragUIOverride is { } ui) ui.IsCaptionVisible = false;
+    }
+
+    /// <summary>
+    /// A drop (only an acceptable drag gets here): the first file with a video or playlist extension, in the order given,
+    /// opens; the rest are ignored. The items are read under the drop's deferral, which completes before the open starts.
+    /// </summary>
+    async void OnDrop(object sender, DragEventArgs e)
+    {
+        _dragAccepted = false;
+        try
+        {
+            string? path;
+            var deferral = e.GetDeferral();
+            try
+            {
+                path = await FirstOpenableAsync(e.DataView);
+                e.AcceptedOperation = path is null ? DataPackageOperation.None : DataPackageOperation.Copy;
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+            if (_closed) return;
+            if (path is null)
+            {
+                AppLog.Info("drop: no file Marquee opens; notice shown");
+                _screen.ShowNotice(Notices.CantOpenThatFile);
+                return;
+            }
+            OpenLocal(path, "dropped");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"drop failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// The path of the first file in <paramref name="view"/>'s storage items whose extension Marquee opens, in the order
+    /// given; null when there is none (folders and items without a file path are skipped).
+    /// </summary>
+    static async Task<string?> FirstOpenableAsync(DataPackageView view)
+    {
+        if (!view.Contains(StandardDataFormats.StorageItems)) return null;
+        var items = await view.GetStorageItemsAsync();
+        foreach (var item in items)
+        {
+            if (!item.IsOfType(StorageItemTypes.File) || string.IsNullOrEmpty(item.Path)) continue;
+            if (OpenableTypes.Contains(Path.GetExtension(item.Path))) return item.Path;
+        }
+        return null;
+    }
+
     const int SW_RESTORE = 9;
 
     [DllImport("user32.dll")]
@@ -494,6 +791,11 @@ public sealed partial class MainWindow : Window
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
 
     /// <summary>The title bar and taskbar icon, from the copy next to the exe (the exe's own icon is set at build time).</summary>
     void SetWindowIcon()
@@ -533,8 +835,8 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// Space: Retry while the error card shows (also when the open failed, so nothing is playing; nothing while a Retry is
-    /// reconnecting); Watch again while the Finished card shows; otherwise pause/play (<see cref="TogglePlay"/>). It works
-    /// with the panel open and leaves the panel alone.
+    /// reconnecting); the Finished card's primary while it shows (<see cref="FinishedPlay"/>: Play next when offered, else
+    /// Watch again); otherwise pause/play (<see cref="TogglePlay"/>). It works with the panel open and leaves the panel alone.
     /// </summary>
     void OnPlayPause(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
@@ -547,7 +849,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (!PlaybackReady) return;
-        if (_screen.State.Card == Card.Finished) WatchAgain("space");
+        if (_screen.State.Card == Card.Finished) FinishedPlay("space");
         else TogglePlay("space");
     }
 
@@ -607,13 +909,15 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Windows' media keys and media overlay (UI thread; the player's own action is suppressed). Nothing on the error card
-    /// (its Retry is a button) or before the media has opened.
+    /// Windows' media keys and media flyout (<see cref="MediaControls"/>, UI thread). The controls report the play intent
+    /// (Playing while a Play is held behind a start waiting on the network), so the play/pause key sends Pause there; Play
+    /// and Pause are each idempotent and never re-issue a Play (Media Foundation applies the last Play or Pause when a held
+    /// start lands). Nothing on the error card (its Retry is a button) or before the media has opened.
     /// <list type="bullet">
-    /// <item>Pause: <see cref="RequestPause"/>.</item>
-    /// <item>Play on the Finished card: Watch again. Play while the player runs: nothing (it plays already).</item>
-    /// <item>Play otherwise: the toggle (<see cref="TogglePlay"/>). Windows sends Play for the play/pause key whenever the
-    /// player reports Paused, also while it holds a Play, so there the key pauses, as Space does.</item>
+    /// <item>Pause: <see cref="RequestPause"/>, unless the paused card shows already (or the Finished card: nothing plays).</item>
+    /// <item>Play on the Finished card: its primary (<see cref="FinishedPlay"/>: Play next when offered, else Watch again).</item>
+    /// <item>Play while the paused card shows: <see cref="RequestPlay"/>. Otherwise it plays already (or a Play is held):
+    /// nothing.</item>
     /// </list>
     /// </summary>
     void OnMediaKey(bool play)
@@ -625,18 +929,57 @@ public sealed partial class MainWindow : Window
         {
             if (!play)
             {
+                if (card is Card.Paused or Card.Finished)
+                {
+                    AppLog.Info($"media key pause: nothing to do (the {card} card shows)");
+                    return;
+                }
                 AppLog.Info("media key -> pause");
                 RequestPause();
             }
-            else if (card == Card.Finished) WatchAgain("media key");
-            else if (_player.PlaybackSession.PlaybackState is not
-                     (MediaPlaybackState.Playing or MediaPlaybackState.Buffering or MediaPlaybackState.Opening))
-                TogglePlay("media key play");
+            else if (card == Card.Finished) FinishedPlay("media key");
+            else if (card == Card.Paused)
+            {
+                AppLog.Info("media key -> play");
+                RequestPlay();
+            }
+            else AppLog.Info("media key play: nothing to do (playing, or a Play is held)");
         }
         catch (Exception ex)
         {
             AppLog.Warn($"media key: pause/play failed: {ex.Message}");
         }
+    }
+
+    /// <summary>A screen change (any thread, often): one refresh of the media controls queued to the UI thread.</summary>
+    void QueueMediaRefresh()
+    {
+        if (_closed || Interlocked.Exchange(ref _mediaRefreshQueued, 1) == 1) return;
+        if (!_ui.TryEnqueue(RefreshMediaControls)) Interlocked.Exchange(ref _mediaRefreshQueued, 0);
+    }
+
+    /// <summary>
+    /// The media controls follow the screen (UI thread): the status and buttons from the intent-aware card
+    /// (<see cref="MediaControlsModel.From"/>; Next while the Finished card offers Play next), the title (the cards'
+    /// title, else "Marquee") and the timeline. <see cref="MediaControls"/> drops repeats.
+    /// </summary>
+    void RefreshMediaControls()
+    {
+        Interlocked.Exchange(ref _mediaRefreshQueued, 0);
+        if (_closed || _media is null) return;
+        var state = _screen.State;
+        _media.Update(MediaControlsModel.From(
+            hasItem: _launch?.Source is not null, state.Card, paused: state.Card == Card.Paused, nextAvailable: _next is not null));
+        var display = MediaControlsModel.Display(_title);
+        _media.SetTitle(display.Title, display.Subtitle);
+        UpdateMediaTimeline(); // a pause freezes the position: the flyout gets where it stopped
+    }
+
+    /// <summary>The flyout's timeline from the bar's times (UI thread): on the bar's tick, after seeks and on screen changes.</summary>
+    void UpdateMediaTimeline()
+    {
+        if (_closed || _media is null || ShownTimes() is not { } times) return;
+        _media.SetTimeline(times.Position, times.Duration);
     }
 
     /// <summary>
@@ -712,7 +1055,7 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// Enter: picks in the open panel; else Retry while the error card shows (nothing while a Retry is reconnecting); else
-    /// Watch again while the Finished card shows; else it is left alone.
+    /// the Finished card's primary while it shows (<see cref="FinishedPlay"/>); else it is left alone.
     /// </summary>
     void OnEnterKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
     {
@@ -731,7 +1074,75 @@ public sealed partial class MainWindow : Window
         else if (PlaybackReady && _screen.State.Card == Card.Finished)
         {
             e.Handled = true;
-            WatchAgain("enter");
+            FinishedPlay("enter");
+        }
+    }
+
+    /// <summary>
+    /// The Finished card's primary for a key (Enter, Space, the media key's Play): Play next while the card offers it (design
+    /// M6 "Up next": Play next is the focused button), else Watch again as before. UI thread.
+    /// </summary>
+    void FinishedPlay(string why)
+    {
+        if (_next is not null) PlayNext(why);
+        else WatchAgain(why);
+    }
+
+    /// <summary>
+    /// Play next (the Finished card's button, or its keys): the next episode opens through the replace path, as a drop does;
+    /// its resume applies normally (the finished item's entry was cleared by its real end). Only while the card shows it.
+    /// </summary>
+    void PlayNext(string why)
+    {
+        if (_closed || _screen.State.Card != Card.Finished || _next is not { } next) return;
+        AppLog.Info($"play next ({why}): S{next.Season} · E{next.Episode}");
+        OpenLocal(next.Path, "play next");
+    }
+
+    /// <summary>The Finished card's "Up next" line for the offered next episode (with its name once Cinemeta knows it), or null.</summary>
+    string? UpNextLine() =>
+        _next is { } next ? CardModel.UpNextLine(next.Season, next.Episode, _match?.EpisodeName(next.Season, next.Episode)) : null;
+
+    /// <summary>
+    /// The next episode of <paramref name="source"/> (a local file) in its folder, looked for on a worker
+    /// (<see cref="NextEpisode.FindOnDisk"/>; its season and episode from the found file's name). The answer is kept only
+    /// while this is still the item's latest scan (a replacement, or a Retry's new first open, supersedes it), and only while
+    /// the Finished card isn't showing yet: one found after the end is not offered (the design). Never throws: a failure only
+    /// means no Play next.
+    /// </summary>
+    async void FindNextEpisode(string source)
+    {
+        var scan = new object();
+        _nextScan = scan;
+        NextUp? found = null;
+        try
+        {
+            found = await Task.Run(() =>
+            {
+                // A full path: a bare file name from the command line has no folder to list.
+                var path = NextEpisode.FindOnDisk(Path.GetFullPath(source), msg => AppLog.Warn($"next episode: {msg}"));
+                if (path is null) return null;
+                var parsed = ReleaseName.Parse(Path.GetFileName(path));
+                return parsed is { Season: int season, Episodes.Count: > 0 } ? new NextUp(path, season, parsed.Episodes[0]) : null;
+            });
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"next episode: not looked for: {ex.GetType().Name}: {ex.Message}");
+        }
+        if (_closed || !ReferenceEquals(_nextScan, scan)) return;
+        // The design: an answer not ready by the end isn't offered. A Finished card already showing keeps no Play next.
+        if (found is not null && _screen.State.Card == Card.Finished)
+        {
+            AppLog.Info("next episode: found after the end; not offered");
+            return;
+        }
+        _next = found;
+        AppLog.Info(found is null ? "next episode: none in the folder" : $"next episode: S{found.Season} · E{found.Episode} in the folder");
+        if (found is not null)
+        {
+            _view.Refresh();
+            RefreshMediaControls(); // Next is enabled while the Finished card offers it
         }
     }
 
@@ -892,6 +1303,7 @@ public sealed partial class MainWindow : Window
             bool showing = router.Text is not null;
             router.ClearCurrent();
             AppLog.Info($"subtitles: current cues cleared, the seek landed at {Fmt(actual)}{(showing ? " (a line was showing)" : "")}");
+            UpdateMediaTimeline(); // the flyout's position after a seek
         });
         // A queued target equal to the landed one (a retargeted seek that landed before OnRetargeted) is not set again.
         if (_skips.OnLanded(target) is { } next) SetQueuedSkip(next, $"the previous one landed at {Fmt(actual)}");
@@ -961,7 +1373,7 @@ public sealed partial class MainWindow : Window
     {
         e.Handled = true;
         if (!TrackKeysLive || _pipeline is not { } p) return;
-        var tracks = p.Source.Tracks.Audio;
+        var tracks = p.Tracks.Audio;
         if (tracks.Count == 0) return;
         if (!p.Source.Mss.CanSeek && tracks.Count > 1)
         {
@@ -1010,7 +1422,7 @@ public sealed partial class MainWindow : Window
     void SubtitleKey(string key, Func<IReadOnlyList<SubtitleTrack>, TrackSelection, SubtitleTrack?> choose)
     {
         if (!TrackKeysLive || _pipeline is not { Selection: var selection, Router: var router } p) return;
-        var tracks = p.Source.Tracks.Subtitles;
+        var tracks = p.Tracks.Subtitles;
         if (tracks.Count == 0)
         {
             _screen.ShowNotice(Notices.NoSubtitles);
@@ -1061,7 +1473,7 @@ public sealed partial class MainWindow : Window
     /// not while a skip or scrub seek is in flight, so a panel pick never overlaps one. They are refreshed when it lands.
     /// </summary>
     IReadOnlyList<PanelRow>? PanelRows() =>
-        _pipeline is { } p ? PanelModel.Rows(p.Source.Tracks, p.Selection, CanSwitchAudioNow) : null;
+        _pipeline is { } p ? PanelModel.Rows(p.Tracks, p.Selection, CanSwitchAudioNow) : null;
 
     void OpenPanel(string why)
     {
@@ -1263,13 +1675,26 @@ public sealed partial class MainWindow : Window
     {
         var launch = _launch!;
         int ticket = _tickets.Begin();
-        AppLog.Info($"opening (overlayCheck={launch.OverlayCheck} volumeCheck={launch.VolumeCheck})");
+        // The source, quoted so a path with spaces is masked whole (a query, ids, the profile folder, other folders). A file's
+        // path is made full first: a relative or forward-slash path would otherwise escape the log's path masking.
+        AppLog.Info($"opening \"{LoggedSource(launch.Source!)}\" (overlayCheck={launch.OverlayCheck} volumeCheck={launch.VolumeCheck})");
         _opening = true;
         try { await OpenAsync(launch, ticket, TimeSpan.Zero, carry: null); }
         finally
         {
             // A newer open (a replacement) owns the flag once it has taken over.
             if (_tickets.IsLatest(ticket)) _opening = false;
+        }
+    }
+
+    /// <summary>A source for the log: a file's full path (the masking matches full paths), a stream's address as given.</summary>
+    static string LoggedSource(string source)
+    {
+        if (!LocalSource.IsLocal(source)) return source;
+        try { return Path.GetFullPath(source); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return Path.GetFileName(source); // not a path that opens: its last part is enough to tell
         }
     }
 
@@ -1307,6 +1732,9 @@ public sealed partial class MainWindow : Window
             // Started once per item (a Retry reuses the task), never in a check mode.
             var localName = _localName ??= launch.IsCheckMode ? Task.FromResult<string?>(null) : StartLocalName(launch.Source!);
             bool firstOpen = !_itemStarted; // also a Retry after a failed first open: nothing has played yet
+            // M6: a local file's next episode, looked for in its folder alongside the open (never awaited by it). Streams
+            // never get Play next: Marquee can't know the next stream.
+            if (firstOpen && !launch.IsCheckMode && LocalSource.IsLocal(launch.Source!)) FindNextEpisode(launch.Source!);
 
             // Opening reads the container synchronously (a network source can block for a long time): keep it off the UI thread.
             // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see MediaPipeline.Open). There too,
@@ -1390,6 +1818,8 @@ public sealed partial class MainWindow : Window
             // A newer launch took over while this one was failing: its error card would cover the new item.
             if (Superseded(ticket)) return;
             _retryPoint.Capture(epoch, null, null, TimeSpan.Zero); // a Retry's start that never landed is kept
+            // A file that can't be opened stays so on a Retry: its card has Close only (set before the card is drawn).
+            if (ex is UnopenableFileException) _noRetry = true;
             ShowError(ErrorMessages.ForOpen(ex));
         }
     }
@@ -1411,6 +1841,11 @@ public sealed partial class MainWindow : Window
         if (_launch is not { Source: not null } launch)
         {
             AppLog.Info($"retry ({why}): nothing to retry, no media was given");
+            return;
+        }
+        if (_noRetry)
+        {
+            AppLog.Info($"retry ({why}): ignored, the file can't be opened");
             return;
         }
         int ticket = _tickets.Begin();
@@ -1517,6 +1952,9 @@ public sealed partial class MainWindow : Window
 
     /// <summary>A Retry's (or a resumed first open's) pipeline and where it starts, until its item has opened.</summary>
     sealed record PendingStart(MediaPipeline Pipeline, TimeSpan Start, bool Resume);
+
+    /// <summary>The next episode in the folder (design M6 "Up next"): its full path, season and first episode.</summary>
+    sealed record NextUp(string Path, int Season, int Episode);
 
     // ---- Resume (design M5 "Resume") ----
 
@@ -1630,6 +2068,32 @@ public sealed partial class MainWindow : Window
         }
         SeekTo(start, "resume");
         Resumed(start);
+    }
+
+    /// <summary>
+    /// An item's playback started (UI thread): when its chosen audio is E-AC-3 Atmos playing as PCM (Dolby's decoder is
+    /// missing), the notice says how to get the objects, once per install (design M6 "Hardening"). Never in a check mode.
+    /// Another notice on screen (a resume's "Resumed from") wins: the hint waits for a later item rather than replace it or
+    /// be replaced unseen. The flag is saved once shown; this process never shows it twice, even if the save failed.
+    /// </summary>
+    void ShowDolbyHintOnce()
+    {
+        if (_closed || _dolbyHintDone || _launch is not { IsCheckMode: false } || _env is not { } env) return;
+        if (!Notices.ShowsDolbyDecoderHint(_pipeline?.Selection.Audio, env.DolbyDecoderPresent, alreadyShown: false)) return;
+        if (_services.FirstRun.Load().DolbyHintShown)
+        {
+            _dolbyHintDone = true;
+            return;
+        }
+        if (_screen.State.Notice is not null)
+        {
+            AppLog.Info("dolby hint: another notice is showing, left for a later item");
+            return;
+        }
+        _dolbyHintDone = true;
+        _screen.ShowNotice(Notices.DolbyDecoderHint);
+        AppLog.Info("dolby hint: E-AC-3 Atmos plays as PCM (no Dolby decoder), hint shown");
+        if (!_services.FirstRun.SetDolbyHintShown()) AppLog.Warn("dolby hint: the shown flag was not saved (it may show again next launch)");
     }
 
     /// <summary>The resume seek is set (UI thread): the Home window starts, and the 3 s notice shows.</summary>
@@ -1747,8 +2211,10 @@ public sealed partial class MainWindow : Window
                 {
                     if (!IsCurrent(pipeline) || _title is not null) return;
                     _title = found.Info;
+                    _match = found.Match; // the series' episode names: the Finished card's "Up next" name
                     AppLog.Info($"title: on the cards{ScreenView.DescribeTitle(found.Info)}");
                     _view.Refresh(); // a paused or Finished card showing now is redrawn with it
+                    RefreshMediaControls(); // the flyout's title
                 });
             }
             catch (Exception ex)
@@ -1776,8 +2242,10 @@ public sealed partial class MainWindow : Window
         // Every handler first checks that its pipeline is still the window's: an event raised just before a Retry swapped
         // the pipeline must not reach the new one's status, skips or router.
         bool Current() => IsCurrent(pipeline);
+        // The Core's lines, split into normal and detailed (per sample request, repeated stalls) per pipeline.
+        var coreLines = new AppLog.CoreLines();
         pipeline.Subscribe(new SourceHandlers(
-            Log: msg => AppLog.Info($"core: {msg}"),
+            Log: coreLines.Log,
             SourceStateChanged: state =>
             {
                 if (!Current()) return;
@@ -1837,14 +2305,14 @@ public sealed partial class MainWindow : Window
             // The overlay check ties a DV dropout to exactly one overlay kind: real subtitles stay off for the whole run.
             // The overlay is never wired to the router, so a later Show (the panel) can't draw them either.
             pipeline.Router.Show(null);
-            AppLog.Info($"subtitles: text tracks={source.Tracks.Subtitles.Count} image tracks={source.Tracks.ImageSubtitleCount} " +
+            AppLog.Info($"subtitles: text tracks={pipeline.Tracks.Subtitles.Count} image tracks={pipeline.Tracks.ImageSubtitleCount} " +
                 $"off (overlay check; the pick would be {selection.Subtitle?.Label ?? "off"})");
         }
         else
         {
             pipeline.ShowSubtitlesWith(_subtitleOverlay.Show);
             pipeline.Router.Show(selection.Subtitle?.StreamIndex);
-            AppLog.Info($"subtitles: text tracks={source.Tracks.Subtitles.Count} image tracks={source.Tracks.ImageSubtitleCount} " +
+            AppLog.Info($"subtitles: text tracks={pipeline.Tracks.Subtitles.Count} image tracks={pipeline.Tracks.ImageSubtitleCount} " +
                 $"initial={selection.Subtitle?.Label ?? "off"} (audio {source.SelectedAudio?.Label ?? "none"})");
         }
     }
@@ -1852,26 +2320,57 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// The launch's auto-HDR rule for an item (UI thread): <see cref="HdrSession.PrepareFor"/> before its item is set; when
     /// it switched HDR on, or HDR content finds HDR already on, wait for the display (<paramref name="ticket"/>: a newer
-    /// launch ends the wait).
+    /// launch ends the wait). The display configuration calls and the switch run off the UI thread (<see cref="OnHdrWorker"/>),
+    /// so the window never freezes while Windows changes mode; the wait for the display stays here.
     /// </summary>
     async Task PrepareDisplayAsync(bool contentIsHdr, int ticket)
     {
         _contentIsHdr = contentIsHdr;
-        if (_display.TargetForWindow(_hwnd) is not { } t)
+        _hdrMonitor = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONEAREST);
+        // DisplayInformation is the UI thread's: read before the work goes to the worker.
+        var displayKind = CurrentColorKind();
+        int uiThread = Environment.CurrentManagedThreadId;
+        var wait = await OnHdrWorker(() =>
         {
-            AppLog.Warn($"hdr: no display target for the window, setting left alone (contentIsHdr={contentIsHdr})");
-            return;
-        }
-        _hdrTarget = t;
-        AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={_display.IsHdrEnabled(t)} " +
-            $"contentIsHdr={contentIsHdr} displayKind={CurrentColorKind()}");
-        var stableId = _display.StableId(t);
-        AppLog.Info($"hdr: stableId={stableId ?? "none"} resolvesBack={(stableId is null ? "n/a" : (_display.Resolve(stableId) == t).ToString())}");
-        var switched = _hdr.PrepareFor(t, contentIsHdr);
-        // Also when HDR is already on: a newer launch may have ended the previous item's wait before the display reported
-        // HDR (the switch was that item's, so PrepareFor now finds HDR on and returns false). In the steady state the wait
-        // returns at once, since the window's display already reports HDR.
-        if (switched || (contentIsHdr && _display.IsHdrEnabled(t))) await WaitForHdrAsync(ticket);
+            if (_display.TargetForWindow(_hwnd) is not { } t)
+            {
+                AppLog.Warn($"hdr: no display target for the window, setting left alone (contentIsHdr={contentIsHdr})");
+                return false;
+            }
+            _hdrTarget = t;
+            AppLog.Info($"hdr: target={t} supported={_display.IsHdrSupported(t)} enabled={_display.IsHdrEnabled(t)} " +
+                $"contentIsHdr={contentIsHdr} displayKind={displayKind} " +
+                $"(worker thread {Environment.CurrentManagedThreadId}, UI thread {uiThread})");
+            var stableId = _display.StableId(t);
+            AppLog.Info($"hdr: stableId={stableId ?? "none"} resolvesBack={(stableId is null ? "n/a" : (_display.Resolve(stableId) == t).ToString())}");
+            var switched = _hdr.PrepareFor(t, contentIsHdr);
+            // Also when HDR is already on: a newer launch may have ended the previous item's wait before the display
+            // reported HDR (the switch was that item's, so PrepareFor now finds HDR on and returns false). In the steady
+            // state the wait returns at once, since the window's display already reports HDR.
+            return switched || (contentIsHdr && _display.IsHdrEnabled(t));
+        });
+        if (wait && !_closed) await WaitForHdrAsync(ticket);
+    }
+
+    /// <summary>
+    /// Runs auto-HDR work on the thread pool, after all the HDR work queued before it (UI thread only). One at a time and in
+    /// order, so a window move's <see cref="HdrSession.MoveTo"/> never overtakes an item's <see cref="HdrSession.PrepareFor"/>.
+    /// The teardown's <see cref="HdrSession.Dispose"/> is not queued here: the session's own lock makes it wait for a switch
+    /// in flight and restore it, and work queued after it finds the session disposed and does nothing. Never throws.
+    /// </summary>
+    Task<bool> OnHdrWorker(Func<bool> work)
+    {
+        var next = _hdrWork.ContinueWith(_ =>
+        {
+            try { return work(); }
+            catch (Exception ex)
+            {
+                AppLog.Error($"hdr: display work failed: {ex}");
+                return false;
+            }
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        _hdrWork = next;
+        return next;
     }
 
     /// <summary>
@@ -1919,28 +2418,24 @@ public sealed partial class MainWindow : Window
         // Another monitor (resolution or scale): the one case where the video surface is resized. A no-op on the same one.
         if (!_closed && (e.DidPositionChange || e.DidSizeChange)) SizeVideoToMonitor();
         if (_closed || !(e.DidPositionChange || e.DidSizeChange) || _contentIsHdr is not { } contentIsHdr) return;
-        if (_display.TargetForWindow(_hwnd) is not { } t || t == _hdrTarget) return;
-        _hdrTarget = t;
-        _hdr.MoveTo(t, contentIsHdr);
+        // Every move and resize lands here: the display configuration is queried only when the monitor changed.
+        var monitor = MonitorFromWindow(_hwnd, MONITOR_DEFAULTTONEAREST);
+        if (monitor == _hdrMonitor) return;
+        _hdrMonitor = monitor;
+        _ = OnHdrWorker(() =>
+        {
+            if (_display.TargetForWindow(_hwnd) is not { } t || t == _hdrTarget) return false;
+            _hdrTarget = t;
+            _hdr.MoveTo(t, contentIsHdr);
+            return true;
+        });
     }
 
     static string Describe(StreamInfo? s) => s is null ? "none" : s.CodecName;
 
     void HookPlayer()
     {
-        // Windows' media keys and media overlay: handled here (the player takes no action of its own), through the same
-        // intent paths as Space and a click, so a held Play or a pause is never missed by the screen.
-        var commands = _player.CommandManager;
-        commands.PlayReceived += (_, e) =>
-        {
-            e.Handled = true;
-            _ui.TryEnqueue(() => OnMediaKey(play: true));
-        };
-        commands.PauseReceived += (_, e) =>
-        {
-            e.Handled = true;
-            _ui.TryEnqueue(() => OnMediaKey(play: false));
-        };
+        // Windows' media keys and media flyout are MediaControls' (the player's command manager is off): see the constructor.
         // Don't read BufferingProgress/DownloadProgress: they can throw E_NOINTERFACE.
         _player.MediaOpened += (s, _) =>
         {
@@ -1948,6 +2443,12 @@ public sealed partial class MainWindow : Window
             AppLog.Info($"MediaOpened natural={ps.NaturalVideoWidth}x{ps.NaturalVideoHeight} duration={ps.NaturalDuration} canSeek={ps.CanSeek}");
             var pipeline = _pipeline;
             pipeline?.PresentSubtitleTracks();
+            // The media controls with the opened item: its status and, now that the duration is known, its timeline.
+            if (pipeline is not null)
+                _ui.TryEnqueue(() =>
+                {
+                    if (IsCurrent(pipeline)) RefreshMediaControls();
+                });
             // The item's first opening: a late identity's 30 s count from here. The tracker records it before the late-identity
             // worker (which awaits _firstOpened) can run, or its answer would come before the opening and be lost. Not while a
             // replacement has no pipeline yet: that opening was the replaced item's.
@@ -2048,6 +2549,7 @@ public sealed partial class MainWindow : Window
                     AppLog.Info("panel: playback has started, audio picks are taken from now on");
                     ApplyPendingAudio();
                     RefreshPanel();
+                    ShowDolbyHintOnce();
                 });
             }
         };
@@ -2071,6 +2573,8 @@ public sealed partial class MainWindow : Window
         // Where playback is, read while the window still answers (the close save below runs once it no longer does).
         if (_resume is not null && ShownTimes() is { } times) _closeTimes = Tuple.Create(times.Position, times.Duration);
         _closed = true;
+        // From here a redirected launch is kept for a new Marquee, never posted to this closing window.
+        SingleInstance.BeginClosing();
         AppLog.Info("window closed");
         // Restore first, so a teardown that hangs or throws can't leave HDR on. Runs even when playback never started;
         // Dispose also blocks any later switch. Each step is guarded so one failure can't skip the rest.
@@ -2101,6 +2605,14 @@ public sealed partial class MainWindow : Window
         });
         Teardown("status overlay close", _statusOverlay.Close);
         Teardown("subtitles close", _subtitleOverlay.Close);
+        // The flyout clears and the media keys stop reaching Marquee; before the screen goes (its Changed refreshes them).
+        Teardown("media controls dispose", () =>
+        {
+            if (_media is null) return;
+            _screen.Changed -= QueueMediaRefresh;
+            _view.TimelineTick -= UpdateMediaTimeline;
+            _media.Dispose();
+        });
         // Before the player goes: the view's time tick reads the playback session.
         Teardown("screen close", () =>
         {
@@ -2113,6 +2625,8 @@ public sealed partial class MainWindow : Window
         Teardown("player unbind", () => Player.SetMediaPlayer(null));
         Teardown("player dispose", _player.Dispose);
         Teardown("source dispose", () => _pipeline?.Dispose());
+        // Last: the instance key goes, then a launch that arrived while closing opens in a new Marquee.
+        Teardown("single instance release", SingleInstance.FinishClosing);
     }
 
     static void Teardown(string what, Action step)

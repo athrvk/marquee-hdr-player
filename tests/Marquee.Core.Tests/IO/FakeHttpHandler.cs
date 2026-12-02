@@ -55,6 +55,12 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
     public long? MaxResponseBytes { get; init; }
 
     /// <summary>
+    /// Every 206 says <c>Content-Range: bytes a-b/*</c> (the total unknown) while still sending the part's
+    /// Content-Length, as some streaming servers do.
+    /// </summary>
+    public bool UnknownTotal { get; init; }
+
+    /// <summary>
     /// When a body first reaches this offset, the server stops responding until the test calls <see cref="Release"/>,
     /// like a suspended process: the body in flight and every new request's headers hang until then (or until the
     /// client cancels). Held by a signal, never by a clock, so how long it lasts is up to the test, not the machine.
@@ -146,6 +152,14 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
         }
 
         bool partial = !step.IgnoresRange;
+        if (partial && start >= _data.Length)
+        {
+            // A range that starts at or past the end: 416 with the total, as a real server answers.
+            var unsatisfiable = new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable) { Content = new ByteArrayContent([]) };
+            unsatisfiable.Content.Headers.ContentRange = new ContentRangeHeaderValue(_data.Length);
+            return unsatisfiable;
+        }
+
         long from = partial ? start : 0;
         long remaining = _data.Length - from;
         if (partial && MaxResponseBytes is { } cap)
@@ -173,7 +187,7 @@ public sealed class FakeHttpHandler(byte[] data, params FakeStep[] script) : Htt
         var response = new HttpResponseMessage(partial ? HttpStatusCode.PartialContent : HttpStatusCode.OK) { Content = content };
         if (partial)
         {
-            content.Headers.ContentRange = step.OmitLength
+            content.Headers.ContentRange = step.OmitLength || UnknownTotal
                 ? new ContentRangeHeaderValue(from, from + remaining - 1)
                 : new ContentRangeHeaderValue(from, from + remaining - 1, _data.Length);
         }

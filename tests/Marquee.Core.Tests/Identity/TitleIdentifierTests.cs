@@ -63,6 +63,8 @@ public class TitleIdentifierTests
 
         Assert.True(result?.FromCinemeta);
         Assert.Equal("The Pass", result?.Info.EpisodeTitle);
+        // The match comes along: its episode names give the Finished card's "Up next" name.
+        Assert.Equal("The Camp", result?.Match?.EpisodeName(1, 2));
     }
 
     [Fact]
@@ -74,6 +76,7 @@ public class TitleIdentifierTests
         var result = await TitleIdentifier.ResolveAsync(FileName, kit.Client, CancellationToken.None);
 
         Assert.False(result?.FromCinemeta);
+        Assert.Null(result?.Match);
         Assert.Equal(new TitleInfo("Northbound", null, 1, [3], null, null), result?.Info, new TitleInfoComparer());
     }
 

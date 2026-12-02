@@ -495,6 +495,13 @@ public sealed class MarqueeSource : IDisposable
     internal int QueuedSamples(int streamIndex) =>
         _pump.QueuedCount(streamIndex != Video?.Index && streamIndex == Audio?.Index ? _audioLaneKey : streamIndex);
 
+    /// <summary>
+    /// Test hook: takes the next sample the pump queued for a played stream (keyed as <see cref="QueuedSamples"/>), or
+    /// null at its end. Only for a source nobody plays: Media Foundation's requests take the same samples.
+    /// </summary>
+    internal Task<PumpSample?> TakeQueuedAsync(int streamIndex) =>
+        _pump.ReadAsync(streamIndex != Video?.Index && streamIndex == Audio?.Index ? _audioLaneKey : streamIndex);
+
     /// <summary>Samples handed to Media Foundation so far (diagnostics and tests).</summary>
     internal int VideoSamplesServed => Volatile.Read(ref _videoSamplesServed);
 
@@ -822,7 +829,10 @@ public sealed class MarqueeSource : IDisposable
         }
     }
 
-    /// <summary>A track's pump stream: compressed packets as they are, or PCM frames from its decoder (trimmed at a seek's start).</summary>
+    /// <summary>
+    /// A track's pump stream: compressed packets as they are, or PCM frames from its decoder (trimmed at a seek's start,
+    /// and drained at the end of the media).
+    /// </summary>
     private PumpStream AudioLane(AudioOption option, out DtsPolicy dts)
     {
         var policy = dts = new DtsPolicy(RaiseLog); // per track: whether a stream has decode times is decided on its first packet
@@ -834,6 +844,8 @@ public sealed class MarqueeSource : IDisposable
         return new PumpStream(option.Stream.Index, AudioQueueCapacity, convert)
         {
             TrimStart = pcm is null ? null : (s, start) => TrimPcm(s, start, channels, rate),
+            // The frames the decoder holds at the end of the media; the seek callback's Flush lets the next end drain again.
+            Drain = pcm is null ? null : () => pcm.Drain().Select(f => new PumpSample(f.Samples, f.Timestamp, null, f.Duration, true)),
         };
     }
 

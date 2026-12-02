@@ -23,6 +23,24 @@ public class NoticesTests
         Assert.Equal("Subtitles · English", Notices.Subtitles(new SubtitleTrack(2, "en", "English", false, false, true)));
 
     [Fact]
+    public void Dolby_decoder_hint_text() =>
+        Assert.Equal("Install Dolby's decoder for Atmos objects", Notices.DolbyDecoderHint);
+
+    [Theory]
+    [InlineData("eac3", true, false, false, true)]   // E-AC-3 Atmos as PCM, not shown yet: the hint
+    [InlineData("eac3", true, true, false, false)]   // the decoder is there: objects play
+    [InlineData("eac3", true, false, true, false)]   // shown before on this install
+    [InlineData("eac3", false, false, false, false)] // plain E-AC-3: no objects to miss
+    [InlineData("truehd", true, false, false, false)] // TrueHD Atmos: not the E-AC-3 decoder's
+    public void Dolby_decoder_hint_applies_only_to_eac3_atmos_as_pcm(string codec, bool atmos, bool decoder, bool shown, bool hint) =>
+        Assert.Equal(hint, Notices.ShowsDolbyDecoderHint(
+            new AudioTrack(1, "en", "English", codec, 6, atmos, false, false, true, 0), decoder, shown));
+
+    [Fact]
+    public void Dolby_decoder_hint_needs_an_audio_track() =>
+        Assert.False(Notices.ShowsDolbyDecoderHint(null, dolbyDecoderPresent: false, alreadyShown: false));
+
+    [Fact]
     public void Constants()
     {
         Assert.Equal("No subtitles", Notices.NoSubtitles);

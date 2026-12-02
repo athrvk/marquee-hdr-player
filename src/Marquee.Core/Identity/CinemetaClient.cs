@@ -118,21 +118,28 @@ public sealed partial class CinemetaClient(
 
         var synopsis = Str(meta, "description");
         string? episodeTitle = null;
+        Dictionary<string, string>? episodeNames = null;
         if (release.IsSeries && meta.TryGetProperty("videos", out var videos) && videos.ValueKind == JsonValueKind.Array)
         {
             var ep = release.Episodes.FirstOrDefault();
+            var found = false;
             foreach (var v in videos.EnumerateArray())
             {
-                if (v.ValueKind != JsonValueKind.Object || Num(v, "season") != release.Season || Num(v, "episode") != ep) continue;
+                if (v.ValueKind != JsonValueKind.Object) continue;
+                var vs = Num(v, "season");
+                var ve = Num(v, "episode");
+                if (vs is null || ve is null) continue;
+                if (Str(v, "name") is { } vn) (episodeNames ??= [])[$"S{vs}E{ve}"] = vn;
+                if (found || vs != release.Season || ve != ep) continue;
+                found = true;
                 episodeTitle = Str(v, "name");
                 synopsis = Str(v, "overview") ?? synopsis;
-                break;
             }
         }
 
         return new CinemetaMatch(
             Str(meta, "id") ?? id, Str(meta, "type") ?? type, Str(meta, "name") ?? release.Title,
-            YearOf(Str(meta, "releaseInfo")), episodeTitle, synopsis);
+            YearOf(Str(meta, "releaseInfo")), episodeTitle, synopsis, episodeNames);
     }
 
     private async Task<string> GetAsync(string url, CancellationToken ct)

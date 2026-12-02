@@ -1,7 +1,7 @@
 # Marquee
 
 A clean, minimal **Dolby Vision, Dolby Atmos and HDR player** for Windows. It's built on WinUI 3 and Windows Media Foundation.
-Today you use it as the external player for [Stremio](https://www.stremio.com/); opening local files comes later. Marquee reads the stream itself,
+You use it as the external player for [Stremio](https://www.stremio.com/), or to open the video files you already have. Marquee reads the stream itself,
 uses FFmpeg (LGPL) only to demux and to decode audio Windows can't, and hands the video and Dolby audio straight to Windows, so the
 monitor switches to Dolby Vision and Atmos keeps its objects. It never freezes when the stream stalls.
 
@@ -17,12 +17,14 @@ monitor switches to Dolby Vision and Atmos keeps its objects. It never freezes w
   when playback really runs dry, and after 90 s of failure you get an error card with Retry.
 - **Picks tracks for you.** The audio in your Windows language, the best format (Atmos with objects first), and subtitles only when
   the audio isn't in your language. One key switches when it guesses wrong.
-- **Text subtitles:** SubRip, ASS/SSA (as plain text), WebVTT and MP4 timed text.
+- **Text subtitles:** SubRip, ASS/SSA (as plain text), WebVTT and MP4 timed text, from inside the video or from a file next to it.
+- **Local files.** Double-click a video in Explorer, drop it on the window, or press `Ctrl+O`. Subtitle files next to it join the
+  track list, and at the end of an episode the Finished card offers **Play next**.
 - **Knows what it's playing.** The pause and finished cards show the title, episode and synopsis, looked up from the stream's file
   name on Cinemeta (Stremio's metadata service). If the lookup fails you get the cleaned file name, and playback never waits for it.
 - **Resumes where you left off,** per file. Past 2 minutes and before the end, it picks up silently and says so for a moment;
   Home starts over.
-- **One window.** Pick another episode in Stremio and it replaces the one playing, in the same window.
+- **One window.** Pick another episode in Stremio, or open another file, and it replaces the one playing, in the same window.
 - **A minimal screen.** It opens full screen, with nothing but the picture while playing. Move the mouse for a thin bar. Pause for a small card. Finished and
   error cards have one clear way forward.
 
@@ -55,6 +57,35 @@ Download from the project's [GitHub Releases](https://github.com/athrvk/marquee-
 - **Smart App Control**, if it is on (enforcement mode), blocks unsigned apps and has no way to allow a single one. Your options are
   to turn Smart App Control off in Windows Security or to wait for a signed release.
 
+## Opening local files
+
+Marquee plays `.mkv .mp4 .m4v .mov .webm .ts .m2ts .avi`. It registers itself for them for your user only, so there are five ways in:
+
+- **Explorer:** right-click a video, **Open with**, **Marquee video**. Windows doesn't let an app make itself the default, so if you want
+  double-click, choose Marquee for that file type in **Settings, Apps, Default apps** (Marquee never asks).
+- **Drop** a video (or an `.m3u`) on the window. Only the first suitable file is opened. If you drag something Marquee can't open, the
+  window says "Marquee can't open that file".
+- **Open file**, the link on the ready screen.
+- **`Ctrl+O`**, the same file picker at any time. Playback keeps going while it is open, and Cancel changes nothing.
+- The command line, as below.
+
+Each way replaces what is playing, as a Stremio hand-off does. A file that is missing or can't be read shows "Marquee can't open this
+file", with just Close. An `.m3u` plays its first playable entry, a URL or a local file.
+
+**Subtitle files.** In the video's folder, a file named like the video and ending in `.srt`, `.ass`, `.ssa` or `.vtt` joins the
+subtitle list, labelled with " · file" (for `Northbound.S01E03.mkv`: `Northbound.S01E03.srt`, `Northbound.S01E03.en.srt`,
+`Northbound.S01E03.English.SDH.srt`). Tags between the name and the extension set the label: a language (`en`, `eng`, `English`),
+`forced`, and `sdh` or `cc` for hearing impaired (`hi` too, after a language tag: `.en.hi.srt`). Up to 20 files, 5 MB each.
+
+Marquee picks one the way it does for subtitles inside the video: with audio in your language, none turn on (a forced track
+excepted); with foreign audio, a track in your language turns on. **A file with no language tag counts as your language**, so a foreign
+film with a plain `Film.srt` next to it shows subtitles, and an English show with `Show.en.srt` doesn't. When an embedded track and a file
+tie, the embedded one wins. `S` cycles through file tracks too. Picture subtitles (PGS, VobSub) are still not supported.
+
+**Play next.** When an episode ends and the next one sits in the same folder, the Finished card says "Up next: S1 · E5" (with its name when
+Marquee knows it) and offers **Play next**, **Watch again** and **Close**. It is never automatic. Marquee offers it only when the file is
+clearly the same show's next episode. Stremio streams don't get it, since choosing the next stream stays in Stremio.
+
 ## First run and Stremio setup
 
 Start Marquee once. With nothing to play it shows a ready screen and a **setup card**. Marquee registers itself for `.m3u` and
@@ -82,7 +113,7 @@ For a beginner-friendly walkthrough, with the Store add-ons and an FAQ, see the
 
 ## Using it from a command line
 
-Marquee plays a local file, an http(s) URL, or an `.m3u` / `.m3u8` playlist (it plays the playlist's first http(s) entry):
+Marquee plays a local file, an http(s) URL, or an `.m3u` / `.m3u8` playlist (it plays the playlist's first playable entry):
 
 ```powershell
 Marquee.exe <file | http(s) URL | .m3u> [--log]
@@ -93,8 +124,15 @@ Everything after `--` is the source, so a URL is never mistaken for a flag. Only
 source to the running one, which replaces what's playing. `--register` and `--unregister` write or remove Marquee's per-user
 registry entries and exit (the installer runs them).
 
-`--log` writes a log to `%LOCALAPPDATA%\Marquee\logs\`. Other flags are for development checks: `--overlay-check`, `--seek-test` and
-`--volume-check`.
+Other flags are for development checks: `--overlay-check`, `--seek-test` and `--volume-check`.
+
+## Logs
+
+Marquee always writes a log, so a Stremio launch that goes wrong leaves something to look at. It's in `%LOCALAPPDATA%\Marquee\logs\`
+(`marquee_<date>_<time>_<pid>.log`): one file per session, the newest 10 kept, 10 MB at most each. Lines are masked as they're written:
+stream ids and query strings are cut out of URLs, your user folder shows as `~`, and other folders are hidden. **File names and titles
+stay**, so **read a log before you attach it to a public issue**. `--log` adds detail (per subtitle line, per sample, repeated stall
+lines) for when a developer asks.
 
 ## Keys
 
@@ -110,7 +148,10 @@ registry entries and exit (the installer runs them).
 | C | Subtitles on / off |
 | M | Mute |
 | ↑ / ↓ | Volume (or move in the panel) |
-| Enter | Pick in the panel; Retry or Watch again on those cards |
+| Enter | Pick in the panel; Retry on the error card; Play next (when offered) or Watch again on the Finished card |
+| Ctrl+O | Open a file |
+| Home | Undo a resume (start over) |
+| Media keys | Play / pause, and Next for Play next. The Windows media flyout shows the title |
 
 Click or drag on the bottom bar's line to seek. Click the remaining time to see the total.
 
@@ -129,10 +170,11 @@ self-contained, and the LGPL FFmpeg 8 DLLs are copied next to it.
 
 ## Status
 
-Milestones 1 to 5 are built: the engine, resilience and seeking, tracks and subtitles, the screen states, and launch, identity and
-release (registration, the first-run card, single instance, titles, resume, and the GitHub Actions release build). The first
+Milestones 1 to 6 are built: the engine, resilience and seeking, tracks and subtitles, the screen states, launch, identity and
+release (registration, the first-run card, single instance, titles, resume, and the GitHub Actions release build), and local files
+(Open with and drop, subtitle files, Play next, always-on logs and Windows media keys). The first
 public release, [v0.5.0](https://github.com/athrvk/marquee-hdr-player/releases/tag/v0.5.0), is out. Still to come is on the
-[open items](docs/open-items.md) list; the big ones are opening local files and code signing.
+[open items](docs/open-items.md) list; the big ones are picture subtitles and code signing.
 
 ## Documentation
 

@@ -5,7 +5,24 @@ public static class HevcBitstream
 {
     private static readonly byte[] StartCode = [0, 0, 0, 1];
 
-    /// <summary>Parses an HEVCDecoderConfigurationRecord: NAL length size and VPS/SPS/PPS as Annex-B.</summary>
+    /// <summary>The HEVC NAL unit types of the parameter sets: VPS, SPS and PPS.</summary>
+    private static readonly HashSet<int> ParameterSetTypes = [32, 33, 34];
+
+    /// <summary>The HEVC NAL unit type of a prefix SEI.</summary>
+    private const int PrefixSeiType = 39;
+
+    /// <summary>SEI payload types of HDR10 static metadata: mastering display colour volume (137), content light level (144).</summary>
+    private const int MasteringDisplayColourVolume = 137, ContentLightLevelInfo = 144;
+
+    /// <summary>
+    /// Parses an HEVCDecoderConfigurationRecord: NAL length size and the parameter sets as Annex-B, in hvcC order. Kept: VPS,
+    /// SPS and PPS (NAL types 32, 33, 34), and a prefix SEI (39) whose every message is HDR10 static metadata (mastering
+    /// display colour volume or content light level), so an HDR10 file that carries it only in hvcC still delivers it
+    /// in-band in front of each keyframe. Dropped: suffix SEI (40), a prefix SEI with any other message (or malformed), and
+    /// any other NAL type. Each NAL is judged by its own header, so a mislabelled array can't smuggle one in. Dolby Vision is
+    /// unaffected: its RPU (NAL 62) and enhancement layer (63) travel in-band in every frame, and its configuration is in the
+    /// dvcC/dvvC record, never in hvcC's arrays.
+    /// </summary>
     public static (int NalLengthSize, byte[] AnnexBSequenceHeader) ParseHvcC(byte[] hvcc)
     {
         if (hvcc.Length < 23) throw new InvalidDataException("hvcC is too short");
@@ -18,7 +35,7 @@ public static class HevcBitstream
             Need(hvcc, pos, 3);
             int count = (hvcc[pos + 1] << 8) | hvcc[pos + 2];
             pos += 3;
-            for (int n = 0; n < count; n++) pos = AppendNal(hvcc, pos, ms);
+            for (int n = 0; n < count; n++) pos = AppendNal(hvcc, pos, ms, KeepInHevcPrefix);
         }
         return (nalLengthSize, ms.ToArray());
     }
@@ -120,15 +137,93 @@ public static class HevcBitstream
         return -1;
     }
 
-    private static int AppendNal(byte[] data, int pos, MemoryStream ms)
+    /// <summary>
+    /// Appends a 16-bit length-prefixed NAL unit as Annex-B and returns the position after it. With
+    /// <paramref name="keep"/>, a NAL unit it rejects (it sees the NAL's bytes, header included) is skipped; an empty one always is.
+    /// </summary>
+    private static int AppendNal(byte[] data, int pos, MemoryStream ms, Func<ReadOnlySpan<byte>, bool>? keep = null)
     {
         Need(data, pos, 2);
         int len = (data[pos] << 8) | data[pos + 1];
         pos += 2;
         Need(data, pos, len);
-        ms.Write(StartCode);
-        ms.Write(data, pos, len);
+        if (keep is null || (len > 0 && keep(data.AsSpan(pos, len))))
+        {
+            ms.Write(StartCode);
+            ms.Write(data, pos, len); // the original bytes, emulation-prevention bytes included
+        }
         return pos + len;
+    }
+
+    /// <summary>True for a parameter set, or a prefix SEI that holds only HDR10 static metadata (<see cref="ParseHvcC"/>).</summary>
+    private static bool KeepInHevcPrefix(ReadOnlySpan<byte> nal)
+    {
+        if (nal.Length < 2) return false; // no full NAL header
+        int type = (nal[0] >> 1) & 0x3F;
+        return ParameterSetTypes.Contains(type) || (type == PrefixSeiType && IsStaticHdrSei(nal[2..]));
+    }
+
+    /// <summary>
+    /// True when the SEI payload (after the 2-byte NAL header) holds at least one message and every message is HDR10 static
+    /// metadata. The messages are read from the RBSP (emulation-prevention bytes removed): payload type and size each in the
+    /// 0xFF-extension coding, up to the rbsp trailing bits (a 0x80 byte, then only zeros). A size past the end, bytes after
+    /// the last message that aren't trailing bits, or no trailing bits at all make it false.
+    /// </summary>
+    private static bool IsStaticHdrSei(ReadOnlySpan<byte> payload)
+    {
+        var rbsp = RemoveEmulationPrevention(payload);
+        int i = 0, messages = 0;
+        while (true)
+        {
+            if (i >= rbsp.Length) return false; // no rbsp trailing bits
+            if (IsTrailingBits(rbsp, i)) return messages > 0;
+            if (!ReadCoded(rbsp, ref i, out int payloadType) || !ReadCoded(rbsp, ref i, out int payloadSize)) return false;
+            if (payloadSize > rbsp.Length - i) return false;
+            if (payloadType is not (MasteringDisplayColourVolume or ContentLightLevelInfo)) return false;
+            i += payloadSize;
+            messages++;
+        }
+    }
+
+    /// <summary>An SEI payload type or size: 0xFF bytes each add 255, the first other byte ends it.</summary>
+    private static bool ReadCoded(byte[] rbsp, ref int i, out int value)
+    {
+        value = 0;
+        while (i < rbsp.Length && rbsp[i] == 0xFF)
+        {
+            value += 255;
+            i++;
+        }
+        if (i >= rbsp.Length) return false;
+        value += rbsp[i++];
+        return true;
+    }
+
+    /// <summary>True when the RBSP from <paramref name="i"/> is the stop bit's byte (0x80) followed only by zero bytes.</summary>
+    private static bool IsTrailingBits(byte[] rbsp, int i)
+    {
+        if (rbsp[i] != 0x80) return false;
+        for (int k = i + 1; k < rbsp.Length; k++)
+            if (rbsp[k] != 0) return false;
+        return true;
+    }
+
+    /// <summary>The RBSP of a NAL payload: each 0x03 that follows two zero bytes (emulation prevention) is removed.</summary>
+    private static byte[] RemoveEmulationPrevention(ReadOnlySpan<byte> payload)
+    {
+        var rbsp = new List<byte>(payload.Length);
+        int zeros = 0;
+        foreach (var b in payload)
+        {
+            if (zeros >= 2 && b == 3)
+            {
+                zeros = 0;
+                continue;
+            }
+            rbsp.Add(b);
+            zeros = b == 0 ? zeros + 1 : 0;
+        }
+        return [.. rbsp];
     }
 
     private static void Need(byte[] data, int pos, int count)

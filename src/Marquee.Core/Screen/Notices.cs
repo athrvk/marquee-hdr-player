@@ -9,6 +9,23 @@ public static class Notices
     public const string NoSubtitles = "No subtitles";
     public const string Muted = "Muted";
 
+    /// <summary>A drop (or a picked item) with no file Marquee opens: nothing changes (design M6 "Opening a file").</summary>
+    public const string CantOpenThatFile = "Marquee can't open that file";
+
+    /// <summary>
+    /// E-AC-3 Atmos playing as PCM because Dolby's decoder is missing: how to get the objects. At most once per install
+    /// (design M6 "Hardening").
+    /// </summary>
+    public const string DolbyDecoderHint = "Install Dolby's decoder for Atmos objects";
+
+    /// <summary>
+    /// Whether <see cref="DolbyDecoderHint"/> applies to the chosen <paramref name="audio"/>: E-AC-3 with Atmos, routed to
+    /// PCM (no Dolby decoder), and not shown on this install yet.
+    /// </summary>
+    public static bool ShowsDolbyDecoderHint(AudioTrack? audio, bool dolbyDecoderPresent, bool alreadyShown) =>
+        !alreadyShown && !dolbyDecoderPresent && audio is { IsAtmos: true }
+        && audio.CodecName.Equals("eac3", StringComparison.OrdinalIgnoreCase);
+
     public static readonly TimeSpan ResumedLife = TimeSpan.FromSeconds(3);
 
     public static string Resumed(TimeSpan position, TimeSpan duration) =>

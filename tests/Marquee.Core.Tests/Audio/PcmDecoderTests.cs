@@ -118,4 +118,72 @@ public class PcmDecoderTests
         for (int i = 0; i < expected.Count; i++)
             Assert.True(expected[i].AsSpan().SequenceEqual(actual[i]), $"chunk {i} differs from a fresh decoder");
     }
+
+    /// <summary>Every packet of a clip's first audio track, in order.</summary>
+    private static (StreamInfo Audio, List<DemuxPacket> Packets) AudioPackets(string path)
+    {
+        using var source = new FileByteSource(path);
+        using var demuxer = MediaDemuxer.Open(source);
+        var audio = demuxer.Streams.First(s => s.Kind == StreamKind.Audio);
+        var packets = new List<DemuxPacket>();
+        while (demuxer.TryReadPacket(out var p)) if (p.StreamIndex == audio.Index) packets.Add(p);
+        return (audio, packets);
+    }
+
+    [FfmpegFact]
+    public void Drain_after_the_last_packet_is_safe_and_returns_what_was_held()
+    {
+        // E-AC-3 (Matroska) and AAC (MP4). Whether a decoder holds frames back is up to the FFmpeg build; either way the
+        // drain must not throw, and decoded plus drained audio must cover the track to within one frame.
+        foreach (var path in new[] { SyntheticClips.HevcEac3Mkv(), SyntheticClips.H264AacMp4() })
+        {
+            var (audio, packets) = AudioPackets(path);
+            Assert.True(packets.Count > 10, $"{audio.CodecName}: too few packets");
+            using var decoder = new PcmDecoder(audio);
+
+            var decoded = TimeSpan.Zero;
+            foreach (var packet in packets)
+                foreach (var frame in decoder.Decode(packet)) decoded += frame.Duration;
+
+            var drained = decoder.Drain();
+            Assert.NotNull(drained);
+            foreach (var frame in drained) Assert.Equal(0, frame.Samples.Length % (audio.Channels * sizeof(float)));
+            Assert.Empty(decoder.Drain()); // already drained: nothing more, and no throw
+
+            var first = packets.Min(p => p.Timestamp);
+            var end = packets.Max(p => p.Timestamp + p.Duration);
+            var oneFrame = packets.Max(p => p.Duration);
+            var total = decoded + drained.Aggregate(TimeSpan.Zero, (sum, f) => sum + f.Duration);
+            Assert.True(total >= end - first - oneFrame,
+                $"{audio.CodecName}: decoded {decoded} + drained {drained.Count} frames = {total}, track {first}..{end}");
+        }
+    }
+
+    [FfmpegFact]
+    public void A_seek_after_a_drain_decodes_again()
+    {
+        var (audio, packets) = AudioPackets(SyntheticClips.Eac3OnlyMkv());
+        var replay = packets.Take(40).ToList();
+
+        static List<byte[]> DecodeAll(PcmDecoder d, IEnumerable<DemuxPacket> ps) =>
+            ps.SelectMany(p => d.Decode(p)).Select(f => f.Samples).ToList();
+
+        using var fresh = new PcmDecoder(audio);
+        var expected = DecodeAll(fresh, replay);
+
+        // Played to the end and drained, then a seek (its Flush) back to the start: decodes exactly as a fresh decoder.
+        using var reused = new PcmDecoder(audio);
+        _ = DecodeAll(reused, packets);
+        _ = reused.Drain();
+        reused.Flush();
+        var actual = DecodeAll(reused, replay);
+
+        Assert.Equal(expected.Count, actual.Count);
+        for (int i = 0; i < expected.Count; i++)
+            Assert.True(expected[i].AsSpan().SequenceEqual(actual[i]), $"chunk {i} differs from a fresh decoder");
+
+        // And the end after that seek drains again without throwing.
+        _ = DecodeAll(reused, packets.Skip(40));
+        Assert.NotNull(reused.Drain());
+    }
 }

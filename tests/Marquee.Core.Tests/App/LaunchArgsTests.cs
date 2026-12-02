@@ -56,21 +56,141 @@ public sealed class LaunchArgsTests : IDisposable
     }
 
     [Fact]
-    public void M3u8_with_crlf_and_comments_skips_to_the_first_http_entry()
+    public void M3u8_with_crlf_comments_and_blanks_skips_to_the_first_entry()
     {
         var m3u = Path.Combine(_dir, "list.m3u8");
-        File.WriteAllText(m3u, "#EXTM3U\r\n#EXTINF:0,title\r\nC:\\x\\local.mkv\r\n  https://127.0.0.1:1/x/0  \r\n");
+        File.WriteAllText(m3u, "#EXTM3U\r\n#EXTINF:0,title\r\n\r\n  https://127.0.0.1:1/x/0  \r\n");
 
         Assert.Equal("https://127.0.0.1:1/x/0", LaunchArgs.Parse([m3u]).Source);
     }
 
     [Fact]
-    public void M3u_without_http_entry_throws()
+    public void M3u_without_a_playable_entry_throws()
     {
         var m3u = Path.Combine(_dir, "empty.m3u");
-        File.WriteAllText(m3u, "#EXTM3U\n#EXTINF:0\nC:\\x\\a.mkv\n");
+        File.WriteAllText(m3u, "#EXTM3U\n#EXTINF:0\n\n   \n");
+
+        var ex = Assert.Throws<InvalidDataException>(() => LaunchArgs.Parse([m3u]));
+        Assert.Equal("The playlist 'empty.m3u' has nothing to play.", ex.Message);
+    }
+
+    private string WritePlaylist(string name, params string[] lines)
+    {
+        var m3u = Path.Combine(_dir, name);
+        File.WriteAllText(m3u, string.Join("\n", lines) + "\n");
+        return m3u;
+    }
+
+    [Fact]
+    public void A_playlist_with_an_http_entry_still_plays_it()
+    {
+        var m3u = WritePlaylist("h.m3u", "#EXTM3U", "http://127.0.0.1:1/x/0");
+
+        Assert.Equal("http://127.0.0.1:1/x/0", LaunchArgs.Parse([m3u]).Source);
+    }
+
+    [Fact]
+    public void A_playlist_with_an_absolute_local_entry_plays_it()
+    {
+        var local = Path.Combine(_dir, "movie.mkv");
+        var m3u = WritePlaylist("abs.m3u", "#EXTM3U", local);
+
+        Assert.Equal(local, LaunchArgs.Parse([m3u]).Source);
+    }
+
+    [Fact]
+    public void A_relative_entry_resolves_against_the_playlists_folder()
+    {
+        var m3u = WritePlaylist("rel.m3u", Path.Combine("sub", "a.mkv"));
+
+        Assert.Equal(Path.Combine(_dir, "sub", "a.mkv"), LaunchArgs.Parse([m3u]).Source);
+    }
+
+    [Fact]
+    public void A_file_uri_entry_becomes_its_path()
+    {
+        var local = Path.Combine(_dir, "uri movie.mkv");
+        var m3u = WritePlaylist("uri.m3u", new Uri(local).AbsoluteUri);
+
+        Assert.Equal(local, LaunchArgs.Parse([m3u]).Source);
+    }
+
+    [Fact]
+    public void The_first_playable_entry_wins()
+    {
+        var local = Path.Combine(_dir, "first.mkv");
+        var m3u = WritePlaylist("first.m3u", "# comment", "", "   ", local, "http://127.0.0.1:1/x/0");
+
+        Assert.Equal(local, LaunchArgs.Parse([m3u]).Source);
+    }
+
+    [Fact]
+    public void An_entry_with_another_scheme_is_skipped_for_a_later_playable_one()
+    {
+        var local = Path.Combine(_dir, "later.mkv");
+        var m3u = WritePlaylist("schemes.m3u", "#EXTM3U", "ftp://x", "rtsp://127.0.0.1:1/x", local);
+
+        Assert.Equal(local, LaunchArgs.Parse([m3u]).Source);
+    }
+
+    [Fact]
+    public void A_playlist_with_only_another_scheme_has_nothing_to_play()
+    {
+        var m3u = WritePlaylist("ftp.m3u", "#EXTM3U", "ftp://x");
+
+        var ex = Assert.Throws<InvalidDataException>(() => LaunchArgs.Parse([m3u]));
+        Assert.Equal("The playlist 'ftp.m3u' has nothing to play.", ex.Message);
+    }
+
+    [Fact]
+    public void A_drive_rooted_entry_is_not_a_scheme()
+    {
+        var local = Path.Combine(_dir, "rooted.mkv"); // drive-rooted on Windows: "<letter>:" and a backslash, no "//"
+        var m3u = WritePlaylist("rooted.m3u", "#EXTM3U", local);
+
+        Assert.Equal(local, LaunchArgs.Parse([m3u]).Source);
+    }
+
+    [Fact]
+    public void A_playlist_with_nothing_playable_throws_InvalidData()
+    {
+        var m3u = WritePlaylist("none.m3u", "#EXTM3U", "# only comments", "");
 
         Assert.Throws<InvalidDataException>(() => LaunchArgs.Parse([m3u]));
+    }
+
+    [Fact]
+    public void A_playlist_with_a_local_entry_is_marked_from_a_playlist()
+    {
+        var local = Path.Combine(_dir, "a.mkv");
+        var m3u = WritePlaylist("local.m3u", "#EXTM3U", local);
+
+        var args = LaunchArgs.Parse([m3u]);
+
+        Assert.Equal(local, args.Source);
+        Assert.True(args.FromPlaylist);
+    }
+
+    [Fact]
+    public void A_playlist_with_an_http_entry_is_marked_from_a_playlist()
+    {
+        var m3u = WritePlaylist("stream.m3u", "#EXTM3U", "http://127.0.0.1:1/x/0");
+
+        Assert.True(LaunchArgs.Parse(["--", m3u]).FromPlaylist);
+    }
+
+    [Fact]
+    public void A_plain_video_path_is_not_from_a_playlist()
+    {
+        var args = LaunchArgs.Parse([Path.Combine(_dir, "a.mkv")]);
+
+        Assert.False(args.FromPlaylist);
+    }
+
+    [Fact]
+    public void A_url_after_the_separator_is_not_from_a_playlist()
+    {
+        Assert.False(LaunchArgs.Parse(["--", "http://127.0.0.1:1/x/0"]).FromPlaylist);
     }
 
     [Fact]

@@ -396,4 +396,39 @@ public class CinemetaClientTests
         Assert.Equal("The Pass", third?.EpisodeTitle);
         Assert.Equal("The Ridge", fourth?.EpisodeTitle);
     }
+
+    private const string ThreeEpisodeMeta =
+        "{\"meta\":{\"id\":\"tt0000001\",\"type\":\"series\",\"name\":\"Northbound\",\"videos\":[" +
+        "{\"season\":1,\"episode\":1,\"name\":\"The Camp\"},{\"season\":1,\"episode\":2,\"name\":\"The Map\"}," +
+        "{\"season\":1,\"episode\":3},{\"season\":2,\"episode\":1,\"name\":\"The Thaw\"}]}}";
+
+    [Fact]
+    public async Task A_series_match_keeps_every_episode_name()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.NorthboundSearch, 200, CinemetaTestKit.SearchJson("tt0000001", "series", "Northbound", "2019"))
+            .Respond(CinemetaTestKit.NorthboundMeta, 200, ThreeEpisodeMeta);
+
+        var match = await kit.Client.LookupAsync(CinemetaTestKit.NorthboundS1E3);
+
+        Assert.NotNull(match);
+        Assert.Equal("The Map", match.EpisodeName(1, 2));
+        Assert.Equal("The Thaw", match.EpisodeName(2, 1));
+        Assert.Null(match.EpisodeName(1, 3));
+        Assert.Null(match.EpisodeName(9, 9));
+    }
+
+    [Fact]
+    public async Task A_film_match_has_no_episode_names()
+    {
+        using var kit = new CinemetaTestKit();
+        kit.Stub.Respond(CinemetaTestKit.OrchardSearch, 200, CinemetaTestKit.SearchJson("tt0000002", "movie", "Glass Orchard", "2021"))
+            .Respond(Base + "/meta/movie/tt0000002.json", 200, CinemetaTestKit.MovieMeta());
+
+        var match = await kit.Client.LookupAsync(CinemetaTestKit.Movie("Glass Orchard", 2021));
+
+        Assert.NotNull(match);
+        Assert.Null(match.EpisodeNames);
+        Assert.Null(match.EpisodeName(1, 1));
+    }
 }

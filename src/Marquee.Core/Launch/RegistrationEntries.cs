@@ -7,9 +7,12 @@ public sealed record RegistryValue(string SubKey, string? Name, string Value);
 public static class RegistrationEntries
 {
     public static readonly string[] FileTypes = [".m3u", ".m3u8"];
+    public static readonly string[] VideoTypes = [".mkv", ".mp4", ".m4v", ".mov", ".webm", ".ts", ".m2ts", ".avi"];
 
     internal const string ProgId = "Marquee.m3u";
     internal const string ProgIdKey = @"Software\Classes\Marquee.m3u";
+    internal const string VideoProgId = "Marquee.video";
+    internal const string VideoProgIdKey = @"Software\Classes\Marquee.video";
     internal const string CommandKey = @"Software\Classes\Marquee.m3u\shell\open\command";
     internal const string CapabilitiesKey = @"Software\Marquee\Capabilities";
     internal const string AppKey = @"Software\Marquee";
@@ -43,6 +46,17 @@ public static class RegistrationEntries
         rows.Add(new(AppPathsKey, null, exePath));
         rows.Add(new(AppPathsKey, "Path", dir));
         rows.Add(new(ApplicationsKey + @"\shell\open\command", null, command));
+        rows.Add(new(VideoProgIdKey, null, "Marquee video"));
+        rows.Add(new(VideoProgIdKey + @"\DefaultIcon", null, "\"" + exePath + "\",0"));
+        rows.Add(new(VideoProgIdKey + @"\shell\open", "MultiSelectModel", "Single"));
+        rows.Add(new(VideoProgIdKey + @"\shell\open\command", null, command));
+        foreach (var type in VideoTypes)
+        {
+            rows.Add(new(OpenWithProgidsKey(type), VideoProgId, ""));
+            rows.Add(new(CapabilitiesKey + @"\FileAssociations", type, VideoProgId));
+        }
+        foreach (var type in VideoTypes.Concat(FileTypes))
+            rows.Add(new(ApplicationsKey + @"\SupportedTypes", type, ""));
         return rows;
     }
 }
