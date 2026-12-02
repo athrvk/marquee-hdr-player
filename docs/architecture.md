@@ -871,7 +871,10 @@ flowchart LR
 - **A landing past what was read.** `SeekLanded` carries the read position: the latest subtitle packet time the pump handed to a
   decoder before the seek. When the landing is past it, a PGS event read before it may have its clear in the unread gap, so the
   router skips that landing's re-entries of open-ended events that start at or before it (logged as `picture: skipped event …`): a
-  missed line until the next event, not a stale one. Clears, timed events and text are untouched.
+  missed line until the next event, not a stale one. Clears, timed events and text are untouched. A skipped event with no picture
+  cue added on its track between its start and that landing (the router notes every added picture cue) is a **suspect**: its end
+  was never read, so it stays skipped on later landings too (`picture: skipped event … (its end was never read)`), until a cue in
+  that span is added, say after a seek back reads the gap.
 
 ### The image store
 

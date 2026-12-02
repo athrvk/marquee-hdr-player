@@ -607,9 +607,9 @@ public class CueRouterTests
         router.Show(A);
         router.ClearCurrent(landing: S(110), readPosition: S(104));
 
-        bool entered = router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true);
+        var entry = router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true);
 
-        Assert.False(entered);
+        Assert.Equal(PictureEntry.SkippedPastRead, entry);
         Assert.Null(router.Picture);
         Assert.Empty(pictures);
     }
@@ -620,17 +620,17 @@ public class CueRouterTests
         var (router, _, _) = MakePictures();
         router.Show(A);
         router.ClearCurrent(landing: S(103), readPosition: S(104));
-        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
         Assert.Equal(new ShownPicture(A, 1), router.Picture);
 
         // Landing exactly at the read position is within it too.
         router.ClearCurrent(landing: S(104), readPosition: S(104));
-        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
         Assert.Equal(new ShownPicture(A, 1), router.Picture);
 
         // No read position (no subtitle packet was read before the seek): nothing to skip.
         router.ClearCurrent(landing: S(110), readPosition: null);
-        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
         Assert.Equal(new ShownPicture(A, 1), router.Picture);
     }
 
@@ -642,10 +642,10 @@ public class CueRouterTests
         router.ClearCurrent(landing: S(110), readPosition: S(104));
 
         // A timed event (VobSub: it came with a duration, so its end is known) shows.
-        Assert.True(router.EnterPicture(A, "t", S(98), 1, clear: false, replacedByNext: false));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "t", S(98), 1, clear: false, replacedByNext: false));
         Assert.Equal(new ShownPicture(A, 1), router.Picture);
         // A clear read before the read position enters (and wins over the earlier event).
-        Assert.True(router.EnterPicture(A, "c", S(100), 2, clear: true, replacedByNext: true));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "c", S(100), 2, clear: true, replacedByNext: true));
         Assert.Null(router.Picture);
         // A text cue on another track is untouched.
         router.Enter(B, "b1", "Privet");
@@ -661,10 +661,10 @@ public class CueRouterTests
         router.ClearCurrent(landing: S(110), readPosition: S(104));
 
         // At R: it was the last packet read before the seek (a PGS event starts at its packet's time), so it was read too.
-        Assert.False(router.EnterPicture(A, "at", S(104), 1, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.SkippedPastRead, router.EnterPicture(A, "at", S(104), 1, clear: false, replacedByNext: true));
         Assert.Null(router.Picture);
         // After R: read after the seek, so its clear comes in reading order.
-        Assert.True(router.EnterPicture(A, "after", S(108), 2, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "after", S(108), 2, clear: false, replacedByNext: true));
         Assert.Equal(new ShownPicture(A, 2), router.Picture);
     }
 
@@ -677,9 +677,9 @@ public class CueRouterTests
         router.Show(A);
         router.ClearCurrent(landing: S(110), readPosition: S(104));
 
-        Assert.False(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
-        Assert.True(router.EnterPicture(A, "c1", S(103), 2, clear: true, replacedByNext: true));
-        Assert.False(router.EnterPicture(A, "l2", S(104), 3, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.SkippedPastRead, router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "c1", S(103), 2, clear: true, replacedByNext: true));
+        Assert.Equal(PictureEntry.SkippedPastRead, router.EnterPicture(A, "l2", S(104), 3, clear: false, replacedByNext: true));
 
         Assert.Null(router.Picture); // a missed line, not L2 left up
         Assert.DoesNotContain(pictures, p => p is not null); // nothing was shown at any point
@@ -690,25 +690,131 @@ public class CueRouterTests
     {
         var (router, _, _) = MakePictures();
         router.Show(A);
+        router.NotePictureAdded(A, S(103)); // l1's clear was read: l1 is no suspect (see the suspect tests below)
         router.ClearCurrent(landing: S(110), readPosition: S(104));
-        Assert.False(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.SkippedPastRead, router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
 
         // The next landing (here a seek back, within what was read) replaces the skip: the event shows again.
         router.ClearCurrent(landing: S(100), readPosition: S(120));
-        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
         Assert.Equal(new ShownPicture(A, 1), router.Picture);
 
         // A plain clear (no landing to judge) disarms it too.
         router.ClearCurrent(landing: S(110), readPosition: S(104));
         router.ClearCurrent();
-        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
         Assert.Equal(new ShownPicture(A, 1), router.Picture);
 
         // So does a failed seek's disarm, which leaves the screen as it is.
         router.ClearCurrent(landing: S(110), readPosition: S(104));
-        Assert.True(router.EnterPicture(A, "l2", S(105), 2, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l2", S(105), 2, clear: false, replacedByNext: true));
         router.DisarmSkip();
         Assert.Equal(new ShownPicture(A, 2), router.Picture);
-        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+    }
+
+    // ---- An event whose end was never read (M8 final wave, item A follow-up) ----
+    // A skipped event stays on Media Foundation's track with its 60 s window and re-enters on later landings, which may arm
+    // nothing (no subtitle packet read: R is none; or read past the landing: landing <= R). So an event skipped by the rule
+    // above with no picture cue added on its track in (its start, the landing] is a suspect: its end lies in a gap that was
+    // never read. A suspect is skipped on every later entry until a cue in that span is added.
+
+    /// <summary>The skip at landing 110 with R = 104 of L2 at 104 (its clear unread): it becomes a suspect.</summary>
+    private static CueRouter SkipL2(out List<ShownPicture?> pictures)
+    {
+        var (router, shown, _) = MakePictures();
+        router.Show(A);
+        router.NotePictureAdded(A, S(104));
+        router.ClearCurrent(landing: S(110), readPosition: S(104));
+        Assert.Equal(PictureEntry.SkippedPastRead, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        pictures = shown;
+        return router;
+    }
+
+    [Fact]
+    public void A_suspect_is_skipped_after_a_later_landing_with_nothing_read()
+    {
+        var router = SkipL2(out var pictures);
+
+        // A second skip to 120 after a generation that delivered no subtitle packet: nothing is armed.
+        router.ClearCurrent(landing: S(120), readPosition: null);
+
+        Assert.Equal(PictureEntry.SkippedEndUnread, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        Assert.Null(router.Picture);
+        Assert.DoesNotContain(pictures, p => p is not null);
+    }
+
+    [Fact]
+    public void A_suspect_is_skipped_after_a_later_landing_within_what_was_read()
+    {
+        var router = SkipL2(out var pictures);
+
+        // The generation after 110 read past 120 with no later cue on the track: landing <= R, nothing is armed.
+        router.ClearCurrent(landing: S(120), readPosition: S(125));
+
+        Assert.Equal(PictureEntry.SkippedEndUnread, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        Assert.Null(router.Picture);
+        Assert.DoesNotContain(pictures, p => p is not null);
+    }
+
+    [Fact]
+    public void A_cue_added_in_the_gap_later_resolves_the_suspect()
+    {
+        var router = SkipL2(out _);
+
+        // A seek back reads the gap: L2's clear at 107 is added, so L2's end is known again.
+        router.NotePictureAdded(A, S(107));
+        router.ClearCurrent(landing: S(100), readPosition: S(120));
+
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+        // Its clear then wins as usual.
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "c2", S(107), 3, clear: true, replacedByNext: true));
+        Assert.Null(router.Picture);
+    }
+
+    [Fact]
+    public void An_event_whose_successor_was_already_added_is_skipped_but_no_suspect()
+    {
+        var (router, _, _) = MakePictures();
+        router.Show(A);
+        router.NotePictureAdded(A, S(104));
+        router.NotePictureAdded(A, S(110)); // its successor, at the landing itself (the span includes the landing)
+        router.ClearCurrent(landing: S(110), readPosition: S(104));
+        Assert.Equal(PictureEntry.SkippedPastRead, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+
+        router.ClearCurrent(landing: S(120), readPosition: null);
+
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+    }
+
+    [Fact]
+    public void Only_a_cue_on_its_track_within_its_start_and_the_landing_resolves_a_suspect()
+    {
+        var router = SkipL2(out _);
+
+        router.NotePictureAdded(A, S(104)); // at its own start: not after it
+        router.NotePictureAdded(A, S(112)); // past the landing (110): the gap is still unread
+        router.NotePictureAdded(C, S(107)); // in the span, but on another track
+        router.ClearCurrent(landing: S(120), readPosition: null);
+
+        Assert.Equal(PictureEntry.SkippedEndUnread, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        Assert.Null(router.Picture);
+    }
+
+    [Fact]
+    public void Other_events_are_unaffected_by_a_suspect()
+    {
+        var router = SkipL2(out _);
+        router.ClearCurrent(landing: S(120), readPosition: null);
+
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l3", S(119), 3, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 3), router.Picture);
+        // The suspect entering after it changes nothing (it would have lost to the later start anyway).
+        Assert.Equal(PictureEntry.SkippedEndUnread, router.EnterPicture(A, "l2", S(104), 2, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 3), router.Picture);
+        // The same event start under another id (another cue) is not the suspect.
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l2b", S(104), 4, clear: false, replacedByNext: true));
     }
 }

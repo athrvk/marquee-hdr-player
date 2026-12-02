@@ -258,3 +258,13 @@ Decisions made while building, each checked against the code. Where one differs 
     (VobSub) events, text cues and events after R are untouched. The next landing,
     a failed seek and a new pipeline (replace, Retry) disarm it.
   - The trade: a missed line until the track's next event, which M3 already accepts for a forward seek, instead of a stale one.
+  - **Suspects** (scoped re-review, controller's ruling). A skipped event stays on Media Foundation's track with its 60 s window
+    and re-enters on later landings, which may arm nothing: the generation after the skip read no subtitle packet (R is none), or
+    it read past the next landing (`actual <= R`). So the router also learns every added picture cue's start
+    (`MediaPipeline.AddCue` queues `CueRouter.NotePictureAdded(stream, start)` to the UI thread). When the rule above skips an
+    event E at landing L and no picture cue on E's track with a start in (E.start, L] has been added, E's end lies in a gap that
+    was never read: E becomes a suspect, skipped on every later entry, logged as `picture: skipped event <id> (its end was never
+    read)`. Adding a cue (event or clear) on its track with a start in (E.start, L] resolves it, typically after a seek back
+    reads the gap; a cue past L does not. With such a cue already added, E's successor is known: E is skipped that once and is no
+    suspect. Suspects and the added starts (each cue is raised once, so bounded by the track's cues) live as long as the router;
+    replace and Retry build a new one, and a landing never clears them. With no suspect, nothing changes.

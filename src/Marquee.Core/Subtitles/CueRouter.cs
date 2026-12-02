@@ -5,6 +5,19 @@ namespace Marquee.Core.Subtitles;
 /// <summary>The picture on screen: a picture track's event, named by its <see cref="SubtitleCue.PictureId"/>.</summary>
 public readonly record struct ShownPicture(int StreamIndex, long PictureId);
 
+/// <summary>What <see cref="CueRouter.EnterPicture"/> did with a picture cue (see the <see cref="CueRouter"/> class notes).</summary>
+public enum PictureEntry
+{
+    /// <summary>It entered as usual.</summary>
+    Entered,
+
+    /// <summary>Skipped: read before a seek that landed past the read position.</summary>
+    SkippedPastRead,
+
+    /// <summary>Skipped: a suspect, an event skipped before whose end was never read.</summary>
+    SkippedEndUnread,
+}
+
 /// <summary>
 /// Decides which subtitle is on screen: the presented track's text (<see cref="Text"/>) or picture (<see cref="Picture"/>), or
 /// nothing (Off). Every track's cues enter and exit (all of them are app-presented), whether or not the track is presented. A
@@ -38,6 +51,16 @@ public readonly record struct ShownPicture(int StreamIndex, long PictureId);
 /// after the read position enter as usual.
 /// </para>
 /// <para>
+/// <b>Suspects</b> (<see cref="NotePictureAdded"/>): a skipped event stays on Media Foundation's track with its 60 s window and
+/// re-enters on later landings, which may arm nothing (no subtitle packet was read before them, or they land within what was
+/// read). So when the rule above skips an event and no picture cue on its track with a start in (its start, the landing] has
+/// been added, its end lies in a gap that was never read: it becomes a suspect, skipped on every later entry
+/// (<see cref="PictureEntry.SkippedEndUnread"/>) until such a cue is added (a later read of the gap, say after a seek back),
+/// which resolves it. With a cue in that span already added its successor is known: it is skipped this once, no suspect.
+/// Suspects and the added starts live as long as the router (replace and Retry build a new one); a landing never clears
+/// them. With no suspect, nothing changes.
+/// </para>
+/// <para>
 /// Not thread-safe: use it from one thread, the UI thread (marshal <c>CueEntered</c>/<c>CueExited</c> there first).
 /// <see cref="TextChanged"/>, <see cref="PictureChanged"/> and <see cref="PresentedChanged"/> are raised on that thread, only
 /// on a change, after every property already has its new value. <see cref="TrackOrdinal"/> reads only immutable state and
@@ -58,10 +81,19 @@ public sealed class CueRouter
     private int? _presented;
     // Armed by a landing past the read position: open-ended events that start at or before this are skipped (see the class notes).
     private TimeSpan? _skipReadBefore;
+    // The landing that armed it.
+    private TimeSpan _skipLanding;
+    // Per track: the start of every picture cue added to its timed track. The source raises each cue once, so this is bounded
+    // by the track's cues (a few thousand for a feature).
+    private readonly Dictionary<int, SortedSet<TimeSpan>> _added = [];
+    // Events skipped by a landing past the read position whose end was never read, by cue id (see the class notes).
+    private readonly Dictionary<string, Suspect> _suspects = [];
 
     private sealed record ActiveCue(string Id, string Text, int Lines, bool ReplacedByNext);
 
     private sealed record ActivePicture(string Id, TimeSpan Start, long PictureId, bool IsClear, bool OpenEnded);
+
+    private sealed record Suspect(int StreamIndex, TimeSpan Start, TimeSpan Landing);
 
     /// <param name="tracks">The subtitle tracks, in the order their timed metadata tracks were added.</param>
     public CueRouter(IReadOnlyList<SubtitleTrack> tracks)
@@ -124,19 +156,38 @@ public sealed class CueRouter
     /// <summary>
     /// A picture cue entered (its start was reached): event <paramref name="pictureId"/>, or a <paramref name="clear"/>.
     /// <paramref name="replacedByNext"/>: it came without a duration (open-ended), so a cue with a later start replaces it (it
-    /// is dropped when that cue enters, and dropped at once when one is already active). Returns false when it was skipped
-    /// because the last seek landed past the read position (see the class notes; it then changes nothing), else true.
+    /// is dropped when that cue enters, and dropped at once when one is already active). A skipped cue changes nothing; the
+    /// result says whether and why it was skipped (see the class notes).
     /// </summary>
-    public bool EnterPicture(int streamIndex, string id, TimeSpan start, long pictureId, bool clear, bool replacedByNext)
+    public PictureEntry EnterPicture(int streamIndex, string id, TimeSpan start, long pictureId, bool clear, bool replacedByNext)
     {
-        if (!_ordinals.ContainsKey(streamIndex)) return true;
-        if (!clear && replacedByNext && ReadBeforeTheSeek(start)) return false;
+        if (!_ordinals.ContainsKey(streamIndex)) return PictureEntry.Entered;
+        if (_suspects.ContainsKey(id)) return PictureEntry.SkippedEndUnread;
+        if (!clear && replacedByNext && ReadBeforeTheSeek(start))
+        {
+            if (!AddedAfter(streamIndex, start, _skipLanding)) _suspects[id] = new Suspect(streamIndex, start, _skipLanding);
+            return PictureEntry.SkippedPastRead;
+        }
         if (!_pictures.TryGetValue(streamIndex, out var cues)) _pictures[streamIndex] = cues = [];
         cues.RemoveAll(c => c.Id == id || (c.OpenEnded && c.Start < start));
         if (!(replacedByNext && cues.Any(c => c.Start > start)))
             cues.Add(new ActivePicture(id, start, pictureId, clear, replacedByNext));
         if (_presented == streamIndex) Update(Text, Winner(streamIndex));
-        return true;
+        return PictureEntry.Entered;
+    }
+
+    /// <summary>
+    /// A picture cue (an event or a clear) starting at <paramref name="start"/> (cue timeline) was added to the track's timed
+    /// track: it resolves the track's suspects whose span (start, landing] holds it (see the class notes).
+    /// </summary>
+    public void NotePictureAdded(int streamIndex, TimeSpan start)
+    {
+        if (!_ordinals.ContainsKey(streamIndex)) return;
+        if (!_added.TryGetValue(streamIndex, out var starts)) _added[streamIndex] = starts = [];
+        starts.Add(start);
+        if (_suspects.Count == 0) return;
+        foreach (var (id, suspect) in _suspects.ToList())
+            if (suspect.StreamIndex == streamIndex && suspect.Start < start && start <= suspect.Landing) _suspects.Remove(id);
     }
 
     /// <summary>A cue (text or picture) exited (its end was reached). Ignored unless it is one of its track's active cues.</summary>
@@ -157,7 +208,7 @@ public sealed class CueRouter
     public void ClearCurrent(TimeSpan landing, TimeSpan? readPosition)
     {
         ClearCurrent();
-        if (readPosition is { } read && landing > read) _skipReadBefore = read;
+        if (readPosition is { } read && landing > read) (_skipReadBefore, _skipLanding) = (read, landing);
     }
 
     /// <summary>
@@ -184,6 +235,11 @@ public sealed class CueRouter
     /// (the one place this boundary is decided).
     /// </summary>
     private bool ReadBeforeTheSeek(TimeSpan start) => _skipReadBefore is { } read && start <= read;
+
+    /// <summary>Whether a picture cue on the track with a start in (<paramref name="start"/>, <paramref name="landing"/>] was added.</summary>
+    private bool AddedAfter(int streamIndex, TimeSpan start, TimeSpan landing) =>
+        landing > start && _added.TryGetValue(streamIndex, out var starts)
+        && starts.GetViewBetween(start + TimeSpan.FromTicks(1), landing).Count > 0;
 
     /// <summary>The track's active text cues, newest first while they fit in <see cref="MaxLines"/> lines, shown oldest first.</summary>
     private string? Compose(int streamIndex)

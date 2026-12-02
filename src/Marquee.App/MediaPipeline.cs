@@ -395,6 +395,13 @@ sealed class MediaPipeline : IDisposable
             if (!cue.IsPicture)
                 foreach (var line in cue.Text.Split('\n')) timed.Lines.Add(new TimedTextLine { Text = line });
             track.AddCue(timed);
+            // The router learns of every added picture cue (for its suspects; UI thread only). This pipeline owns the router, so
+            // the note is queued whether or not the pipeline is current yet (the replay runs before it is).
+            if (cue.IsPicture)
+            {
+                var (stream, start) = (cue.StreamIndex, cue.Start);
+                _ui.TryEnqueue(() => Router.NotePictureAdded(stream, start));
+            }
             if (detail) DetailLater($"subtitle cue added: {id} ({cue.Start.TotalSeconds:0.###} s +{cue.Duration.TotalSeconds:0.###} s)");
         }
         catch (Exception ex)
@@ -418,10 +425,14 @@ sealed class MediaPipeline : IDisposable
             _ui.TryEnqueue(() =>
             {
                 if (!_isCurrent(this)) return;
-                if (!Router.EnterPicture(stream, id, picture.Start, pictureId, picture.IsClear, picture.OpenEnded))
+                switch (Router.EnterPicture(stream, id, picture.Start, pictureId, picture.IsClear, picture.OpenEnded))
                 {
-                    AppLog.Detail($"picture: skipped event {pictureId} after a seek past the read position");
-                    return;
+                    case PictureEntry.SkippedPastRead:
+                        AppLog.Detail($"picture: skipped event {pictureId} after a seek past the read position");
+                        return;
+                    case PictureEntry.SkippedEndUnread:
+                        AppLog.Detail($"picture: skipped event {pictureId} (its end was never read)");
+                        return;
                 }
                 AppLog.Detail($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
             });

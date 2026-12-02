@@ -99,7 +99,7 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 
 ### Subtitles
 
-- A forward seek into unread territory misses the cue that began before the landing keyframe (up to one line); a short subtitle-only read from before the keyframe would fix it. Since M8 a PGS line that was showing across the unread gap is dropped too (missed until the track's next event), not left stale.
+- A forward seek into unread territory misses the cue that began before the landing keyframe (up to one line); a short subtitle-only read from before the keyframe would fix it. Since M8, after a seek that lands past the read position, a PGS event that starts at or before it is skipped when Media Foundation re-enters it, and one whose end was never read stays skipped on later landings until a cue in its gap is read: a missed line until the track's next event instead of a stale one. The read position can be optimistic in MPEG-TS (below), so there a stale line can still appear.
 - Styled ASS (positioning, signs, karaoke) is shown as plain text.
 - Cue replay holds the cue lock while it runs, `Dispose` waits for it, and it ignores `_disposed`.
 - After a seek, if Media Foundation re-enters cues out of order, a cue without a duration joins the next cue instead of being replaced (`CueRouter.Enter`).
@@ -208,6 +208,9 @@ engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
 - The read position behind the stale-line skip after a forward seek is the latest subtitle packet's time. In MPEG-TS a PGS packet can
   sit in the file behind video with a later time, so the read position can be slightly optimistic, and in rare cases the stale line
   can still appear.
+- A VobSub event that came open-ended (no duration) with a `start_display_time` above 0 starts after its packet's time, so it can
+  start after the read position and is not skipped after a forward seek past what was read: it can stay stale until the track's
+  next event. Rare: VobSub events normally come with a duration.
 - Placement uses the video's natural size, as `PlaceVideo` does; whether an anamorphic DVD lines up is an owner check.
 - The late-image draw and the held-until-sized path have no run-time check; the code was read, not run.
 - A local item whose decoder fails after `Open` but before its first frame also reads "can't open" with no Retry (`_openedOnce` counts
