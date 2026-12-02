@@ -340,6 +340,21 @@ Where the code differs from the text above, or the text was silent, this is what
 - **A local file FFmpeg can't open** (not media, or corrupt) shows "Marquee can't open this file" with no Retry, like a missing
   one. A stream's open failure keeps its own line.
 
+## After acceptance: the opening state (owner, 2026-12-02)
+
+Found in the owner's acceptance run: until an item opens and its length is known, the bottom bar was given no times, so it drew
+only its two buttons and an empty, highlightable right-time box, and a stalled open showed nothing at all for up to 90 s.
+
+- **The bar is always whole.** Before the length is known (an item opening, or a stream with no known length) it shows the
+  full-width track with no fill, the current time (`0:00` while opening), and `--:--` on the right. Neither the track nor `--:--`
+  takes clicks or gets a hover highlight until the length is known. Once it is, the bar is exactly as before.
+- **The opening line.** When an open (or a Retry's reopen, or a replacement) has waited 1 s without the item opening, the
+  buffering line's place shows "Opening…"; once the source reports a stall during that open, it reads "Waiting for the
+  stream…". It goes when the item opens or a card replaces it (the error card at the give-up, as today). Same look and place as
+  the "Buffering…" line, which is already accepted over DV. This is not the "Buffering…" line: AGENTS.md's rule that network
+  retries alone never show "Buffering…" still holds while an item plays; while it opens nothing is playing, so a stall is the
+  whole story.
+
 ## Open questions for the owner
 
 None left (the subtitle-file question became ruling 4).
