@@ -196,6 +196,12 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 - No playback-level test of the soft overflow budget (unit tests only).
 - Coverage to add: `ReadAheadSource`'s stale-generation path and `Length = -1`; `ParseHvcC` / `ParseAvcC` on malformed input; a DV keyframe test (prefix plus RPU); the guarded stored-pair fallback in `HdrSession`.
 
+## M7 follow-ups (right-click menu and stats)
+
+- The stats panel's `Frames` row shows the viewport only: Media Foundation doesn't report dropped or rendered frame counts to this player (`BufferingProgress` and `DownloadProgress` throw `E_NOINTERFACE`), so there are no dropped-frame figures.
+- The `Colour` row reads the user's own Windows HDR state once per item, at its display preparation. A change made in Windows Settings mid-playback isn't shown until the next item.
+- Owner acceptance: the panel's brightness over Dolby Vision, and its figures against the monitor's OSD.
+
 ## Docs
 
 - Confirm that the Flaticon free licence's redistribution terms allow the app icon file in a public repository.

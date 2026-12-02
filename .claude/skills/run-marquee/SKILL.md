@@ -55,6 +55,8 @@ What to look for in the log:
 | `scrub: seek to …`, `watch again: seek to …` | Scrubs on the bar's line and Watch again: set now, retargeted, or queued |
 | `key A:`, `key S:`, `key C:`, `key: m`, `key: up/down` | Track and volume keys |
 | `screen:` | The card, the bar, the cursor and the notice line |
+| `menu: opened (right-click)`, `menu: closed, <why>`, `menu: <action>` | The menu opening, closing and what was picked; `menu: not opened (...)` says why not; `menu: ... ignored` is a pick on a changed item |
+| `stats: shown (<why>)`, `stats: hidden (<why>)`, `stats: the tick failed` | The panel toggled (key, button or menu); a failed tick is logged once. With `--log`, a `stats:` line per second lists the rows |
 | `activation:` | A redirected launch (the running instance logs it), or one kept for a relaunch while closing |
 
 ## Keys and mouse (M4)
@@ -73,6 +75,8 @@ What to look for in the log:
 | ↑ / ↓ (panel closed) | Volume ±5 % on the perceptual curve |
 | Enter | Picks in the panel; else Retry (error card), or Play next / Watch again (Finished card; Play next when it is offered) |
 | `Ctrl+O` | Windows' file picker at any time; playback keeps going until a file is picked |
+| `I`, or the panel's `[×]` | Stats for nerds on and off (top-right, dim, takes no keys; stays across items) |
+| Right-click on the picture, Shift+F10, the Menu key | The menu: Play/Pause, Audio ▸, Subtitles ▸, Open file…, Full screen, Copy debug info, Stats for nerds. Not over the Error or Finished cards or the open track panel; while it is open the player's keys go to the menu |
 | Home | Undoes a resume (back to 0) for a while |
 | Drop a file on the window | Opens the first video or playlist; anything else shows "Marquee can't open that file" |
 | Media keys, the Windows media flyout | Play and Pause follow the play intent (also during a held Play); Next is Play next on the Finished card |
@@ -80,7 +84,7 @@ What to look for in the log:
 | Hover / click / drag on the bar's line | Thicker line with a time label; a click seeks at once; a drag seeks on release |
 | Click on the bar's right time | Remaining ↔ total |
 
-Unattended runs can't press keys or move the mouse (no input injection): hover, clicks, drags and keys are owner checks.
+Unattended runs can't press keys or move the mouse (no input injection), so the stats panel has a Debug-only hook: set `MARQUEE_DEV_STATS=1` in the environment before launching a Debug build and it shows the panel at startup and copies the debug info once after the item opens (read the clipboard afterwards). It is not a flag and doesn't exist in Release. Everything else is an owner check: hover, clicks, drags and keys are owner checks.
 
 When checking a log entry from the owner's run, redact `DISPLAY#…` monitor paths before quoting it.
 

@@ -151,10 +151,25 @@ lines) for when a developer asks.
 | ↑ / ↓ | Volume (or move in the panel) |
 | Enter | Pick in the panel; Retry on the error card; Play next (when offered) or Watch again on the Finished card |
 | Ctrl+O | Open a file |
+| I | Stats for nerds on / off |
+| Right-click, Shift+F10 or the Menu key | The menu: Play/Pause, Audio, Subtitles, Open file, Full screen, Copy debug info, Stats for nerds |
 | Home | Undo a resume (start over) |
 | Media keys | Play / pause, and Next for Play next. The Windows media flyout shows the title |
 
 Click or drag on the bottom bar's line to seek. Click the remaining time to see the total.
+
+### Stats for nerds
+
+Press `I` (or pick it in the right-click menu) to show a small readout at the top-right: the video format, Dolby Vision, the colour
+path, the audio, the source, the read-ahead and buffer, and the position. It is dim and has no backing, it never pauses or dims the
+picture, and it takes no keys. Press `I` again or click its `[×]` to hide it. It stays across items. A value Marquee doesn't know
+shows `—`. The Frames row shows the viewport only: Windows doesn't report dropped frames to the player.
+
+**Copy debug info** (in the menu) puts the same rows on the clipboard, with the version and the time, ready for a bug report. It is
+masked like the log (no stream link, no profile path), but read it before you post it.
+
+The menu opens on a right-click over the picture, or with Shift+F10 or the Menu key. It doesn't open over the Error or Finished
+cards or the open track panel. While it is open, the player's keys go to the menu.
 
 ## Build and test
 
