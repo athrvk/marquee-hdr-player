@@ -99,7 +99,7 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 
 ### Subtitles
 
-- A forward seek into unread territory misses the cue that began before the landing keyframe (up to one line); a short subtitle-only read from before the keyframe would fix it.
+- A forward seek into unread territory misses the cue that began before the landing keyframe (up to one line); a short subtitle-only read from before the keyframe would fix it. Since M8 a PGS line that was showing across the unread gap is dropped too (missed until the track's next event), not left stale.
 - Styled ASS (positioning, signs, karaoke) is shown as plain text.
 - Cue replay holds the cue lock while it runs, `Dispose` waits for it, and it ignores `_disposed`.
 - After a seek, if Media Foundation re-enters cues out of order, a cue without a duration joins the next cue instead of being replaced (`CueRouter.Enter`).
@@ -205,6 +205,9 @@ engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
 - Cue-entered events that arrive late after a seek can move the image store's eviction playhead back. This affects eviction order only.
 - A display set whose rectangles are all unusable gives no event, so a stale image can stay until the next one.
 - An event's duration is the packet's, so when a packet also has a display delay the end overshoots by that delay.
+- The read position behind the stale-line skip after a forward seek is the latest subtitle packet's time. In MPEG-TS a PGS packet can
+  sit in the file behind video with a later time, so the read position can be slightly optimistic, and in rare cases the stale line
+  can still appear.
 - Placement uses the video's natural size, as `PlaceVideo` does; whether an anamorphic DVD lines up is an owner check.
 - `ImageStore.Put` invokes `ImagesArrived` as one delegate: a handler that throws skips the handlers after it for that event (the source
   catches it, and the App's handler never throws).

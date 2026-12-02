@@ -142,7 +142,7 @@ public class SubtitleCueTests
         using var source = Open(SyntheticClips.MultiLanguageMkv());
         var cues = new Cues(source);
         var landed = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
-        source.SeekLanded += (_, actual) => landed.TrySetResult(actual);
+        source.SeekLanded += (_, actual, _) => landed.TrySetResult(actual);
 
         var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: async session =>
         {
@@ -326,8 +326,8 @@ public class SubtitleCueTests
                 (d.Cue.Start - TimeSpan.FromSeconds(1)).Duration() <= Tick)
                 refills.Enqueue((d, source.Pictures.TryGet(d.Cue.PictureId!.Value, out _)));
         });
-        var landed = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
-        source.SeekLanded += (_, actual) => landed.TrySetResult(actual);
+        var landed = new TaskCompletionSource<(TimeSpan Actual, TimeSpan? ReadTo)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        source.SeekLanded += (_, actual, readTo) => landed.TrySetResult((actual, readTo));
         long firstId = 0;
 
         var result = await MarqueeSourceTests.PlayAsync(source, whilePlaying: async session =>
@@ -339,7 +339,11 @@ public class SubtitleCueTests
             Assert.False(source.Pictures.TryGet(firstId, out _), $"the 1 s event is still stored under the cap: {cues}");
             session.Position = TimeSpan.Zero;
             session.MediaPlayer.Play(); // as in Seeking_back_to_the_start_after_the_end_raises_no_cue_twice
-            Assert.Equal(TimeSpan.Zero, await Guard.ResultAsync(landed.Task, "the seek back to 0 landing"));
+            var (actual, readTo) = await Guard.ResultAsync(landed.Task, "the seek back to 0 landing");
+            Assert.Equal(TimeSpan.Zero, actual);
+            // The read position: the whole file was read before the seek, so it is the last subtitle packet's time. A PGS cue
+            // starts at its packet's time (start_display_time is 0), so that is the latest cue start.
+            Assert.Equal(cues.Raised.Max(c => c.Start), readTo);
             await Guard.WaitUntilAsync(() => !refills.IsEmpty, $"the 1 s event read again after the seek: {cues}");
         });
 

@@ -1502,6 +1502,105 @@ public class PacketPumpTests
         Assert.Equal(TimeSpan.FromSeconds(8), after[0]);
     }
 
+    // ---- The read position a seek hands out (M8 final wave, item A) ----
+
+    /// <summary>
+    /// A subtitle packet at each of the first <paramref name="seconds"/> whole seconds, just before that second's first packet
+    /// (a video keyframe at even seconds).
+    /// </summary>
+    private static List<DemuxPacket> WithSubtitles(List<DemuxPacket> packets, int seconds)
+    {
+        for (int s = seconds - 1; s >= 0; s--)
+        {
+            int at = packets.FindIndex(p => p.Timestamp == TimeSpan.FromSeconds(s));
+            packets.Insert(at, Frame(Subtitle, s * 1000, 500, keyframe: true));
+        }
+        return packets;
+    }
+
+    private static int IndexOf(List<DemuxPacket> packets, int stream, int seconds) =>
+        packets.FindIndex(p => p.StreamIndex == stream && p.Timestamp == TimeSpan.FromSeconds(seconds));
+
+    [Fact]
+    public async Task A_seek_hands_out_the_latest_subtitle_time_its_sinks_got_before_it()
+    {
+        var packets = WithSubtitles(Interleaved(20), 20);
+        // The read stalls just before the subtitle at 6 s: the sink got the ones at 0 to 5 s.
+        var reader = new TimelineReader(packets, Video) { BlockAt = IndexOf(packets, Subtitle, 6) };
+        using var pump = SeekablePump(reader, [VideoLane(100), Passthrough(Audio, 100), SinkLane(Subtitle, (_, _) => { })]);
+        pump.Start();
+        Guard.WaitUntil(() => reader.Blocked, "the read stalling before the subtitle at 6 s");
+
+        var start = await Guard.ResultAsync(pump.SeekToAsync(TimeSpan.FromSeconds(12)), "the seek to 12 s");
+
+        Assert.Equal(new PumpStart(TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(5)), start);
+    }
+
+    [Fact]
+    public async Task A_subtitle_packet_read_but_dropped_as_pre_seek_does_not_count()
+    {
+        // No interrupt: the seek bumps the generation while the read stays blocked on the subtitle at 6 s, then the released
+        // read returns it in the old generation. The sink never gets it, so it must not count, or a clear read that way would
+        // hide the gap after it.
+        var packets = WithSubtitles(Interleaved(20), 20);
+        var reader = new TimelineReader(packets, Video) { BlockAt = IndexOf(packets, Subtitle, 6) };
+        var fed = new ConcurrentQueue<(TimeSpan Timestamp, int Generation)>();
+        using var pump = new PacketPump(
+            reader.TryRead, [VideoLane(100), Passthrough(Audio, 100), SinkLane(Subtitle, (p, g) => fed.Enqueue((p.Timestamp, g)))],
+            seek: reader.Seek);
+        pump.Start();
+        Guard.WaitUntil(() => reader.Blocked, "the read stalling on the subtitle at 6 s");
+
+        var seek = pump.SeekToAsync(TimeSpan.FromSeconds(12));
+        reader.Release();
+        var start = await Guard.ResultAsync(seek, "the seek to 12 s");
+
+        Assert.Equal(new PumpStart(TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(5)), start);
+        Assert.Contains(reader.Seeks, t => t == TimeSpan.FromSeconds(12)); // so the 6 s packet was read before the seek ran
+        Assert.DoesNotContain(fed, f => f.Timestamp == TimeSpan.FromSeconds(6) && f.Generation == 0);
+    }
+
+    [Fact]
+    public async Task A_generation_whose_sinks_got_nothing_hands_out_no_read_position()
+    {
+        // Subtitles only in the first 4 s: after the seek to 12 s the sink gets nothing, so the next seek has no read position,
+        // although an older generation had one.
+        var packets = WithSubtitles(Interleaved(20), 4);
+        var reader = new TimelineReader(packets, Video);
+        using var pump = SeekablePump(reader, [VideoLane(100), Passthrough(Audio, 100), SinkLane(Subtitle, (_, _) => { })]);
+        pump.Start();
+
+        var first = await Guard.ResultAsync(pump.SeekToAsync(TimeSpan.FromSeconds(12)), "the seek to 12 s");
+        Assert.Equal(TimeSpan.FromSeconds(12), first.Start);
+        var second = await Guard.ResultAsync(pump.SeekToAsync(TimeSpan.FromSeconds(4)), "the seek to 4 s");
+
+        Assert.Equal(new PumpStart(TimeSpan.FromSeconds(4), null), second);
+    }
+
+    [Fact]
+    public async Task A_retargeted_seek_keeps_the_later_read_position_of_the_generations_it_left()
+    {
+        // The read stalls before the subtitle at 6 s (the sink got 0 to 5 s). The seek to 2 s lands one packet early, on the
+        // subtitle at 2 s, which the sink gets, then stalls before the keyframe, so its start is unknown. Retargeted to 16 s,
+        // it hands out 5 s: the later of what either generation delivered before it landed.
+        var packets = WithSubtitles(Interleaved(20), 20);
+        var reader = new TimelineReader(packets, Video) { BlockAt = IndexOf(packets, Subtitle, 6), LandEarlyBy = 1 };
+        var fed = new ConcurrentQueue<(TimeSpan Timestamp, int Generation)>();
+        using var pump = SeekablePump(
+            reader, [VideoLane(100), Passthrough(Audio, 100), SinkLane(Subtitle, (p, g) => fed.Enqueue((p.Timestamp, g)))]);
+        pump.Start();
+        Guard.WaitUntil(() => reader.Blocked, "the read stalling before the subtitle at 6 s");
+
+        reader.BlockAt = IndexOf(packets, Video, 2);
+        var seek = pump.SeekToAsync(TimeSpan.FromSeconds(2));
+        Guard.WaitUntil(() => fed.Any(f => f.Generation == 1 && f.Timestamp == TimeSpan.FromSeconds(2)) && reader.Blocked,
+            "the subtitle at 2 s delivered after the seek, and the read stalling before its keyframe");
+        Assert.True(pump.TryRetarget(TimeSpan.FromSeconds(16)));
+        var start = await Guard.ResultAsync(seek, "the retargeted seek to 16 s");
+
+        Assert.Equal(new PumpStart(TimeSpan.FromSeconds(16), TimeSpan.FromSeconds(5)), start);
+    }
+
     // ---- Retargeting (M4) ----
 
     /// <summary>

@@ -1374,14 +1374,16 @@ public sealed partial class MainWindow : Window
     /// <item>A Retry's start is no longer pending (<see cref="RetryPoint.StartLanded"/>).</item>
     /// <item>The current subtitle cues are cleared on the UI thread, so no stale line stays on screen; Media Foundation
     /// re-enters the cues active at the new start. The clear is queued here, synchronously: the source raises SeekLanded
-    /// before it completes the seek's deferral, so the clear is queued before Media Foundation can resume and re-enter a cue.</item>
+    /// before it completes the seek's deferral, so the clear is queued before Media Foundation can resume and re-enter a cue.
+    /// The same step arms the router's skip when the landing is past <paramref name="readTo"/> (the read position: a picture
+    /// event read before it may have its clear in the unread gap, see <see cref="CueRouter"/>), with that same ordering.</item>
     /// <item>The queued skip or scrub, if any and not the <paramref name="target"/> that just landed, is set on the UI thread.
     /// During an audio switch the coalescer ignores the landing (it is the switch's), and a queued one waits for
     /// <see cref="OnAudioSwitched"/>. When nothing follows, a queued <c>A</c> press goes now, and an open panel's audio rows
     /// are enabled again (<see cref="AfterSeekIdle"/>).</item>
     /// </list>
     /// </summary>
-    void OnSeekLanded(MediaPipeline pipeline, TimeSpan target, TimeSpan actual)
+    void OnSeekLanded(MediaPipeline pipeline, TimeSpan target, TimeSpan actual, TimeSpan? readTo)
     {
         Interlocked.Increment(ref _seeksLanded); // the stats panel's "seeks": every landed seek of the item
         _retryPoint.StartLanded(); // the player's position shows where playback is again (a Retry's start seek, say)
@@ -1393,8 +1395,10 @@ public sealed partial class MainWindow : Window
             if (!IsCurrent(pipeline)) return;
             var router = pipeline.Router;
             bool showing = router.Text is not null;
-            router.ClearCurrent();
-            AppLog.Info($"subtitles: current cues cleared, the seek landed at {Fmt(actual)}{(showing ? " (a line was showing)" : "")}");
+            router.ClearCurrent(actual, readTo); // with the skip of a landing past the read position, in this one step
+            bool past = readTo is { } read && actual > read;
+            AppLog.Info($"subtitles: current cues cleared, the seek landed at {Fmt(actual)}" +
+                $"{(showing ? " (a line was showing)" : "")}{(past ? $", past the read position {Fmt(readTo!.Value)}" : "")}");
             UpdateMediaTimeline(); // the flyout's position after a seek
         });
         // A queued target equal to the landed one (a retargeted seek that landed before OnRetargeted) is not set again.
@@ -2100,13 +2104,18 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// A seek's start request failed (no landing will come): ← / → start afresh instead of waiting out the timeout, and a
-    /// queued <c>A</c> press goes now.
+    /// queued <c>A</c> press goes now. The router's skip of an earlier landing past the read position is disarmed: this seek
+    /// moved away from that landing, but has none of its own to judge.
     /// </summary>
-    void OnSeekFailed(TimeSpan requested)
+    void OnSeekFailed(MediaPipeline pipeline, TimeSpan requested)
     {
         ResumeLanded(); // no landing will come: the tracker would otherwise never hear of Playing
         _skips.Release($"the start request for {Fmt(requested)} failed");
-        _ui.TryEnqueue(AfterSeekIdle);
+        _ui.TryEnqueue(() =>
+        {
+            if (IsCurrent(pipeline)) pipeline.Router.DisarmSkip();
+            AfterSeekIdle();
+        });
     }
 
     static string Fmt(TimeSpan t) => t.ToString(@"hh\:mm\:ss\.f");
@@ -2814,13 +2823,13 @@ public sealed partial class MainWindow : Window
                 // Raised under the source's starvation lock on a Media Foundation thread: no file I/O here.
                 LogLater($"starvation: {(s ? "on" : "off")}");
             },
-            SeekLanded: (target, actual) =>
+            SeekLanded: (target, actual, readTo) =>
             {
-                if (Current()) OnSeekLanded(pipeline, target, actual);
+                if (Current()) OnSeekLanded(pipeline, target, actual, readTo);
             },
             SeekFailed: requested =>
             {
-                if (Current()) OnSeekFailed(requested);
+                if (Current()) OnSeekFailed(pipeline, requested);
             },
             AudioSwitched: track =>
             {

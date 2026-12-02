@@ -28,6 +28,14 @@ public readonly record struct ShownPicture(int StreamIndex, long PictureId);
 /// event replaces the previous one, never joins it.
 /// </para>
 /// <para>
+/// <b>A landing past what was read</b> (<see cref="ClearCurrent(TimeSpan, TimeSpan?)"/>, M8): a PGS event read before a seek
+/// is open-ended (its clear is a cue of its own), and when the seek lands past the read position its clear may lie in the
+/// unread gap. Media Foundation re-enters the event there (its window covers the landing), so it would stay up until the
+/// track's next event. Until the next landing (or <see cref="ClearCurrent()"/>, <see cref="DisarmSkip"/>), an open-ended
+/// event (not a clear) that starts before the read position is then skipped: a missed line instead of a stale one. Clears,
+/// timed events, text cues and events from the read position on enter as usual.
+/// </para>
+/// <para>
 /// Not thread-safe: use it from one thread, the UI thread (marshal <c>CueEntered</c>/<c>CueExited</c> there first).
 /// <see cref="TextChanged"/>, <see cref="PictureChanged"/> and <see cref="PresentedChanged"/> are raised on that thread, only
 /// on a change, after every property already has its new value. <see cref="TrackOrdinal"/> reads only immutable state and
@@ -46,6 +54,8 @@ public sealed class CueRouter
     // Per track: the entered picture cues that have not exited yet (and were not dropped), in entry order.
     private readonly Dictionary<int, List<ActivePicture>> _pictures = [];
     private int? _presented;
+    // Armed by a landing past the read position: open-ended events that start before this are skipped (see the class notes).
+    private TimeSpan? _skipReadBefore;
 
     private sealed record ActiveCue(string Id, string Text, int Lines, bool ReplacedByNext);
 
@@ -112,16 +122,19 @@ public sealed class CueRouter
     /// <summary>
     /// A picture cue entered (its start was reached): event <paramref name="pictureId"/>, or a <paramref name="clear"/>.
     /// <paramref name="replacedByNext"/>: it came without a duration (open-ended), so a cue with a later start replaces it (it
-    /// is dropped when that cue enters, and dropped at once when one is already active).
+    /// is dropped when that cue enters, and dropped at once when one is already active). Returns false when it was skipped
+    /// because the last seek landed past the read position (see the class notes; it then changes nothing), else true.
     /// </summary>
-    public void EnterPicture(int streamIndex, string id, TimeSpan start, long pictureId, bool clear, bool replacedByNext)
+    public bool EnterPicture(int streamIndex, string id, TimeSpan start, long pictureId, bool clear, bool replacedByNext)
     {
-        if (!_ordinals.ContainsKey(streamIndex)) return;
+        if (!_ordinals.ContainsKey(streamIndex)) return true;
+        if (!clear && replacedByNext && ReadBeforeTheSeek(start)) return false;
         if (!_pictures.TryGetValue(streamIndex, out var cues)) _pictures[streamIndex] = cues = [];
         cues.RemoveAll(c => c.Id == id || (c.OpenEnded && c.Start < start));
         if (!(replacedByNext && cues.Any(c => c.Start > start)))
             cues.Add(new ActivePicture(id, start, pictureId, clear, replacedByNext));
         if (_presented == streamIndex) Update(Text, Winner(streamIndex));
+        return true;
     }
 
     /// <summary>A cue (text or picture) exited (its end was reached). Ignored unless it is one of its track's active cues.</summary>
@@ -133,16 +146,42 @@ public sealed class CueRouter
     }
 
     /// <summary>
+    /// A seek landed at <paramref name="landing"/>: <see cref="ClearCurrent()"/>, then, when the landing is past
+    /// <paramref name="readPosition"/>, the skip for this landing is armed (see the class notes). Both are on the cue timeline
+    /// (Media Foundation's 0-based one, the cues' <c>start</c>). <paramref name="readPosition"/> is the latest subtitle packet
+    /// time read before the seek (<see cref="Playback.MarqueeSource.SeekLanded"/>), or null when none was: nothing is skipped
+    /// then.
+    /// </summary>
+    public void ClearCurrent(TimeSpan landing, TimeSpan? readPosition)
+    {
+        ClearCurrent();
+        if (readPosition is { } read && landing > read) _skipReadBefore = read;
+    }
+
+    /// <summary>
     /// A seek landed: forgets every track's active cues and blanks the screen (text and picture), so no stale cue stays on
     /// screen. The presented track stays. Media Foundation re-enters the cues that are active at the new position, and those
-    /// show again; a late exit of a forgotten cue is ignored.
+    /// show again; a late exit of a forgotten cue is ignored. Disarms the skip of an earlier landing past the read position.
     /// </summary>
     public void ClearCurrent()
     {
+        DisarmSkip();
         _active.Clear();
         _pictures.Clear();
         Update(null, null);
     }
+
+    /// <summary>
+    /// Disarms the skip of a landing past the read position (see the class notes) without clearing anything: for a seek that
+    /// failed, which has no landing to judge.
+    /// </summary>
+    public void DisarmSkip() => _skipReadBefore = null;
+
+    /// <summary>
+    /// Whether a picture cue starting at <paramref name="start"/> was read before a seek that landed past the read position
+    /// (the one place this boundary is decided).
+    /// </summary>
+    private bool ReadBeforeTheSeek(TimeSpan start) => _skipReadBefore is { } read && start < read;
 
     /// <summary>The track's active text cues, newest first while they fit in <see cref="MaxLines"/> lines, shown oldest first.</summary>
     private string? Compose(int streamIndex)

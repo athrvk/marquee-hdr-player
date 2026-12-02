@@ -243,3 +243,16 @@ Decisions made while building, each checked against the code. Where one differs 
 - **`MARQUEE_DEV_PICTURES=1` is a Debug-only hook**, read once at launch, for runs that can't press keys. It is not a flag and not in
   a Release build. It runs one script on the first item: the bar held from 2.5 s to 4.5 s, a seek back to 0.5 s, a seek forward to
   3.2 s, then one `S` press, each step logged as `dev pictures: <step>`.
+- **A seek that lands past what was read drops a PGS line instead of leaving it stale** (final review, controller's ruling). A PGS
+  event is added with a 60 s window because its clear isn't known yet. After a seek past the pump's read position, the clear may lie
+  in the unread gap, and Media Foundation re-enters the event, which would stay up until the track's next event. So:
+  - The read position R is the latest packet time a subtitle decoder got in the generation the seek leaves (a packet the pump drops
+    as read before the seek never counts). `PacketPump.Feed` counts it under the pump's lock with its generation check, and the
+    seek takes it in the same lock step as its generation bump. A seek that replaces one whose start is still unknown (a newer seek,
+    a retarget) keeps the later of the two. With no subtitle packet in that generation, R is none.
+  - `MarqueeSource.SeekLanded` hands R out with the landing, on the cue timeline (0-based, clamped at 0).
+  - `OnSeekLanded` arms the skip in the same UI step as the clear (`CueRouter.ClearCurrent(actual, R)`). When `actual > R`, an
+    open-ended event (not a clear) that starts before R is skipped on its re-entries, logged as `picture: skipped event <id> after a
+    seek past the read position`. Clears, timed (VobSub) events, text cues and events from R on are untouched. The next landing,
+    a failed seek and a new pipeline (replace, Retry) disarm it.
+  - The trade: a missed line until the track's next event, which M3 already accepts for a forward seek, instead of a stale one.

@@ -16,7 +16,7 @@ sealed record SourceHandlers(
     Action<string> Log,
     Action<SourceState> SourceStateChanged,
     Action<bool> StarvationChanged,
-    Action<TimeSpan, TimeSpan> SeekLanded,
+    Action<TimeSpan, TimeSpan, TimeSpan?> SeekLanded,
     Action<TimeSpan> SeekFailed,
     Action<AudioTrack> AudioSwitched,
     Action<EndReason, string?> Ended);
@@ -418,7 +418,11 @@ sealed class MediaPipeline : IDisposable
             _ui.TryEnqueue(() =>
             {
                 if (!_isCurrent(this)) return;
-                Router.EnterPicture(stream, id, picture.Start, pictureId, picture.IsClear, picture.OpenEnded);
+                if (!Router.EnterPicture(stream, id, picture.Start, pictureId, picture.IsClear, picture.OpenEnded))
+                {
+                    AppLog.Detail($"picture: skipped event {pictureId} after a seek past the read position");
+                    return;
+                }
                 AppLog.Detail($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
             });
             return;

@@ -70,7 +70,7 @@ public sealed class MarqueeSource : IDisposable
     private Action<bool>? _starvationChanged;
     private readonly object _starveGate = new();
     private int _waiting; // requests waiting on the pump; guarded by _starveGate
-    private Action<TimeSpan, TimeSpan>? _seekLanded;
+    private Action<TimeSpan, TimeSpan, TimeSpan?>? _seekLanded;
     private Action<TimeSpan>? _seekFailed;
     private int _started;
     private int _videoSamplesServed;
@@ -451,10 +451,14 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>
     /// Raised once per real seek (never for the initial start or a resume), right after the actual start was reported to
     /// Media Foundation, with the requested target (clamped to [0, Duration - 1 s]; after a <see cref="TryRetargetSeek"/>,
-    /// the retargeted one) and the actual start, both on Media Foundation's 0-based timeline. Raised on a background
-    /// thread; handlers must be quick, and exceptions they throw are swallowed.
+    /// the retargeted one), the actual start and the read position, all on Media Foundation's 0-based timeline (the cues'
+    /// timeline: the streams' timestamps minus <see cref="StartPosition"/>, clamped at 0). The read position (M8) is the
+    /// latest timestamp of a subtitle packet the subtitle decoders got before the seek, in the generation it left, or null
+    /// when they got none there (also for a file without subtitle tracks); see <see cref="PacketPump"/>'s class notes. A
+    /// landing past it may have left a picture event's clear unread. Raised on a background thread; handlers must be quick,
+    /// and exceptions they throw are swallowed.
     /// </summary>
-    public event Action<TimeSpan, TimeSpan>? SeekLanded
+    public event Action<TimeSpan, TimeSpan, TimeSpan?>? SeekLanded
     {
         add { lock (_logGate) _seekLanded += value; }
         remove { lock (_logGate) _seekLanded -= value; }
@@ -834,14 +838,14 @@ public sealed class MarqueeSource : IDisposable
         }
     }
 
-    private void RaiseSeekLanded(TimeSpan target, TimeSpan actual)
+    private void RaiseSeekLanded(TimeSpan target, TimeSpan actual, TimeSpan? readTo)
     {
-        Action<TimeSpan, TimeSpan>? handlers;
+        Action<TimeSpan, TimeSpan, TimeSpan?>? handlers;
         lock (_logGate) handlers = _seekLanded;
         if (handlers is null) return;
-        foreach (Action<TimeSpan, TimeSpan> handler in handlers.GetInvocationList())
+        foreach (Action<TimeSpan, TimeSpan, TimeSpan?> handler in handlers.GetInvocationList())
         {
-            try { handler(target, actual); }
+            try { handler(target, actual, readTo); }
             catch { /* a subscriber must not break the seek */ }
         }
     }
@@ -1138,7 +1142,7 @@ public sealed class MarqueeSource : IDisposable
             // Media Foundation asks for no samples while this deferral is open: a seek stuck behind the network is starvation too.
             AdjustWaiting(+1);
             waiting = true;
-            Task<TimeSpan> seek;
+            Task<PumpStart> seek;
             OpenSeek open;
             AudioEntry? switching;
             lock (_serveGate)
@@ -1151,7 +1155,7 @@ public sealed class MarqueeSource : IDisposable
                     Volatile.Write(ref _selection, new AudioSelection(switching.Option.Track, switching.Option.Stream));
                 // From the generation bump on nothing older is served, and the new generation waits for `reported`.
                 _startReportedTask = reported.Task;
-                seek = _pump.SeekAsync(target);
+                seek = _pump.SeekToAsync(target);
                 // Only once the seek is under way: TryRetargetSeek may move it from now until its start is taken.
                 _openSeek = open = new OpenSeek(target, _pump.Generation, switches: switching is not null);
             }
@@ -1251,13 +1255,13 @@ public sealed class MarqueeSource : IDisposable
     /// </summary>
     private async Task ReportStartAsync(
         MediaStreamSourceStartingRequest request, MediaStreamSourceStartingRequestDeferral deferral, OpenSeek open,
-        Task<TimeSpan> seek, TaskCompletionSource reported, AudioTrack? switchedTo)
+        Task<PumpStart> seek, TaskCompletionSource reported, AudioTrack? switchedTo)
     {
         bool landed = false;
         TimeSpan target = default;
         try
         {
-            var actual = await seek.ConfigureAwait(false); // never faults (PacketPump.SeekAsync)
+            var (actual, readTo) = await seek.ConfigureAwait(false); // never faults (PacketPump.SeekToAsync)
             // The task has the start of the seek's latest target: a retarget that came too late found no start waiting.
             (target, int generation) = TakeOpenSeek(open);
             var onTimeline = actual - StartPosition;
@@ -1268,7 +1272,7 @@ public sealed class MarqueeSource : IDisposable
             Volatile.Read(ref _startReported)?.Invoke(actual);
             Volatile.Read(ref _seekReported)?.Invoke(new ReportedStart(actual, generation, switchedTo));
             landed = true;
-            RaiseSeekLanded(target - StartPosition, onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
+            RaiseSeekLanded(target - StartPosition, onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline, OnTimeline(readTo));
         }
         catch (Exception ex)
         {
@@ -1284,6 +1288,10 @@ public sealed class MarqueeSource : IDisposable
             if (switchedTo is not null) RaiseAudioSwitched(switchedTo); // the lane was swapped either way
         }
     }
+
+    /// <summary>A time in the streams' timestamps on Media Foundation's 0-based timeline, clamped at 0 like the cues.</summary>
+    private TimeSpan? OnTimeline(TimeSpan? streamTime) =>
+        streamTime is { } t ? (t - StartPosition < TimeSpan.Zero ? TimeSpan.Zero : t - StartPosition) : null;
 
     /// <summary>
     /// Takes an open seek's target and generation for its report, and closes it to <see cref="TryRetargetSeek"/>. Idempotent.

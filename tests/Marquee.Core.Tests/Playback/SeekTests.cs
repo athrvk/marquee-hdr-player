@@ -36,7 +36,7 @@ public class SeekTests
         {
             Source = source;
             source.Log += _logs.Enqueue;
-            source.SeekLanded += (_, actual) => _landings.Enqueue(actual);
+            source.SeekLanded += (_, actual, _) => _landings.Enqueue(actual);
             var prior = source.SampleServed;
             source.SampleServed = s =>
             {
@@ -216,8 +216,8 @@ public class SeekTests
         var env = await PlaybackEnvironment.DetectAsync();
         using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.HevcEac3LongMkv()), env);
         var landings = new ConcurrentQueue<(TimeSpan Target, TimeSpan Actual)>();
-        source.SeekLanded += (t, a) => landings.Enqueue((t, a));
-        source.SeekLanded += (_, _) => throw new InvalidOperationException("a faulty subscriber must not break seeking");
+        source.SeekLanded += (t, a, _) => landings.Enqueue((t, a));
+        source.SeekLanded += (_, _, _) => throw new InvalidOperationException("a faulty subscriber must not break seeking");
         using var session = new Session(source);
         await session.PlayAsync();
         Assert.Empty(landings); // the initial start is not a seek
@@ -392,7 +392,7 @@ public class SeekTests
             // and a Paused, the two collapsed, a brief Playing between them) depends on how fast it gets to them, so no
             // wait or assertion depends on that order.
             var events = new ConcurrentQueue<string>();
-            source.SeekLanded += (_, _) => events.Enqueue("landed");
+            source.SeekLanded += (_, _, _) => events.Enqueue("landed");
             source.Mss.Starting += (_, e) => events.Enqueue(e.Request.StartPosition is null ? "resume" : "start");
             source.Mss.Paused += (_, _) => events.Enqueue("source paused");
             session.PlaybackSession.PlaybackStateChanged += (s, _) => events.Enqueue($"state {s.PlaybackState}");
@@ -606,7 +606,7 @@ public class SeekTests
         var starts = new ConcurrentQueue<bool>();
         var landings = new ConcurrentQueue<bool>();
         source.StartReported = _ => starts.Enqueue(handler.Released);
-        source.SeekLanded += (_, _) => landings.Enqueue(handler.Released);
+        source.SeekLanded += (_, _, _) => landings.Enqueue(handler.Released);
         using var session = new Session(source);
         session.Log = servedLog;
         await session.PlayAsync();
@@ -681,7 +681,7 @@ public class SeekTests
             var ps = session.PlaybackSession;
             if (skips.Press(delta, ps.Position, ps.NaturalDuration) is { } target) SetPosition(target);
         }
-        source.SeekLanded += (t, a) =>
+        source.SeekLanded += (t, a, readTo) =>
         {
             landings.Enqueue((t, a, session.PlaybackSession.Position));
             if (skips.OnLanded(t) is { } next) _ = Task.Run(() => SetPosition(next)); // MainWindow marshals it to the UI thread
@@ -744,7 +744,7 @@ public class SeekTests
         var starts = new ConcurrentQueue<MarqueeSource.ReportedStart>();
         source.SeekReported = starts.Enqueue;
         var landings = new ConcurrentQueue<(TimeSpan Target, TimeSpan Actual)>();
-        source.SeekLanded += (t, a) => landings.Enqueue((t, a));
+        source.SeekLanded += (t, a, _) => landings.Enqueue((t, a));
         var failed = new ConcurrentQueue<TimeSpan>();
         source.SeekFailed += failed.Enqueue;
         var starvation = new ConcurrentQueue<bool>();
@@ -801,7 +801,7 @@ public class SeekTests
         var file = new StallableSource(SyntheticClips.HevcEac3LongMkv());
         using var source = GuardedOpen.Open(file, env);
         var landings = new ConcurrentQueue<(TimeSpan Target, TimeSpan Actual)>();
-        source.SeekLanded += (t, a) => landings.Enqueue((t, a));
+        source.SeekLanded += (t, a, _) => landings.Enqueue((t, a));
         using var session = new Session(source);
         await session.PlayAsync();
         await session.PlayingOnAsync("playback under way");
@@ -845,7 +845,7 @@ public class SeekTests
         var file = new StallableSource(SyntheticClips.H264AacLongMp4());
         using var source = GuardedOpen.Open(file, env);
         var landings = new ConcurrentQueue<(TimeSpan Target, TimeSpan Actual)>();
-        source.SeekLanded += (t, a) => landings.Enqueue((t, a));
+        source.SeekLanded += (t, a, _) => landings.Enqueue((t, a));
         using var session = new Session(source);
         await session.PlayAsync();
         await session.PlayingOnAsync("playback under way");
@@ -907,7 +907,7 @@ public class SeekTests
             skips.Release("the seek's start request failed");
         };
         source.SeekFailed += _ => throw new InvalidOperationException("a faulty subscriber must not break the start request");
-        source.SeekLanded += (_, _) => Interlocked.Increment(ref landed);
+        source.SeekLanded += (_, _, _) => Interlocked.Increment(ref landed);
         using var session = new Session(source);
         await session.PlayAsync();
         await session.PlayingOnAsync("playback under way");

@@ -593,4 +593,103 @@ public class CueRouterTests
 
         Assert.Equal(new (int?, string?, ShownPicture?)[] { (A, null, new ShownPicture(A, 7)), (B, "Privet", null) }, seen);
     }
+
+    // ---- A seek that lands past what was read (M8 final wave, item A) ----
+    // The landing and the read position R are on the cue timeline (0-based). A PGS event read before the seek may have its
+    // clear in the unread gap between R and the landing, and Media Foundation re-enters it there (its 60 s window covers the
+    // landing): it would stay up until the track's next event. So after such a landing an open-ended event read before R is
+    // skipped (a missed line instead of a stale one).
+
+    [Fact]
+    public void After_a_landing_past_the_read_position_an_open_ended_event_read_before_it_is_skipped()
+    {
+        var (router, pictures, _) = MakePictures();
+        router.Show(A);
+        router.ClearCurrent(landing: S(110), readPosition: S(104));
+
+        bool entered = router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true);
+
+        Assert.False(entered);
+        Assert.Null(router.Picture);
+        Assert.Empty(pictures);
+    }
+
+    [Fact]
+    public void A_landing_within_the_read_position_skips_nothing()
+    {
+        var (router, _, _) = MakePictures();
+        router.Show(A);
+        router.ClearCurrent(landing: S(103), readPosition: S(104));
+        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+
+        // Landing exactly at the read position is within it too.
+        router.ClearCurrent(landing: S(104), readPosition: S(104));
+        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+
+        // No read position (no subtitle packet was read before the seek): nothing to skip.
+        router.ClearCurrent(landing: S(110), readPosition: null);
+        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+    }
+
+    [Fact]
+    public void Clears_timed_events_and_text_are_never_skipped()
+    {
+        var (router, _, _) = MakePictures();
+        router.Show(A);
+        router.ClearCurrent(landing: S(110), readPosition: S(104));
+
+        // A timed event (VobSub: it came with a duration, so its end is known) shows.
+        Assert.True(router.EnterPicture(A, "t", S(98), 1, clear: false, replacedByNext: false));
+        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+        // A clear read before the read position enters (and wins over the earlier event).
+        Assert.True(router.EnterPicture(A, "c", S(100), 2, clear: true, replacedByNext: true));
+        Assert.Null(router.Picture);
+        // A text cue on another track is untouched.
+        router.Enter(B, "b1", "Privet");
+        router.Show(B);
+        Assert.Equal("Privet", router.Text);
+    }
+
+    [Fact]
+    public void An_event_starting_at_or_after_the_read_position_is_not_skipped()
+    {
+        var (router, _, _) = MakePictures();
+        router.Show(A);
+        router.ClearCurrent(landing: S(110), readPosition: S(104));
+
+        Assert.True(router.EnterPicture(A, "at", S(104), 1, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+        Assert.True(router.EnterPicture(A, "after", S(108), 2, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+    }
+
+    [Fact]
+    public void The_skip_is_scoped_to_its_landing()
+    {
+        var (router, _, _) = MakePictures();
+        router.Show(A);
+        router.ClearCurrent(landing: S(110), readPosition: S(104));
+        Assert.False(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+
+        // The next landing (here a seek back, within what was read) replaces the skip: the event shows again.
+        router.ClearCurrent(landing: S(100), readPosition: S(120));
+        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+
+        // A plain clear (no landing to judge) disarms it too.
+        router.ClearCurrent(landing: S(110), readPosition: S(104));
+        router.ClearCurrent();
+        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+        Assert.Equal(new ShownPicture(A, 1), router.Picture);
+
+        // So does a failed seek's disarm, which leaves the screen as it is.
+        router.ClearCurrent(landing: S(110), readPosition: S(104));
+        Assert.True(router.EnterPicture(A, "l2", S(105), 2, clear: false, replacedByNext: true));
+        router.DisarmSkip();
+        Assert.Equal(new ShownPicture(A, 2), router.Picture);
+        Assert.True(router.EnterPicture(A, "l1", S(99), 1, clear: false, replacedByNext: true));
+    }
 }

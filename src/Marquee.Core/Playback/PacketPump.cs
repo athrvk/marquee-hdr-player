@@ -28,6 +28,13 @@ internal sealed record PumpSample(byte[] Data, TimeSpan Timestamp, TimeSpan? Dec
 /// <summary>A read for a consumer of one generation: a sample, null at the end, or stale (a seek moved on).</summary>
 internal readonly record struct PumpRead(PumpSample? Sample, bool Stale);
 
+/// <summary>
+/// A seek's actual start (see <see cref="PacketPump.SeekAsync"/>) and its read position: the latest timestamp of a packet
+/// handed to a sink (a subtitle track) in the generation the seek left, or null when the sinks got none there. Both are in
+/// the streams' timestamps. See the pump's class notes.
+/// </summary>
+internal readonly record struct PumpStart(TimeSpan Start, TimeSpan? ReadTo);
+
 /// <summary>See <see cref="PacketPump.Snapshot"/>.</summary>
 internal sealed record PumpSnapshot(TimeSpan? VideoAhead, TimeSpan? AudioAhead, long OverflowBytes);
 
@@ -159,8 +166,16 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// it. Only a packet read in the current generation is handed on (one read before a seek is dropped), and with that
 /// generation, the one checked: a seek requested while the sink runs bumps the pump's, never the packet's. After a seek the
 /// sink is fed from wherever the demuxer landed (the seek callback flushes its decoder); after a phantom recovery it sees
-/// packets again, so its consumer de-duplicates. An exception from a sink skips that packet only (logged): a sink never fails or ends playback. Sinks are
-/// fixed for the pump's life: an audio-lane swap never touches them.
+/// packets again, so its consumer de-duplicates. An exception from a sink skips that packet only (logged): a sink never
+/// fails or ends playback. Sinks are fixed for the pump's life: an audio-lane swap never touches them.
+/// </para>
+/// <para>
+/// The read position (M8, <see cref="SeekToAsync"/>): the pump keeps the latest timestamp of a packet handed to a sink in the
+/// current generation (one dropped as read before a seek never counts). A requested seek takes it, under the pump's lock in
+/// the same step as its generation bump, and hands it out with its start. A seek that replaces one whose start is still
+/// unknown (a newer seek, a retarget) keeps the later of the two: everything read before it lands counts. With no sink
+/// packet in the generation it left, it is null. The app uses it to tell a landing past what was read (a picture
+/// subtitle's clear may lie in the unread gap).
 /// </para>
 /// </summary>
 internal sealed class PacketPump : IDisposable
@@ -212,10 +227,12 @@ internal sealed class PacketPump : IDisposable
     private int _generation;           // written under _gate; bumped by each SeekAsync
     private PendingSeek? _pending;     // guarded by _gate: kept until a demuxer seek for it succeeds
     private TimeSpan _latestTarget;    // guarded by _gate: the newest SeekAsync target
-    private readonly List<TaskCompletionSource<TimeSpan>> _startWaiters = []; // guarded by _gate
+    private readonly List<TaskCompletionSource<PumpStart>> _startWaiters = []; // guarded by _gate
     private AwaitedSeek? _awaited;     // guarded by _gate: the seek the start waiters await; null once they are taken
     private PumpStream? _laneForNextSeek; // guarded by _gate: staged by ReplaceAudioLaneOnNextSeek, for the next SeekAsync
     private PumpStream? _laneToApply;     // guarded by _gate: bound to a SeekAsync's generation; the pump thread applies it
+    private TimeSpan? _sinkReadTo;        // guarded by _gate: the latest timestamp handed to a sink in this generation
+    private TimeSpan? _seekReadTo;        // guarded by _gate: the newest requested seek's read position (see the class notes)
     private int _started;
     private int _endReason = -1; // an EndReason, or -1; set before the streams end; -1 if Dispose cut the pump short or a seek reopened it
     private string? _endDetail;
@@ -370,14 +387,23 @@ internal sealed class PacketPump : IDisposable
     /// at the old position and the task gets that resume seek's start (see the class notes). The task never faults: if
     /// the pump stops first (Dispose, a failure) or the media ends before a start shows, it completes with the target.
     /// </summary>
-    public Task<TimeSpan> SeekAsync(TimeSpan target)
+    public Task<TimeSpan> SeekAsync(TimeSpan target) =>
+        SeekToAsync(target).ContinueWith(
+            t => t.Result.Start, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+    /// <summary>
+    /// <see cref="SeekAsync"/> with the seek's read position (see <see cref="PumpStart"/> and the class notes): the latest
+    /// timestamp a sink got before the seek. When the pump stops first, the start is the target and the read position the
+    /// one taken by the newest seek.
+    /// </summary>
+    internal Task<PumpStart> SeekToAsync(TimeSpan target)
     {
         if (_seek is null) throw new NotSupportedException("this pump has no seek callback");
-        var start = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var start = new TaskCompletionSource<PumpStart>(TaskCreationOptions.RunContinuationsAsynchronously);
         List<TaskCompletionSource> waiters;
         lock (_gate)
         {
-            if (_stopping || _terminated) return Task.FromResult(target);
+            if (_stopping || _terminated) return Task.FromResult(new PumpStart(target, null));
             if (_laneForNextSeek is { } staged)
             {
                 // This generation is the new track's: the pump thread applies the swap when it takes this seek (or a newer one).
@@ -428,6 +454,12 @@ internal sealed class PacketPump : IDisposable
         // The old position, before the lanes are reset: what the anchor lane served in this generation, else (a seek
         // replaced before anything was served after it) what the seek it replaces carried, while pending or after.
         var served = _anchorLane.Served ?? _pending?.Served ?? _awaited?.Served;
+        // The read position, in the same step as the generation bump (see the class notes): what the sinks got in the
+        // generation this seek leaves, or, replacing a seek whose start is still unknown, the later of that and its own.
+        var readTo = _sinkReadTo;
+        if (_awaited is not null && _seekReadTo is { } carried && (readTo is not { } r || carried > r)) readTo = carried;
+        _seekReadTo = readTo;
+        _sinkReadTo = null;
         Volatile.Write(ref _generation, _generation + 1);
         foreach (var lane in _lanes.Values) lane.Reset();
         _overflowBytes = 0;
@@ -523,8 +555,8 @@ internal sealed class PacketPump : IDisposable
     public void Dispose()
     {
         List<TaskCompletionSource> waiters;
-        List<TaskCompletionSource<TimeSpan>> starts;
-        TimeSpan target;
+        List<TaskCompletionSource<PumpStart>> starts;
+        PumpStart start;
         lock (_gate)
         {
             if (_stopping) return;
@@ -533,11 +565,11 @@ internal sealed class PacketPump : IDisposable
             _overflowBytes = 0;
             waiters = TakeWaiters();
             starts = TakeStartWaiters();
-            target = _latestTarget;
+            start = new PumpStart(_latestTarget, _seekReadTo);
             Wake();
         }
         foreach (var w in waiters) w.TrySetResult();
-        foreach (var s in starts) s.TrySetResult(target);
+        foreach (var s in starts) s.TrySetResult(start);
         if (Volatile.Read(ref _started) == 0) Exit();
     }
 
@@ -630,8 +662,8 @@ internal sealed class PacketPump : IDisposable
         finally
         {
             bool announce = false;
-            List<TaskCompletionSource<TimeSpan>> starts;
-            TimeSpan target;
+            List<TaskCompletionSource<PumpStart>> starts;
+            PumpStart start;
             lock (_gate)
             {
                 _terminated = true;
@@ -643,10 +675,10 @@ internal sealed class PacketPump : IDisposable
                     announce = true;
                 }
                 starts = TakeStartWaiters();
-                target = _latestTarget;
+                start = new PumpStart(_latestTarget, _seekReadTo);
             }
 
-            foreach (var s in starts) s.TrySetResult(target);
+            foreach (var s in starts) s.TrySetResult(start);
             EndAll();
             if (announce) RaiseEnded(reason!.Value, detail); // outside the gate, and before onExit so Exited implies it
             Exit();
@@ -655,12 +687,17 @@ internal sealed class PacketPump : IDisposable
 
     /// <summary>
     /// Hands a sink lane's packet on (see the class notes): only if no seek has moved the pump past the generation it was
-    /// read in, and with that generation (a seek may bump the pump's while the sink runs). A sink's exception skips the packet
-    /// (logged); it never fails the pump.
+    /// read in, and with that generation (a seek may bump the pump's while the sink runs); a packet handed on moves the read
+    /// position. A sink's exception skips the packet (logged); it never fails the pump.
     /// </summary>
     private void Feed(PumpStream sink, DemuxPacket packet, int generation)
     {
-        if (generation != Volatile.Read(ref _generation)) return; // read before a seek
+        lock (_gate)
+        {
+            // Checked and counted in one step with a seek's bump (BeginSeek): a packet is counted and handed on, or neither.
+            if (generation != _generation) return; // read before a seek
+            if (_sinkReadTo is not { } read || packet.Timestamp > read) _sinkReadTo = packet.Timestamp;
+        }
         try
         {
             sink.Sink!(packet, generation);
@@ -853,19 +890,21 @@ internal sealed class PacketPump : IDisposable
     /// <summary>Completes the seeks waiting for this generation's start. Waiters of a newer generation stay waiting.</summary>
     private void CompleteStart(TimeSpan start, int generation)
     {
-        List<TaskCompletionSource<TimeSpan>> starts;
+        List<TaskCompletionSource<PumpStart>> starts;
+        TimeSpan? readTo;
         lock (_gate)
         {
             if (generation != _generation) return;
             starts = TakeStartWaiters();
+            readTo = _seekReadTo;
         }
-        foreach (var s in starts) s.TrySetResult(start);
+        foreach (var s in starts) s.TrySetResult(new PumpStart(start, readTo));
     }
 
     /// <summary>Takes the seeks waiting for a start (and so ends the awaited seek). Called under the gate.</summary>
-    private List<TaskCompletionSource<TimeSpan>> TakeStartWaiters()
+    private List<TaskCompletionSource<PumpStart>> TakeStartWaiters()
     {
-        var starts = new List<TaskCompletionSource<TimeSpan>>(_startWaiters);
+        var starts = new List<TaskCompletionSource<PumpStart>>(_startWaiters);
         _startWaiters.Clear();
         _awaited = null;
         return starts;
