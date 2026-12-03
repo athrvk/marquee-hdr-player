@@ -151,7 +151,7 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 ## Tests
 
 - `Decode_timestamps_are_monotonic_per_stream` failed once in a full run with no message captured; suspect the presented-frame count in `AssertPlayedToEnd`, capture the message if it recurs, and re-anchor that check in content.
-- One full run during a concurrent 4K Dolby Vision session had 5 real-pipeline playback tests trip their hang guard; re-run the suite during DV playback to confirm decoder contention.
+- One full run during a concurrent 4K Dolby Vision session had 5 real-pipeline playback tests trip their hang guard; re-run the suite during DV playback to confirm decoder contention. A second case (0.8.2): one test failed in a Release run while the owner played Dolby Vision in the installed app (the test's name wasn't kept). Fifteen re-runs passed: six with half the CPU cores busy, three beside a Debug Marquee playing an SDR clip on a loop. So CPU load and a second SDR player don't cause it; DV playback with Windows HDR switching is the remaining suspect, and agents can't toggle HDR to test it. Keep the full test output of every gate run so the next failure is named.
 - `SeekTests` tags samples with an epoch counter; tag by `ServedSample.Generation` and the `SeekReported` generation instead.
 - The real-time MediaPlayer seek tests can race the clip end; use the end pin (`StallableSource.PinEnd` or `PinVideoAt`), before the last keyframe for Matroska.
 - Label tests (`PanelModelTests`, `TrackRankingTests`, `TrackSelectionTests`) assume an English UI culture without pinning `CurrentUICulture`.
