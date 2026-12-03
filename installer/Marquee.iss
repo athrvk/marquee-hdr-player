@@ -39,7 +39,7 @@ Name: "{autoprograms}\Marquee"; Filename: "{app}\Marquee.exe"
 
 [Run]
 Filename: "{app}\Marquee.exe"; Parameters: "--register"; Flags: runhidden waituntilterminated
-Filename: "{app}\Marquee.exe"; Description: "Launch Marquee"; Flags: nowait postinstall skipifsilent unchecked
+; No "Launch Marquee" entry on the last page: its checkbox drew out of line at 150 % scaling. Marquee opens from Stremio, a file or the Start menu.
 
 ; No [UninstallDelete]: %LOCALAPPDATA%\Marquee (resume, cache, logs, HDR record) is kept; only the app folder goes.
 [UninstallRun]
