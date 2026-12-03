@@ -253,8 +253,7 @@ engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
 - The full-screen toggle hitch (under investigation).
 - A stall while paused, never run in M2 because there was no pause key yet.
 - Not yet run: a file with 20+ subtitle tracks, `--overlay-check` with the panel open, and a non-seekable source.
-- **M8, pending (the SDR checks were run by agents with the scripted driver; see `docs/acceptance/m8.md`).** What needs the owner,
-  because no local file is Dolby Vision or HDR10: picture subtitles over Dolby Vision (the DV logo stays on; brightness); an HDR10
-  (non-DV) file against the monitor's OSD (D2); a Dolby Vision stream that played before (D3's AUD change), and a disc remux whose
-  keyframes carry AUDs. No local file had these, so they are still open: a PGS fade; a VobSub event with top and bottom text in one
-  bitmap while the bar is up; an upscaled anamorphic DVD encode (placement).
+- **M8, pending (the SDR checks were run by agents with the scripted driver; the owner checked Dolby Vision and HDR10 on 0.8.1;
+  see `docs/acceptance/m8.md`).** Still needs the owner: picture subtitles over Dolby Vision (the DV logo stays on; brightness),
+  and a disc remux whose keyframes carry AUDs. No local file had these, so they are still open: a PGS fade; a VobSub event with
+  top and bottom text in one bitmap while the bar is up; an upscaled anamorphic DVD encode (placement).
