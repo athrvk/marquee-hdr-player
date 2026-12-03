@@ -1,0 +1,832 @@
+# Marquee M9: sync offsets and chapters
+
+Date: 2026-12-03. **Status: drafted while the owner was away; orchestrator rulings stand in for owner rulings until the owner reviews.**
+It extends [m3-tracks-subtitles.md](m3-tracks-subtitles.md) (tracks, cue timing), [m4-ui-states.md](m4-ui-states.md) (the bar, keys,
+notices), [m7-context-menu-stats.md](m7-context-menu-stats.md) (the menu, stats) and [m8-picture-subtitles-sweep.md](m8-picture-subtitles-sweep.md)
+(picture cues, the read-position skip, the dev driver). Where they differ, the binding [playback-design.md](playback-design.md) wins
+unless this document records a ruling.
+
+Claims checked in the code carry a `file:line` reference (paths under `src/` unless stated). Claims marked *(inferred)* are not checked
+in code or by a test yet; each one is either a build task's first check or an owner check.
+
+## Intent
+
+Two parts:
+
+- **A. Sync offsets.** A receiver or soundbar adds latency, so the sound lags the picture. Subtitles from another release can be off by
+  seconds. Today Marquee has no fix for either. M9 adds an **audio offset** and a **subtitle offset**, each adjustable during playback.
+- **B. Chapters.** Remuxes and many MP4s carry chapters, and Marquee ignores them. M9 reads them, marks them on the bar, and adds next
+  and previous chapter keys, a Chapters menu and a stats row.
+
+Success:
+- The owner calibrates the audio offset once for the soundbar, and it holds across titles and launches, on both audio routes, with
+  Dolby Vision and Atmos objects intact.
+- A drifting subtitle file can be fixed for that title, without disturbing the title's other subtitle tracks.
+- On a remux with chapters, PgDn steps through them, and the bar and menu show where they are.
+- An agent can verify everything except perceived sync unattended, on an SDR clip.
+
+## Orchestrator rulings (owner away)
+
+| # | Ruling | Reason |
+|---|---|---|
+| 1 | Two offsets, **audio** and **subtitles**. Positive = later (delayed), negative = earlier. The notice reads "Audio +150 ms" or "Subtitles −0.5 s" | Users think in terms of "the sound is late" and "the lines are early". Two separate offsets because the two causes are unrelated |
+| 2 | The **audio offset is global**: remembered across titles and launches, in app data. ~~The subtitle offset is per title~~ (superseded by ruling 14) | Device latency is constant |
+| 3 | Steps: audio ±50 ms per press, subtitles ±100 ms per press, and a reset for each. Bounds: audio ±2 s; subtitles ±30 s, except as ruling 17 narrows it | Fine enough for lip sync, quick enough for drift |
+| 4 | Keys that don't collide with the existing table, preferring well-known conventions. Also in the menu and in stats for nerds | Muscle memory from other players; the menu makes them discoverable |
+| 5 | Works on both audio routes (compressed E-AC-3 to Dolby's decoder, and FFmpeg PCM). Never breaks Dolby Vision, generations, the 0-based timeline, or the starvation rules | The engine invariants in AGENTS.md |
+| 6 | A live audio change is applied by the safest mechanism found in the code; the doc compares the options and picks one | It is the hard part |
+| 7 | The subtitle offset shifts the cue times of app-drawn subtitles, both text and picture | Marquee draws every subtitle (M3, M8) |
+| 8 | Chapters are read once at open from `AVFormatContext->chapters` (Matroska and MP4), through the existing demuxer. Each is (start, end, title); an untitled one is "Chapter N" | No extra reader and no extra connection |
+| 9 | Ticks on the bar's line; hovering shows the chapter title with the time. Next and previous chapter keys. Previous goes to the current chapter's start if more than 3 s into it, else to the previous chapter. A "Chapters ▸" menu with the current one ticked. Stats: "3 / 12 · Title" | The usual player behaviour |
+| 10 | Chapter jumps use the normal seek path (keyframe at or before). Everything chapter-related is hidden when the item has no chapters or can't seek | One seek path, so one set of invariants |
+| 11 | Non-goals: automatic intro skipping, chapter editing, chapter thumbnails, external chapter files | Scope |
+| 12 | Dev-driver steps and state/stats fields for offsets and chapters. Fixtures with chapters come from the ffmpeg CLI | Unattended verification by agents |
+| 13 | New log lines for offset changes and chapter jumps, masked like every line | Bug reports |
+| 14 | The subtitle offset is stored **per title and per subtitle track**: an embedded track by its stream index, a subtitle file by its file name. A switch never re-times another track | Drift belongs to a subtitle source. With one value per title, fixing a late file would break the title's in-sync embedded track |
+| 15 | A settled audio-offset change on a network stream costs a reconnect and a GOP re-read; accepted for M9. A J/K burst on a Stremio stream is an owner check | The read-ahead window is forward-only (`docs/open-items.md`), so every backward seek reconnects. Calibration is rare, and a seamless splice (A2) is a follow-up |
+| 16 | While paused, a settled audio-offset change is **held**, and its resync runs on the next Play. The paused frame never moves | A paused frame jumping back several seconds on a long-GOP release looks like a bug, and sync can't be judged while paused anyway |
+| 17 | Negative subtitle offsets on **embedded** tracks are clamped to **−1 s**. Subtitle **files** keep −30 s. Positive offsets keep +30 s for both | The measured cue lead is only about 1.3 s on a TrueHD remux at 24 fps (builder check, §4). Beyond it, embedded lines are lost, not just late. File cues are all added at open. A time-based audio queue would lift the clamp (open item) |
+
+## Goals
+
+| Area | What M9 delivers |
+|---|---|
+| Audio offset | J / K move it by 50 ms within ±2 s, and Shift+J resets it. Changes are debounced and applied by one resync seek. Saved globally in `settings.json` |
+| Subtitle offset | G / H move the **shown track's** offset by 100 ms (files −30 s … +30 s; embedded −1 s … +30 s), and Shift+G resets it. That track's cues are re-timed (text and picture). Saved per title and track in the resume entry |
+| Feedback | A notice on each press. Stats rows "Sync" and "Chapter". The menu's Audio ▸ and Subtitles ▸ get Earlier, Later and Reset items |
+| Chapters | Read at open. Ticks on the bar and the title on hover. PgUp / PgDn. A "Chapters ▸" menu. The stats row |
+| Agents | Driver steps `audio-offset`, `subtitle-offset` and `chapter`, new `state` fields, and core log lines that prove the shift on served samples |
+| Tests | Deterministic Core tests, MF-level characterization tests with signal waits, and chapter fixtures made by the ffmpeg CLI |
+
+## Non-goals
+
+- Automatic intro or credits skipping, chapter editing, chapter thumbnails, and external chapter files (ruling 11). This also covers
+  Matroska ordered chapters and segment linking, which need other files. Marquee shows chapters as FFmpeg exposes them.
+- Per-title or per-device audio offsets (ruling 2: one global value), and automatic sync detection.
+- A seamless audio splice for live changes (see Approaches, A2). It is recorded as a follow-up.
+- Windows' media keys Next / Previous for chapters. Next stays "Play next" on the Finished card (M6).
+- An offset for an audio-only item. With no video there is nothing to sync against.
+- Fixing the M3 gap "a forward seek misses the cue that began before the landing". A positive subtitle offset widens it (see B4); it
+  stays in open-items.
+
+## Anti-goals
+
+- **A sample with a mixed offset.** No pump generation serves audio with two different offsets.
+- **Touching the video path.** Video timestamps, decode times, the RPU and the codec string never see an offset (DV recipe).
+- **A seek per key press.** A burst of presses causes at most one resync seek.
+- **A wedged skip.** The resync seek must never be a seek that Media Foundation turns into a no-op. The skip coalescer would then wait
+  for a landing that never comes (`SkipCoalescer.cs:43`, a 100 s safety net).
+- Timing-sensitive tests (AGENTS.md hard rule).
+
+## Where things stand (recon)
+
+| Fact | Where |
+|---|---|
+| Taken keys: Esc, ←, →, T, I, A, S, C, F, M, ↑, ↓, Enter, Space, Home, Ctrl+O, Shift+F10, Menu. **J, K, G, H, PgUp and PgDn are free** | `Marquee.App/MainWindow.xaml:13-32` |
+| A sample's Media Foundation time is the stream time minus `StartPosition`, set in one place for audio and video | `Core/Playback/MarqueeSource.cs:1551-1559` (`ToMediaSample`) |
+| Audio lane conversion (compressed as-is, or PCM from FFmpeg) runs on the pump thread | `MarqueeSource.cs:1002-1016`; the pump's read loop `PacketPump.cs:633-650` (Admit → Convert → `SeekGate.Accept` → push) |
+| Every new generation comes from one place: `BeginSeek` (from `SeekToAsync` and `TryRetarget`). The bump happens under the pump's lock, and the audio-lane swap is bound there | `PacketPump.cs:399-418`, `:433-445`, `:452-480` (bump at `:463`) |
+| The gate drops audio that ends at or before the start, trims PCM that straddles it, and keeps straddling compressed audio whole. Before any seek, everything passes | `Core/Playback/SeekGate.cs:202-209` (`:204`) |
+| Queue capacities: video 120 samples, audio 400. Media Foundation `BufferTime` is 1 s | `MarqueeSource.cs:58-59`, `:263` |
+| Anti-deadlock overflow budget 64 MiB, ceiling 256 MiB | `PacketPump.cs:183`, `:188` |
+| `Lane.LastTimestamp` is the packet's time and `Lane.Served` the sample's (the stats' "Buffer"/ahead figures) | `PacketPump.cs:954`, `:535`, `:367-370` |
+| Setting `Position` to the unchanged position is a **no-op**: asserted while paused, explored while playing. A seek 0.5 s away gives a normal Starting (asserted); one 0.1 s away does too (explored only) | `docs/design/m3-audio-switch-spike.md:82-84` |
+| A cue added after its start and before its end enters; one added after its end does not. Removing a cue was never characterized | `m3-audio-switch-spike.md:103-107` |
+| Cues are added once each, with a `CueId` that carries the start, and are never removed | `Marquee.App/MediaPipeline.cs:382-411` |
+| Scrubs go through `ScrubTo` → `UserSeek()` (ends the Home window) → the coalescer's `Scrub` | `MainWindow.xaml.cs:294-299`, `SkipCoalescer.cs:105` |
+| The bar's position is the pending seek's target while one is queued or in flight | `MainWindow.xaml.cs:305-318` |
+| Resume entries are keyed by file name and length (a length is required). `OnEnded` **clears** the entry | `Core/Resume/ResumeKey.cs:6-7`, `ResumeStore.cs:5`, `:36-43`, `ResumeTracker.cs:161-172` |
+| App data files live under one root | `Core/AppData/AppPaths.cs:7-11` |
+| The demuxer reads container metadata (the title) in its constructor at open, before the pump exists | `Core/Demux/MediaDemuxer.cs:98` |
+| The menu is pure data. Audio ▸ and Subtitles ▸ list the panel's rows | `Core/Screen/ContextMenuModel.cs:25-45` |
+| The bar's hover label is a fixed 96 px time | `Marquee.App/BottomBar.cs:38`, `:364` |
+| Dev-script times have no sign; step kinds are a closed enum | `Core/Dev/DevScript.cs:6`, `:40-41` |
+| `CueRouter.ClearCurrent(landing, readPosition)` runs the M8 skip rules | `Core/Subtitles/CueRouter.cs:214` |
+
+**A correction to M8's figure.** M8 says the pump reads "about half a minute ahead" (`m8-picture-subtitles-sweep.md:114`). Subtitle
+packets reach their sinks only as the pump demuxes, and the 64 MB byte read-ahead is bytes, not demuxed packets.
+
+The pump waits on whichever lane is full while no other lane is empty; it overflows only for an empty lane (`PacketPump.cs:1013-1048`).
+So the cue lead L is roughly `min(video queue, audio queue)` plus Media Foundation's request-ahead (`BufferTime` 1 s,
+`MarqueeSource.cs:263`). With the 120-sample video cap and the 400-sample audio cap (`MarqueeSource.cs:58-59`), from the builder
+check:
+
+| Audio | 400 samples hold | L at 24 fps (about) |
+|---|---|---|
+| TrueHD → PCM | 0.33 s | **≈ 1.3 s** (audio-bound) |
+| DTS (512-sample frames) | 4.3 s | ≈ 5.3 s |
+| AAC (1024) | 8.5 s | ≈ 6 s (video-bound) |
+| E-AC-3 / AC-3 (1536) | 12.8 s | ≈ 6 s (video-bound) |
+
+- At 60 fps, video-bound, L is about 3 s.
+- The audio offset moves L: Δa < 0 raises it by about |Δa|, and Δa > 0 on TrueHD shrinks it to about the video lead.
+- This sets ruling 17's clamp (B3).
+- M8's figure also sized the picture store's "holds every upcoming event" claim. Both go to `open-items.md`.
+- **How to measure L:** log the pump's latest sink packet time (`_sinkReadTo`) minus the playback position, on a TrueHD file and an
+  E-AC-3 file. The stats' video "Buffer" misses the audio-bound case.
+
+---
+
+# A. Audio offset
+
+## The model
+
+- One value Δa, in whole milliseconds, a multiple of 50, clamped to [−2000, +2000].
+- **Audio is shifted, video never.** A served audio sample's Media Foundation time is `stream time + Δa − StartPosition`. With Δa > 0
+  the sound comes later than the picture; with Δa < 0 it comes earlier.
+- A soundbar that lags therefore needs Δa < 0: "lips move before the sound: press J".
+- Global: in `settings.json` under the app data root, as `{ "audioOffsetMs": -150 }`. A new `SettingsStore` follows the shape of
+  `FirstRunStore`: thread-safe, never throws, an unreadable file reads as 0 and is never overwritten. A change is written when it
+  settles.
+- **At open, the value goes into the pump at construction**, as both wanted and in effect. The first Starting at 0 reports the start
+  without a pump seek (`MarqueeSource.cs:1128-1132`), so no `BeginSeek` would ever bind it, and owner check 3 ("applied from the first
+  frame") needs it.
+  - The first open of a launch reads `settings.json`.
+  - Retry and a replace take the window's in-memory value: a change less than 500 ms old isn't saved yet.
+- The audio offset is ignored for an item without video (the keys show "No video to sync audio to"), and for an item without audio.
+
+## Approaches for a live change
+
+The offset itself is always a timestamp shift on audio samples. The options differ only in **how a change reaches a stream that is
+already playing**, where Media Foundation has up to about 1 s of audio already requested (`BufferTime`, `MarqueeSource.cs:263`).
+
+| | Approach | For | Against | Verdict |
+|---|---|---|---|---|
+| A1 | **Shift at serve time, live.** The next audio sample served jumps by the change, and the renderer absorbs the jump (with or without `MediaStreamSample.Discontinuous`) | No seek and no picture jump. Instant, apart from the ~1 s already requested | Nothing in the repo shows how either route handles a timestamp **gap** (later) or **overlap** (earlier): the audio renderer, or Dolby's DD+ decoder MFT behind it. An overlap may be dropped as late, changing nothing, or play late. A gap may insert silence or jump the clock (*inferred*). The outcome is real-time renderer behaviour, so only the owner's ears can test it. A mixed-offset stream also contradicts anti-goal 1 | **Rejected now.** A candidate for a follow-up spike with characterization tests |
+| A2 | **Seamless splice.** Keep served timestamps contiguous: for later, insert Δ of silence; for earlier, drop Δ of samples | PCM: seamless, sample-accurate, no seek. A standard technique | Compressed (the owner's Atmos route): earlier is possible by dropping whole frames (E-AC-3 frames are 32 ms, so 50 ms steps need a carried remainder). Later needs filler frames. A silent frame from FFmpeg's LGPL `eac3` encoder would be a non-JOC frame inside a JOC stream into Dolby's decoder, with unknown effect on objects. Repeating a frame gives an audible stutter. Two mechanisms per route double the test surface | **Rejected now.** A recorded follow-up for the PCM route if the owner finds the resync jump annoying |
+| A3 | **Resync seek.** A change is bound to the pump's next generation. One debounced seek near the current position makes that generation, and Media Foundation flushes its renderers at the seek, so it never sees a jump | Uses only proven paths: the seek, the generation, the gate. It is the same cost profile the owner already accepted for audio switching (M3 recipe (b)). It is identical on both routes and deterministic to test. Any other seek (a skip, a scrub, an audio switch) applies a pending change for free | Each settled change costs a jump back to the keyframe at or before the target. **On a network stream that is a reconnect plus a re-read of the GOP**: the read-ahead window is forward-only (`docs/open-items.md`), so "Buffering…" after a calibration burst is **likely**, not merely possible (ruling 15) | **Chosen** |
+| A4 | Shift video and subtitles instead, or move Media Foundation's clock | — | Breaks the 0-based timeline, the position, resume and seeks, and touches the DV path. `MediaPlayer` has no audio-delay control *(inferred from the API surface; the builder confirms)* | Rejected |
+
+## A3: how a change flows
+
+```mermaid
+sequenceDiagram
+    participant U as UI thread (keys, menu, driver)
+    participant D as SyncSettle (Core, TimeProvider)
+    participant C as SkipCoalescer
+    participant S as MarqueeSource / PacketPump
+    participant MF as Media Foundation
+
+    U->>S: SetAudioOffset(Δ) (wanted; staged under the pump lock)
+    U->>U: notice "Audio −150 ms"
+    U->>D: Changed()
+    Note over D: 500 ms after the last press (fake clock in tests)
+    D->>U: Settled (marshalled from the timer thread)
+    alt in effect already equals wanted (another seek bound it)
+        U-->>U: nothing to do (logged)
+    else paused, or the Finished card shows
+        U-->>U: held: the next Play (paused) or the next seek (Finished) applies it
+    else a seek or audio switch is in flight (never retargeted, never queued)
+        U-->>U: wait; checked again at its landing or the switch's end
+    else idle and seekable
+        U->>C: Resync(SeekTo-clamped target, 0.5 s from the position)
+        C->>MF: Position = target
+        MF->>S: Starting(target)
+        S->>S: BeginSeek: generation g+1 binds Δ (same lock step as the bump)
+        S->>MF: start = keyframe ≤ target; audio of g+1 carries Δ
+        S-->>U: SeekLanded(…, audioOffsetInEffect = Δ)
+    end
+```
+
+Rules:
+
+- **Binding.** `PacketPump` keeps the *wanted* offset (set under its lock at any time) and the *in-effect* offset of the current
+  generation. `BeginSeek` copies wanted → in effect in the same lock section as the generation bump (`PacketPump.cs:463`), exactly as
+  it binds a staged lane. So `SeekToAsync`, `TryRetarget` (a scrub moving an open seek) and both Startings of an audio switch all apply
+  a pending change.
+- Some seeks never bind a change. A phantom recovery keeps its generation, so it keeps its offset (`PacketPump.cs:809-819`). A resume
+  seek after a failed seek replaces that seek inside the same generation, so it keeps the offset that generation already bound
+  (`:783-802`). So **a failed resync still applies the offset**, through its resume seek.
+- **Reading the offset on the pump thread.** It is snapshotted in the same `_gate` section that reads `generation = _generation` at the
+  top of `Run`'s loop (`PacketPump.cs:588-599`). That snapshot is used for `Convert` → shift → `Accept`, and for `DrainLanes` and
+  `ParkAtEnd`. A packet whose generation went stale is dropped by `Push`/`PushAll` anyway (`:1011`), so a stale snapshot can't leak.
+  `ServeAsync`'s generation check (`MarqueeSource.cs:1482`) makes sure no mixed-offset sample is served.
+- **Where the shift lives.** On the pump thread, right after the audio lane's `Convert` and before `SeekGate.Accept`
+  (`PacketPump.cs:639-647`), using that snapshot. Presentation and decode times both move. `DtsPolicy` runs inside `Convert`, before
+  the shift, so decode times stay non-decreasing.
+  - The shift overwrites `PumpSample.Timestamp`, which also feeds `Lane.Served`, `LastAudioTimestampServed` and `ServedSample`. The
+    sample therefore carries its unshifted time in a new `StreamTimestamp` field, for the `sync: generation …` log line.
+  - Doing it here rather than in `ToMediaSample` means the gate's audio cut and the PCM trim (`SeekGate.cs:202-209`) work unchanged,
+    on shifted times. In stream time, that is the cut moving to `landing − Δa`.
+  - The offset lives where the generation lives.
+  - PCM frames drained at the end of the media take the lane's `Drain` path into `SeekGate.AtEnd`, not `Convert`. They get the same
+    shift, or their timestamps would go backwards at the end.
+  - Video samples and sinks are never touched.
+- **The resync target is 0.5 s from the position, never "now"**: `position − 0.5 s`, or `position + 0.5 s` when the position is under
+  0.5 s (paused right after open, or right after Watch again).
+  - Why: setting the unchanged position is a no-op, and while playing even a move of a few ms is one (`m3-audio-switch-spike.md:82-84`).
+    A no-op raises `SeekCompleted` with no Starting, so there is no `SeekLanded`, and the coalescer waits out its 100 s safety net.
+    0.5 s away is the asserted case that gives a Starting.
+  - The landing is the keyframe at or before the target anyway, so the extra 0.5 s only matters just after a keyframe.
+  - **The target goes through `SeekTo`'s clamp** (`[0, duration − 1 s]`, `MainWindow.xaml.cs:1311-1313`) before it reaches the
+    coalescer. `TryRetargetSeek`'s `expectedFrom` match and `OnLanded`'s "already landed" match need the coalescer's target to equal the
+    source's clamped target (`MarqueeSource.cs:1278`). `SkipCoalescer.Clamp` uses a 0.5 s margin, so the two differ unless clamped
+    first (the two-margins hazard in `open-items.md`).
+  - Every app `Position` setter already goes through the coalescer (`MainWindow.xaml.cs:1305`, `:1317`, `:1373`, `:1447`). The
+    exceptions are `SeekTest.cs:173`, a check mode where the keys are off, and an unknown duration, where `CanSeek` is false. So "idle"
+    is reliable.
+- **Through the coalescer, only when idle.** A new `SkipCoalescer.Resync(target)` sets the position only when no seek and no audio
+  switch is in flight. It is **never retargeted and never queued**:
+  - Retargeting a user's skip to `position − 0.5 s` would hijack it. The bar's position is the skip's target
+    (`MainWindow.xaml.cs:305-318`), so the skip would land 0.5 s short.
+  - A switch's own Startings already bind the new offset, so a resync queued behind it would be a redundant jump to a stale target.
+  
+  Once issued, the resync is in flight like any seek: skips pressed meanwhile queue behind it as usual. It is **not a user seek**: it
+  doesn't call `UserSeek()`, so it doesn't end the Home window, and it is logged as `sync:`, not `scrub:`.
+- **The late resume jump goes ahead of a resync.** `ApplyLateResume` drops its jump whenever the coalescer has a seek in flight or
+  queued (`MainWindow.xaml.cs:2646-2649`), and a resync in flight would count. Without a change, a J press within 30 s of opening a
+  stream whose identity arrives late would lose the resume. So the late jump retargets an in-flight resync (or queues behind one whose
+  start is already taken) instead of being dropped. The jump binds the offset anyway.
+- **The check after every landing and every switch end.** `SeekLanded` carries the in-effect audio offset. The check runs on the UI
+  thread **after** `AfterSeekIdle`'s `ApplyPendingAudio` (`MainWindow.xaml.cs:1432-1437`): a queued A press that starts a switch binds
+  the offset, and a resync issued first would push that switch behind it, costing two jumps. Also at `EndAudioSwitch` or a switch
+  hold's release. The resync is issued if all hold:
+  - wanted ≠ in effect;
+  - the coalescer is idle (nothing queued either);
+  - the settle timer isn't running;
+  - not paused, and no Finished card.
+  
+  This covers a change made while a seek was in flight, after that seek had bound the old value. A seek that started after the change
+  binds it, so its landing finds nothing to do.
+  
+  After `SeekFailed` or a coalescer `Release`, the check does not loop on a failing source: the resync is re-armed only by the next
+  settle.
+- **Paused (ruling 16).** A change that settles while paused is **held**: no seek, and the paused frame never moves. The next Play goes
+  through the play intent as usual. Then, after that Play, the resync is issued, as the first step once the intent is Playing again.
+  This also covers a Play that is itself held behind a Starting deferral: the check waits for that landing. A seek made while paused
+  (a scrub, a chapter) binds the change itself.
+- **The Finished card.** No resync. The value is saved, and the next seek (Watch again, a scrub) binds it. A resync there would
+  interact with the card and with `ResumeTracker.OnEnded`, which has already cleared the entry.
+- **Can't seek** (`CanSeek` false). There is no resync. The new value is saved, and the notice reads "Audio −150 ms · from the next
+  item".
+- **Debounce constant:** `SyncSettle = 500 ms` *(my call)*, a `TimeProvider` timer shared with the subtitle offset (B2). Its callback
+  runs on a timer thread and marshals to the UI thread before anything else.
+
+## A3: edges the shift creates
+
+| Case | What happens | Invariant kept |
+|---|---|---|
+| Δa > 0 after a seek, and at open | The audio for `[landing, landing + Δa)` lies before the demuxer's landing in the file and isn't read: a timestamp **gap at stream start**, so **about Δa of silence after every seek**, at most 2 s. This is the same unknown that rejected A1: does the audio renderer (or the DD+ MFT) play silence until K + Δa, or start the first sample at once? If it starts at once, a positive offset does nothing after a seek. A muted frame-server test can't see it (Media Foundation prerolls and takes the first audio sample, stamped K + Δa, right away; such a test could at most show "no stall"). **Only owner check 1's positive half (K × 8) proves it.** Δa < 0, the soundbar case, needs nothing new; Δa > 0 is the riskier direction | The first video sample is a keyframe at the reported start |
+| Δa < 0 after a seek | Audio with shifted time before the start is dropped, or trimmed if PCM; straddling compressed audio stays whole. No gap | Audio before the start is dropped or trimmed |
+| Δa < 0 at open (no seek yet) | The gate's "everything passes before a seek" (`SeekGate.cs:204`) would serve negative times. New: when Δa ≠ 0, the open generation's audio cut is `StartPosition` (0 on the timeline). PCM is trimmed there. **A compressed frame whose shifted start is below 0 is dropped** in the open generation *(my call)*, unlike the whole-frame rule after a seek (`SeekGate.cs:207-208`), which could serve an E-AC-3 frame stamped down to about −32 ms. That costs at most one frame at the very start, and keeps "shifted audio below 0 is dropped" true. MP4 AAC priming's slightly negative times (`MarqueeSource.cs:1091`) are unchanged | The 0-based timeline |
+| Δa < 0, read-ahead | Media Foundation wants audio up to `|Δa| + 1 s` ahead of the video it plays, so the pump must hold that much video. 120 video samples is 5 s at 24 fps (no overflow at −2 s) and 2 s at 60 fps (about 1 s of overflow). High-bitrate DV at 100 Mbit/s, 60 fps, −2 s: about 12.5 MB of overflow, inside the 64 MiB budget (`PacketPump.cs:183`). At ±5 s the same case needs about 50 MB, close to the budget. **That is the evidence for keeping ±2 s** | The overflow and soft-budget rules, unchanged |
+| Δa > 0, read-ahead | The audio queue must hold `Δa` more. On TrueHD its 400 samples are only 0.33 s, so with +2 s it needs about 1 s more. That is decoded **PCM float**, not the bitstream: 7.1 at 48 kHz is about 1.5 MB/s, so about 3 MB, well inside the budget. `Push` (`PacketPump.cs:1013`) overflows audio only while the video lane is empty, so **the video lane then runs at 0–1 queued frames**, with no pump-side slack against I/O jitter. That is fine on a local file; on a stream the only slack is the 64 MB byte read-ahead. A time-based audio queue fixes this (open item, with ruling 17) | Unchanged |
+| Starvation | No new waits. A resync's Starting deferral counts as starvation after 1 s, like any seek | The 1 s buffering rule |
+| Stats "ahead" figures | `Served` is a shifted sample time and `LastTimestamp` a packet time, so the audio-ahead figure is off by Δa unless corrected. `Snapshot` (`PacketPump.cs:354-371`) subtracts the in-effect Δa from audio `Served`, read in the same `_gate` section | — |
+| Phantom recovery | Its skip marks are packet times (`SeekGate.Handed`), so the shift doesn't affect them | The interrupt protocol |
+| Audio switch | The switch's Startings bind the current wanted offset; the new track plays with it | The single audio lane, recipe (b) |
+| End of media | With Δa > 0, audio runs Δa past the last video frame; Media Foundation ends when both streams end | — |
+
+## A: what is verified where
+
+| Claim | How |
+|---|---|
+| Generation binding: a change alone changes nothing served; the next `SeekToAsync` or `TryRetarget` generation serves Δa on every audio sample; video is untouched; a phantom and a resume seek keep the offset; the stored offset is in effect at construction | Core tests on `PacketPump` with a fake reader (exact served timestamps) |
+| The gate's cut with Δa < 0 and Δa > 0; the PCM trim; compressed audio kept whole after a seek and dropped below 0 at open; the drain shifted | Core tests on `SeekGate` and `PacketPump` |
+| Settle: a burst gives one resync; no resync when a seek or switch already bound the value; with a seek in flight that bound the old value, the resync goes after its landing; a resync never retargets a skip or queues behind a switch; held while paused and issued after Play; none on the Finished card; target 0.5 s from the position on the side away from 0, `SeekTo`-clamped; after `ApplyPendingAudio`; no loop after a failure; a late resume jump not lost | Core tests with `FakeTimeProvider` on the settle timer and the coalescer (the decisions are a Core class; the App only wires it) |
+| **The resync target gives a Starting**, playing and paused (the paused case covers a seek a user makes while a change is held) | MF-level test like `AudioSwitchTests` (a real `MediaPlaybackItem`, a muted frame-server player): signal waits with a 30 s hang guard, no sleeps |
+| Δa > 0 honoured after a seek (the start gap) | **Owner check only** (check 1, the K × 8 half). No MF-level test can see it |
+| Sync by eye and ear, the jump's cost, the network cost, Atmos objects after a resync | Owner checks (below) |
+
+**Core log lines:**
+- `sync: audio offset -150 ms wanted (key J)`
+- `sync: audio resync seek to 0:12:03.400 for -150 ms`
+- `sync: generation 7: audio offset -150 ms in effect, first audio sample stream 0:12:02.112 served 0:12:01.962 (start 0:12:01.960)`
+  - This line lets an agent prove the shift unattended, in both directions: **served minus stream time equals Δa**. The first sample's
+    time against the start alone would prove nothing for Δa < 0, because the gate drops shifted audio before the start whatever the
+    offset is.
+- `sync: audio offset -150 ms saved`
+
+---
+
+# B. Subtitle offset
+
+## B1. The model
+
+- **One value Δs per subtitle track of a title (ruling 14)**, in whole milliseconds, a multiple of 100.
+  - The track key is `stream:<index>` for an embedded track, and `file:<file name>` for a subtitle file. The file name is the bare name
+    (titles and file names stay, as in logs).
+  - Bounds (ruling 17): a **file** track takes [−30 000, +30 000]; an **embedded** track takes [−1 000, +30 000].
+- A cue's Media Foundation time is `cue start + Δs` of its track: positive shows lines later.
+- G / H / Shift+G act on the **shown** track. With subtitles off they change nothing, and the notice reads "No subtitles".
+- **It applies to app-drawn subtitles only.** That is all of them: embedded text, subtitle files, PGS and VobSub. Audio is unaffected:
+  subtitles follow the picture.
+- **Storage:**
+  - The resume entry gains a small map `SubtitleOffsets` (track key → ticks), with only the non-zero values. Old `resume.json` files
+    have no such field and read as empty.
+  - `Save` keeps an entry's map.
+  - New: `SetSubtitleOffset(key, track, offset)`.
+  - `Clear` (`ResumeStore.cs:36-43`, called by `OnEnded`) keeps an entry whose map is non-empty, with its position set to 0 (the resume
+    policy refuses positions under 2 min, `ResumePolicy.cs:11`). Otherwise finishing a film would lose its offsets. The kept entry keeps
+    its `LastPlayed`, so it ages normally in the 500-entry LRU (`Trim`). That is intended.
+- **No key, no memory.** A resume key needs a length (`ResumeKey.cs:6-7`), so an item without one keeps its offsets for the session
+  only (logged once).
+- **Applying stored offsets at open.** The key is decided after `MediaPipeline.Open` (`MainWindow.xaml.cs:2306-2310`), and file cues
+  are added inside `Open`. So right after the open, each track with a stored Δs ≠ 0 is **re-timed once** (B2). No offset is passed into
+  `Open`.
+- **A key that arrives late** (`OnLateIdentity`). The offsets need their own `store.Get(key)`: `OnLateIdentity` returns a start only
+  within 30 s and before a user seek (`ResumeTracker.cs:39-50`), and those conditions don't apply to offsets.
+  - For a track the user changed before the key was known, the session value wins and is saved under the key.
+  - Every other track takes its stored value (a re-time).
+- Retry keeps the offsets. A replace (a single-instance hand-off) loads the new title's.
+- **Scripted runs** (`MARQUEE_DEV_SCRIPT`) read and write neither store. Δs and Δa start at 0 and live in memory (the M8 rule: a
+  scripted run never touches the owner's app data).
+
+## B2. Applying a change
+
+Cues already sit on Media Foundation's tracks with their old times, and tracks can't be added after the item is built (M3 rule). Three
+options:
+
+| | Approach | Verdict |
+|---|---|---|
+| 1 | **Re-time by remove and re-add.** On a settled change, remove the shown track's cues and add them again at `start + Δs` with ids of a new **offset epoch** (the id keeps the **content** start). New cues from the pump are added at their track's current Δs. Each track has its own Δs (ruling 14), so a track switch never re-times | **Chosen.** It keeps Windows timing the cues (M8 approach 1) |
+| 2 | App timing from the position | Rejected in M8 (approach 3). It would redo M3's proven pause, seek and switch timing |
+| 3 | A second set of tracks per offset | Impossible: tracks are fixed before the item is built |
+
+```mermaid
+flowchart LR
+    K["G / H / menu / driver<br/>(shown track)"] --> W["track's Δs wanted<br/>notice now"]
+    W --> T["SyncSettle 500 ms<br/>(timer thread → UI)"]
+    T --> E["UI: new epoch e+1 for the track<br/>router: stale-epoch Enter/Exit dropped<br/>router.ClearTrack(track): skip stays armed"]
+    E --> L["short pipeline lock:<br/>set Δs, epoch; snapshot raw cues"]
+    L --> R["MTA worker, outside the lock, in chunks:<br/>RemoveCue(old), AddCue(start+Δs, clamp after shift)"]
+    R --> SH["re-entries of epoch e+1 show the line"]
+    R --> P["ResumeStore.SetSubtitleOffset<br/>(worker; not in scripted runs)"]
+```
+
+- **Offset epochs in cue ids (the default).** Each track has an epoch, bumped by every re-time. `CueId` gains an epoch part (ids
+  already parse extra parts, `Subtitles/CueId.cs`), and the router drops `Enter` and `Exit` for ids of a stale epoch.
+  - This removes the ordering hazard of queuing a clear. Media Foundation raises `CueEntered` for a re-added spanning cue on its own
+    thread, and `OnCueEntered` queues `Router.Enter` (`MediaPipeline.cs:418-447`). That entry could land before a later-queued clear,
+    which would then wipe it for good.
+  - It also covers a late `CueEntered` for a removed cue.
+  - The UI step bumps the epoch and clears the track **before** the first `RemoveCue`.
+- **A per-track clear that keeps M8's skip armed.** `CueRouter.ClearCurrent()` calls `DisarmSkip()` and clears **every** track's
+  active cues (`Subtitles/CueRouter.cs:226-231`). After a seek past the read position, a re-time through it would let stale PGS events,
+  read before the seek, re-enter and stay up: the M8 bug again. So a new `ClearTrack(stream)` clears only that track and leaves the
+  skip, the latest landing and the suspects as they are.
+- **Suspects survive re-ids.** `_suspects` is keyed by cue id (`CueRouter.cs:95`, `:170-173`), and new ids would lose every suspect.
+  So suspects are keyed by (stream, picture id), which the re-time keeps.
+- **Re-time from the raw cues, not the added list.** `AddCue` drops a cue that ends before 0 after `ClampToOrigin`, and clamps one that
+  straddles 0 (`MediaPipeline.cs:384`). With Δs < 0, cues near the start are dropped or clamped, and moving Δs back towards 0 must add
+  them back at their real start.
+  - The source is the content-time cues: the source's `_cueHistory` (`MarqueeSource.cs:170`) plus the file cues, which `Open` now keeps
+    instead of letting them go after adding (`MediaPipeline.cs:239-243`).
+  - The clamp applies **after** the shift. The id and `NotePictureAdded` keep the **content** start.
+- **Thread and locking.** The re-time runs on an MTA worker, not the UI thread. The tracks were created on an MTA worker, and the M3
+  note says not to make `AddCue` marshal (`MediaPipeline.cs:130-135`).
+  - The pump's `AddCue` runs on the pump thread inside the source's `_cueGate` (`MarqueeSource.cs:975-979`). Holding a pipeline lock
+    across 1–2 k `RemoveCue`/`AddCue` calls would block the pump for that whole time. On TrueHD the pump has only about 0.33 s of audio
+    queued plus Media Foundation's 1 s, which is a "never freeze" risk.
+  - So: under a **short** pipeline lock, set Δs and the epoch, and snapshot the track's raw cues. From then on, new pump cues use the
+    new Δs and epoch.
+  - The re-time of the snapshot then runs **outside** that lock, per cue or in small chunks. A cue the pump adds meanwhile is already
+    at the new epoch; one in the snapshot is re-added once (de-duplicated by its content key).
+  - Never take `_cueGate` (to read `_cueHistory`) while holding the pipeline lock: the lock order is `_cueGate`, then the pipeline's.
+    Snapshot `_cueHistory` through the source's own accessor first.
+- **The first build task is a characterization test** (MF-level, signal waits, 30 s guard). The M3 spike never removed a cue, so this
+  test answers:
+  - whether removing an active cue raises `CueExited`;
+  - what happens to a cue removed **before** it enters while its window covers the position (the re-time's common case for cues just
+    ahead);
+  - whether a re-added cue spanning the position enters, both playing and paused.
+  
+  With epochs, stale events are harmless either way. If removal itself misbehaves, the old cues are left on the track (their events
+  are dropped by epoch). Record which one was built.
+- **Cost.** One track's cues per settled change: about 1–2 k for a film. The count and the time taken are logged once per change,
+  never asserted.
+- **Picture events** keep their event id, so the image store is untouched. The store's playhead stays in content time: a landing is
+  converted with `− Δs` of the presented track.
+
+## B3. Negative offsets on embedded tracks: the read-ahead limit (ruling 17)
+
+Take a cue (content start S, duration d) and a pump that decodes cues about L seconds ahead of playback (the recon's table: about
+1.3 s on TrueHD at 24 fps, about 3 s video-bound at 60 fps, about 5–6 s otherwise). The cue is added to Media Foundation when playback
+is at about `S − L`, and with Δs < 0 it should start at `S − |Δs|`.
+
+- If `|Δs| ≤ L`, it is on time.
+- Otherwise it is added `|Δs| − L` late. It **shows late by that much**, and **is lost entirely if `d < |Δs| − L`**: a cue added after
+  its end never enters (spike `:105`). On a TrueHD remux at −5 s each line arrives about 3.7 s late, so most dialogue lines (1–4 s)
+  would be lost, not late.
+
+**Clamp: an embedded track's offset can't go below −1 s**, which keeps it inside the smallest measured lead. A press at the clamp
+shows "Subtitles −1.0 s (limit for built-in subtitles)".
+
+- Subtitle **files** are fully added at open, so they keep −30 s.
+- Positive offsets keep +30 s for both (except the B4 seek gap).
+- Ruling 14 keeps each track's value its own, so the clamp never changes another track's meaning.
+- The clamp is lifted later by a time-based audio queue (for example at least 5 s), which also closes the TrueHD item at
+  `open-items.md:81`. That is recorded as an open item, not built in M9.
+- The builder logs the measured lead (recon) on a TrueHD file and an E-AC-3 file. Owner check 5 uses −1 s.
+
+## B4. Seeks, and M8's skip rules with Δs ≠ 0
+
+**Forward seek with Δs > 0.** The demuxer lands at the video keyframe K. The cues with content start in `[K − Δs, K)`, which should be
+on screen at Media Foundation time K, are not read. This is the existing open item (one missed line), widened by Δs. It is accepted and
+noted in open-items.
+
+**M8's rules mix two clocks.** The router keeps every cue start in **content time** (`CueId` carries it). With Δs ≠ 0, each comparison
+must use the clock it means:
+
+| M8 rule (`m8-picture-subtitles-sweep.md:253-284`) | Compares | Clock with Δs ≠ 0 |
+|---|---|---|
+| Arm the skip when the landing is past the read position: `actual > R` | What the pump read with where it reads next | **Pump / content time**: R and the landing keyframe `actual`, both unshifted. The demuxer reads from the video landing, whatever Δs is |
+| Skip an open-ended event starting at or before R: `E.start <= R` | Read events | Content time |
+| A suspect is resolved by a cue added with a start in `(E.start, L]` | Read coverage | Content time, with L the landing (unshifted) |
+| A suspect is skipped only on a landing re-entry: `E.start < latest landing` | Whether Media Foundation re-entered E for the seek, or playback reached it | **Media Foundation time**: `E.start + Δs < latest landing` |
+
+So the router knows each track's Δs (set in the same UI step that bumps the track's epoch). It stores the landing unshifted and applies
+E's track's Δs only in the last comparison.
+
+An offset change is not a landing. It uses `ClearTrack`, never `ClearCurrent()`, so the skip stays armed. Re-added picture cues that
+re-enter go through the same rules, and a suspect stays a suspect: suspects are keyed by (stream, picture id).
+
+**Tests:**
+- M8's skip and suspect cases, repeated with Δs = +2 s and −1 s;
+- a re-time after an armed landing keeps the skip and the suspects;
+- stale-epoch entries are dropped.
+
+---
+
+# C. Keys, menu, notices, stats
+
+## Keys
+
+The recommendation is **VLC's letters**. They are all plain letters:
+- they are declarable in `MainWindow.xaml` like every existing key;
+- they don't depend on the keyboard layout (mpv's Ctrl + "+" / "−" sits on an OEM key, whose virtual key varies by layout and which has
+  no named `VirtualKey`);
+- they don't clash with Ctrl + "+" meaning zoom elsewhere.
+
+VLC is widely used on Windows, and its 50 ms audio step matches ruling 3. In each pair the left key means earlier and
+the right key later.
+
+| Input | What it does | Notice |
+|---|---|---|
+| `J` / `K` | Audio 50 ms earlier / later (within ±2 s) | "Audio −150 ms", "Audio +2000 ms (limit)", "Audio 0 ms" |
+| Shift+`J` or Shift+`K` | Audio sync reset to 0 | "Audio 0 ms" |
+| `G` / `H` | The shown subtitle track 100 ms earlier / later (files ±30 s; built-in −1 s … +30 s) | "Subtitles −0.5 s", "Subtitles +1.3 s", "Subtitles −1.0 s (limit for built-in subtitles)", "No subtitles" when off |
+| Shift+`G` or Shift+`H` | The shown track's sync reset to 0 | "Subtitles 0.0 s" |
+| PgUp / PgDn | Previous / next chapter (mpv's keys) | "Chapter 4 / 12 · The Harbour", "Last chapter" |
+
+- The keys are no-ops before the media opens, in check modes, while the menu is open (`MenuOwnsKeys`) and while the track panel is open
+  (the panel keeps its keys).
+- The sign is the Unicode minus. Audio is shown in ms, subtitles in s with one decimal.
+- **Shift matching *(inferred)*.** Whether a plain `J` accelerator also fires with Shift held is unverified. Build the resets as their
+  own accelerators (`Modifiers="Shift"`). If the plain one also fires, its handler checks the Shift state and returns, so a reset never
+  also steps.
+
+## Menu (extends M7)
+
+```
+Play / Pause                    Space
+──────────
+Audio ▸        [track rows]
+               ──────────
+               Sync earlier          J
+               Sync later            K
+               Reset sync (−150 ms)  Shift+J      (disabled at 0: "Reset sync")
+Subtitles ▸    [track rows]
+               ──────────
+               Sync earlier          G
+               Sync later            H
+               Reset sync (+1.3 s)   Shift+G
+Chapters ▸     Previous chapter      PgUp         (the whole submenu is absent with no chapters or no seeking)
+               Next chapter          PgDn
+               ──────────
+               ✓ The Harbour         0:12:40      (the time sits in the accelerator column, text only, as M7 does)
+               Night Crossing        0:24:05
+──────────
+Open file…  Ctrl+O · Full screen  F · Copy debug info · Stats for nerds  I
+```
+
+- The sync items are disabled with no item, the audio ones for an audio-only item, and the subtitle ones with subtitles off. The
+  subtitle ones act on the shown track.
+- New `MenuAction`s: `AudioSync` and `SubtitleSync`, with Earlier, Later or Reset as the choice; `Chapter`, with the index or
+  Previous / Next. Each goes through the same handler as the key.
+- A chapter pick for an item that changed since the menu opened is ignored, as track picks are (`MainWindow.xaml.cs:1685-1689`).
+- A long chapter list relies on the flyout's own scrolling *(inferred; checked on a 40-chapter fixture)*.
+
+## Stats for nerds (extends M7)
+
+| Row | Value |
+|---|---|
+| **Sync**, after Subtitles | `audio −150 ms · subtitles +1.3 s` (the shown track's; `off` with none). While a change hasn't landed: `audio −150 ms (applying)`, or `(on Play)` while held paused |
+| **Chapter**, after Position | `3 / 12 · The Harbour`, or `—` with no chapters |
+
+Both rows are in Copy debug info, masked like the rest. Chapter titles are content metadata and stay, as file names and titles do.
+
+---
+
+# D. Chapters
+
+## Reading
+
+- **Where.** In the `MediaDemuxer` constructor, as `Title` is read (`MediaDemuxer.cs:98`), from `format->chapters[0..nb_chapters)`:
+  `start` and `end` in the chapter's `time_base`, and the `title` tag.
+  - This runs on the opening thread before the pump exists. Afterwards only the pump thread calls the demuxer, so ruling 8's thread
+    rule holds: no other thread ever reads the demuxer.
+  - The list is immutable and exposed as `MediaDemuxer.Chapters`, then `MarqueeSource.Chapters` (on the 0-based timeline).
+- **Clean-up** (a pure `ChapterList.From` in Core):
+  - convert to stream time, then subtract `StartPosition` and clamp at 0 (as cues are);
+  - sort by start; drop a chapter at or past a known duration; keep the first of equal starts;
+  - an end ≤ start, or a missing end, becomes the next start or the duration;
+  - an empty or blank title becomes "Chapter N", with N its 1-based place after sorting.
+  
+  The time domain of chapters against packets is *inferred* to match for Matroska and MP4. A fixture with a non-zero start checks it.
+- **MP4.** FFmpeg's MP4 chapters are a QuickTime text track (and/or a Nero `chpl` box) *(inferred)*. `TrackCatalog` keeps `mov_text`
+  as a subtitle codec, so a chapter track could show up as a subtitle track. Fixture assertion: **no chapter track is listed as a
+  subtitle track**. The builder excludes the stream FFmpeg marks as the chapter track (*inferred*: it is set to discard-all). The
+  exclusion happens **before** `SetActiveStreams` (`MarqueeSource.cs:254`): a listed chapter track would be un-discarded there, and its
+  packets would show as subtitles.
+  - Reading MP4 chapters at open may cost extra range reads over HTTP *(inferred)*. The open is logged.
+- **Hidden** when there are no chapters, `CanSeek` is false or the duration is unknown: no ticks, no keys (logged once), no menu, and
+  stats shows "—".
+- Log: `chapters: 12 (first "Opening" at 0:00:00.000)` at open, or `chapters: none`.
+
+## Navigation and the landing problem
+
+A chapter jump is a scrub to the chapter's start. It goes through `ScrubTo` (a user seek: it ends the Home window) and the coalescer's
+`Scrub`, so it retargets an open seek and queues behind an audio switch.
+
+The seek lands on the keyframe **at or before** the start. Afterwards the position sits in the previous chapter:
+- a second PgDn would seek the same chapter again;
+- PgUp's 3 s rule would misfire;
+- stats would name the wrong chapter.
+
+So the window keeps a **chapter hint**:
+
+```mermaid
+stateDiagram-v2
+    [*] --> NoHint
+    NoHint --> Hinted: chapter jump to i (key, menu, driver)
+    Hinted --> Hinted: another chapter jump (new i)
+    Hinted --> NoHint: its own landing seen, then session position > start(i) (strict)
+    Hinted --> NoHint: any other user seek (skip, scrub, Watch again)
+    Hinted --> NoHint: Home, or a late resume jump (own hooks)
+    Hinted --> NoHint: new item, Retry
+    note right of Hinted
+      current = i while the session position ≤ start(i)
+      (a resync seek keeps the hint)
+    end note
+```
+
+- **Position** for Current, Next and Previous is `ShownTimes()`: a pending seek's target while one is queued or in flight
+  (`MainWindow.xaml.cs:305-318`). So quick presses step through chapters before the first jump lands.
+- **The hint's clear** is checked against the **session's playback position** (on the bar's tick), never against `ShownTimes()`. During
+  the jump that returns exactly `start(i)`, which would clear the hint before the landing.
+  - **Only after its own landing.** That is a `SeekLanded` whose target equals the jump's clamped target, which is exact: the source
+    reports `ClampSeekTarget(position)` back (`MarqueeSource.cs:1278`). Any other landing doesn't count. Otherwise a jump queued behind
+    an audio switch could be "landed" by one of the switch's own seeks, with `position ≥ start(i)` true when the switch started after
+    `start(i)`.
+  - **Strict `>`.** Right after `SeekLanded` (raised before the deferral completes), the session may still report the requested
+    target, exactly `start(i)`, until Media Foundation applies the actual start. `≥` would clear the hint on that read. The hint also
+    clears at once when the landing's `actual > start(i)`.
+- **Clears without `UserSeek()`.** Home calls `SeekTo` directly (`OnHomeKey`, `MainWindow.xaml.cs:1263-1274`), and so does a late
+  resume jump. Each gets its own hook that clears the hint.
+- **Current:** the hint's chapter, if set; else the last chapter whose `start ≤ position + tolerance`, with the tolerance about one
+  frame (the video's frame duration, else 40 ms). Matroska chapter times are in ns and packet times in the track's timescale (usually
+  ms), so a chapter can sit a fraction of a millisecond after its keyframe. Without the tolerance, paused there with no hint, the
+  previous chapter would be named.
+- **The no-op guard.** A chapter jump whose target is within **0.5 s of the session position** doesn't seek. It only sets the hint and
+  the notice, and the driver step completes at once.
+  - Two cases are exact no-ops for Media Foundation: PgUp on chapter 1 within 3 s at the very start, or paused there; and a menu pick
+    of the current chapter while paused on its keyframe (remux chapters usually sit on keyframes).
+  - `SkipCoalescer.Press` guards `target == position` (`SkipCoalescer.cs:81`), but `Scrub` has no such guard (`:105-142`). A no-op seek
+    would wedge the coalescer, as A3's target rule explains.
+- **Next:** current + 1. On the last chapter nothing seeks, and the notice reads "Last chapter".
+- **Previous:** if `position − start(current) > 3 s`, the current chapter's start; else the previous chapter's start. On the first
+  chapter that is its start, usually 0. Under a hint, `position < start(i)`, so PgUp goes to i − 1: the chapter before the one just
+  jumped to.
+- The threshold is **3 s** (ruling 9; mpv uses 5 s). `ChapterList.Current`, `Next` and `Previous` are pure Core functions of
+  (chapters, position, hint), and the hint's state machine is a Core class, so all of it is unit-tested.
+- Log: `chapter: next -> 4 / 12 "The Harbour" at 0:23:10.000 (from 0:12:44.120)`, and likewise `prev` and `menu`.
+
+## The bar
+
+- **Ticks.** A 2 px mark at each chapter start after 0, as `start / duration` of the line's width. The marks are drawn in both the
+  thin and the thick line states, not hit-testable, at the track's opacity: no brighter than the bar over DV (M4).
+  - They are re-placed on resize.
+- **Hover:**
+  - The label gains a second line above the time: the title of the chapter under the pointer, trimmed with an ellipsis at 320 px. The
+    title's width is not the fixed 96 px of the time (`BottomBar.cs:38`).
+  - The label is clamped inside the line area.
+  - `SetScrubPreview` takes the title. The window computes it from the hovered fraction.
+- A tick is a mark only; a click on the line seeks to the pointer as today (no snapping, *my call*).
+
+---
+
+# E. Driver steps for agents (Debug, `MARQUEE_DEV_SCRIPT`)
+
+Each step takes the path the input takes, and the parser stays inert in Release (`Core/Dev`).
+
+| Step | Effect | Completes when |
+|---|---|---|
+| `audio-offset earlier` / `later` / `reset` | One J / K / Shift+J press | The change is in effect (its resync landed). Or at once when: nothing needs applying, the item can't seek, the item is audio-only, the change is held while paused (logged `held`), or the Finished card shows |
+| `audio-offset <±ms>` (e.g. `audio-offset -150`, `+0`) | Sets the wanted value through the same setter (clamped, rounded to 50) | As above |
+| `subtitle-offset earlier` / `later` / `reset` / `<±ms>` | G / H / Shift+G, or set, on the shown track (clamped per ruling 17) | The re-time of the shown track is done (or at once with subtitles off) |
+| `chapter next` / `prev` / `<n>` | PgDn / PgUp, or the menu pick of chapter n (1-based) | The seek landed (`dev script: <n> landed, position <s>`), or at once when it was a no-op (logged) |
+
+- The parser accepts a sign on these arguments only. Times keep their no-sign rule (`DevScript.cs:40-41`).
+- **`state`** gains, at the end of its fixed form:
+  `audio_offset=<±ms> audio_offset_in_effect=<±ms> subtitle_offset=<±ms|off> chapter=<n>/<count>|none`. `subtitle_offset` is the
+  shown track's value.
+- **`stats`** prints the new Sync and Chapter rows.
+- With the core line `sync: generation <g>: audio offset … first audio sample stream <t> served <t> …`, an agent can check unattended
+  on an SDR clip:
+  - the shift on served samples, both directions (served − stream = Δa), after a resync and after a skip;
+  - one resync per burst;
+  - the subtitle re-time: `text=` in `state` at a known cue time, before and after `subtitle-offset +2000`;
+  - chapter steps, the hint (`chapter next` twice gives 2 then 3), and PgUp's 3 s rule.
+- Only perceived sync is left to the owner.
+- `run-marquee/SKILL.md` gets the keys, the steps, the state fields and the new log lines (`sync:`, `chapter:`, `chapters:`).
+
+**Example (an invented clip):**
+
+```
+# chapters-sync.mkv: chapters at 0, 4, 8, 12 s; a cue "Line two" from 5.0 to 7.0 s
+at 1 chapter next
+state
+chapter next
+chapter prev
+at 5.5 state
+subtitle-offset +2000
+state
+audio-offset -150
+stats
+quit
+```
+
+---
+
+# F. Logging (masked like every line)
+
+| Line | When |
+|---|---|
+| `sync: audio offset <±ms> wanted (<key\|menu\|script>)`, `… saved`, `… read: <±ms>` | A change, its save, the value read at open |
+| `sync: audio resync seek to <t> for <±ms>`, `sync: audio resync not needed (bound by <seek\|switch>)`, `sync: audio resync after the landing`, `sync: audio resync held (paused)`, `sync: audio resync on Play`, `sync: audio resync skipped (finished; the next seek applies it)` | The settle outcome |
+| `sync: generation <g>: audio offset <±ms> in effect, first audio sample stream <t> served <t> (start <t>)` | The first audio sample of a generation with Δa ≠ 0, or after a change |
+| `sync: subtitle offset <±ms> (<key\|menu\|script\|stored>), track <stream:n\|file:name>, epoch <e>: <n> cues re-timed in <ms> ms`, `sync: subtitle offset at the built-in limit (-1000 ms)`, `sync: subtitle offsets kept for this session (no resume key)`, `sync: cue lead <s> s (sink read position − playback position)` | A re-time; the clamp; the lead measurement (`--log`) |
+| `chapters: <n> (first "<title>" at <t>)`, `chapters: none` | Open |
+| `chapter: <next\|prev\|menu\|script> -> <i> / <n> "<title>" at <t> (from <t>)`, `chapter: last chapter`, `chapter: keys ignored (<why>)` | Navigation |
+
+Chapter titles are logged as written (titles stay; `LogMasker` still masks URLs and paths inside them).
+
+---
+
+# G. Invariants checklist
+
+| Invariant (AGENTS.md) | Why M9 keeps it |
+|---|---|
+| Only the pump thread calls the demuxer and decoders | Chapters are read in the demuxer's constructor before the pump starts. The shift runs on the pump thread. The subtitle re-time touches Media Foundation tracks, never the demuxer |
+| The interrupt protocol | No new interrupts. A resync is an ordinary Starting with a position |
+| Generations: nothing older is served after a seek | The offset is bound to a generation in the same lock step as the bump |
+| The first video sample after a seek is a keyframe at the reported start | Video is never shifted. The gate's anchor is unchanged |
+| Audio before the start is dropped or trimmed | The gate's cut runs on shifted audio; a new cut at 0 for the open generation when Δa ≠ 0 |
+| The 0-based timeline | Video unchanged. Shifted audio below 0 is dropped (PCM trimmed; compressed frames dropped at open). Subtitle cues are clamped after the shift |
+| Starvation and the buffering line | No new waits. A resync's deferral is a seek's |
+| The Dolby Vision recipe | Video bytes, times, codec string and RPU are untouched |
+| The Atmos routing | Compressed E-AC-3 samples keep their bytes; only their times move. Objects are an owner check after a resync |
+| Resilience values | Unchanged. Overflow covers negative audio offsets within the budget (A, edges) |
+| No timing-sensitive tests | Debounce and coalescing on `FakeTimeProvider`. MF-level tests wait on signals with a 30 s guard |
+| Never freeze | The subtitle re-time holds the pipeline lock only to set Δs and snapshot, never across the re-adds, so the pump's `AddCue` never waits behind it |
+
+# Tests
+
+- **Core (deterministic):**
+  - Pump generation binding: a change alone, `SeekToAsync`, `TryRetarget`, a phantom, a resume seek (a failed resync still applies
+    the offset), an audio switch. The stored offset in effect at construction, with no seek.
+  - Served audio timestamps exact for both signs; `StreamTimestamp` unshifted; video untouched.
+  - The gate's cut, the PCM trim and compressed audio kept whole after a seek, for both signs. At open, the cut at 0 and a compressed
+    frame below 0 dropped.
+  - The `Snapshot` correction.
+  - `SyncSettle` and `SkipCoalescer.Resync`:
+    - a burst gives one resync; no resync when a seek or switch bound the value;
+    - with a seek in flight, nothing is issued until its landing (no retarget); after a switch, no resync when it bound the value;
+    - held while paused and issued after Play; none on the Finished card;
+    - the target is `position − 0.5 s`, or `+ 0.5 s` under 0.5 s, and `SeekTo`-clamped near the end;
+    - the check runs after `ApplyPendingAudio` (one jump, not two); no loop after `SeekFailed` or `Release`;
+    - a late resume jump within 30 s of open with a resync in flight is not lost;
+    - release paths.
+  - The PCM drain at the end of the media is shifted like converted frames.
+  - Clamps (audio ±2 s; files ±30 s; embedded −1 s … +30 s) and the steps' rounding.
+  - The notice text, including the built-in limit and "No subtitles".
+  - `SettingsStore`: an unreadable file, a round trip, never overwriting an unread file.
+  - `ResumeStore`: the per-track map survives `Save` and `Clear` (kept with position 0 when non-empty); old JSON reads empty; LRU.
+  - Subtitle re-time:
+    - from raw cues: a cue dropped or clamped at a negative Δs comes back at its real start when Δs returns towards 0;
+    - the clamp after the shift; ids and `NotePictureAdded` on the content start;
+    - epochs: stale `Enter` and `Exit` dropped;
+    - `ClearTrack` keeps the skip armed and leaves other tracks;
+    - suspects keyed by (stream, picture id) survive a re-time;
+    - a pump cue added during a chunked re-time is not doubled;
+    - per-track offsets: a switch never re-times, and each track shows at its own Δs.
+  - The router's M8 rules with Δs = +2 s and −1 s (B4).
+  - `ChapterList.From` clean-up and naming; `Current` (with the one-frame tolerance), `Next`, `Previous` and the hint's state machine:
+    - the landing case: a jump to i landing 1.5 s early, then PgDn gives i + 1 and PgUp gives i − 1;
+    - the hint survives a stale read of exactly `start(i)` (strict `>`);
+    - the hint survives a switch's landing (only its own target counts);
+    - Home and a late resume jump clear it;
+    - the no-op guard: a target within 0.5 s seeks nothing, sets the hint and completes the driver step.
+  - `ContextMenuModel` with sync items and chapters.
+  - Stats rows.
+  - `DevScript` parsing of the new steps (signs only where allowed).
+- **MF-level characterization** (real `MediaPlaybackItem`, muted frame-server, signal waits, 30 s guard):
+  - **(1, the first task)** removing an active cue, removing one before it enters while its window covers the position, and
+    re-adding one that spans the position, playing and paused;
+  - the resync target gives a Starting, playing and paused (the paused case is a user seek during a held change);
+  - **not** the Δa > 0 start gap: it can't be seen here (A3 edges), and is owner check 1.
+- **Fixtures** (the ffmpeg CLI, at test time, in `Fixtures/SyntheticClips.cs`). Chapters come from an ffmetadata file:
+  ```
+  ;FFMETADATA1
+  [CHAPTER]
+  TIMEBASE=1/1000
+  START=0
+  END=4000
+  title=Opening
+  [CHAPTER]
+  TIMEBASE=1/1000
+  START=4000
+  END=8000
+  ```
+  (… one untitled chapter, one more titled one). Then
+  `ffmpeg -i clip.mkv -i chapters.txt -map 0 -map_metadata 1 -map_chapters 1 -c copy chapters.mkv`, and the same to `.mp4`.
+  - Variants: a 40-chapter file (the menu); a file whose start time isn't 0 (`-output_ts_offset`) for the time domain; the MP4 for "no
+    chapter track among the subtitle tracks".
+  - A **flash-and-beep** clip for the owner: a white frame and a 1 kHz beep every 2 s, generated with `lavfi`, as AAC (the PCM route)
+    and as E-AC-3 (`-c:a eac3`, the compressed route where Dolby's decoder is present).
+- **App (Debug, SDR, unattended):** the driver script above, plus:
+  - an offset change while paused (held: the `state` position doesn't move; the resync follows `play`);
+  - an offset change during a skip in flight (the skip lands on its own target, then one resync follows);
+  - a subtitle file and an embedded track with different offsets (switching shows each at its own);
+  - `chapter prev` at 0.
+- **0 skipped**, as always.
+
+# Owner acceptance checks
+
+| # | Check | Pass |
+|---|---|---|
+| 1 | Flash-and-beep clip, AAC (PCM route): J × 4, then K × 8 (the positive half: the only proof that the Δa > 0 start gap is honoured), then Shift+J. Then pause, J × 4, Play | The beep moves before and after the flash as the notice says. One jump back per burst, and the jump feels acceptable. While paused the frame doesn't move, and the change applies on Play |
+| 2 | The same on the E-AC-3 clip, or a DV + Atmos remux (compressed route) | As 1. The DV logo stays on the monitor's OSD. The JOC test file still sounds patterned (objects) after a resync |
+| 3 | Real soundbar: calibrate on lip sync, close, reopen another title | The value is remembered and applied from the first frame |
+| 4 | A subtitle file 2 s late: H until it is right; switch with S to an embedded track that was in sync; close and reopen; open another title | The file is fixed; the embedded track stays in sync (ruling 14); both remembered for that title only; the other title starts at its own values |
+| 5 | A TrueHD remux's embedded track at −1 s (the clamp) | Lines on time, none lost; the next G shows the built-in limit |
+| 6 | A remux with chapters, over DV: ticks, hover title, PgDn × 3, PgUp within and after 3 s, PgUp at 0, a menu pick of the current chapter while paused | Correct chapter each time; nothing wedges; ticks and label no brighter than the bar |
+| 7 | Stremio stream with chapters, after a stall | Chapter keys behave as on a file; no freeze |
+| 8 | **A J/K burst on a Stremio stream** (ruling 15) | One resync per burst. Expect a reconnect and a GOP re-read, with "Buffering…" likely (shown after 1 s of waiting), then playback resumes in sync. Never a freeze. The owner judges whether this cost is acceptable for a rare calibration |
+
+# Open questions left to the builder
+
+- The settle constant (500 ms) and the resync back-off (0.5 s). The MF-level test may show a smaller back-off is safe.
+- Whether the video queue should be sized in time rather than samples, so a negative audio offset at 60 fps never runs on overflow
+  (with the audio-queue open item below).
+- If the cue-removal characterization fails: leave the old cues on the track (epochs make them harmless). Also the re-time's chunk size
+  and its cost on a track with thousands of cues (log it).
+- Accelerator modifier matching, the chapter time domain, the MP4 chapter stream's flag, and flyout scrolling (each marked *inferred*
+  above).
+- The notice wording at the limits.
+- `docs/architecture.md`, `run-marquee/SKILL.md` and `docs/open-items.md` updates. `open-items.md` gets:
+  - the A1/A2 follow-ups;
+  - B4's widened forward-seek miss;
+  - **a time-based audio queue (for example at least 5 s)**, which would lift ruling 17's −1 s clamp, close `open-items.md:81`
+    (TrueHD), and give Δa > 0 on TrueHD video slack;
+  - M8's "about half a minute" read-ahead figure, which is wrong (the recon table), and the picture-store claim it sized.
+
+## Builder check (2026-12-03): resolved
+
+Every question the builder check raised (`.superpowers/m9-builder-check.md`, a local working file) is settled:
+
+| Item | Resolution |
+|---|---|
+| O1 per title or per track | Ruling 14: per title and track. The stale-track re-time path is removed (B1, B2) |
+| O2 resync cost on a stream | Ruling 15: accepted. The A3 table states it, and owner check 8 covers it |
+| O3 paused frame jump | Ruling 16: held until Play; the paused frame never moves (A3 rules) |
+| O4 read-ahead / time-based queue | Ruling 17: embedded −1 s clamp; the mechanism is corrected (recon table); the time-based queue is an open item |
+| A-1 no-op wedge | Resync target `± 0.5 s` away from 0 (A3); chapter no-op guard within 0.5 s (D) |
+| A-2 Finished card | No resync; the next seek binds it (A3) |
+| A-3 clamp mismatch | The resync target is `SeekTo`-clamped first (A3) |
+| A-4 late resume jump | The jump retargets or queues behind a resync (A3) |
+| A-5 open generation | The stored Δa is passed into the pump at construction; Retry and replace use the in-memory value (A model) |
+| A-6 reading the offset | Snapshotted with the generation at the top of the pump loop; `StreamTimestamp` on the sample (A3) |
+| A-7 the Δa > 0 start gap | Owner check only (check 1); no MF-level test claims it |
+| A-8 TrueHD bytes | Corrected: decoded PCM, about 3 MB; video runs near empty (A3 edges) |
+| A-9 compressed below 0 at open | Dropped in the open generation (A3 edges) |
+| A-10 when the check runs | After `ApplyPendingAudio`; no loop after failures (A3) |
+| A-11 `Snapshot` | Subtracts the in-effect Δa under the same lock (A3 edges) |
+| B-1 clear ordering | Offset epochs in cue ids are the default; the clear comes before the first `RemoveCue` (B2) |
+| B-2 the skip disarmed | A per-track `ClearTrack` that keeps the skip armed (B2, B4) |
+| B-3 suspects lost | Keyed by (stream, picture id) (B2) |
+| B-4 dropped and clamped cues | Re-time from the raw content-time cues; clamp after the shift (B2) |
+| B-5 the pump frozen | A short lock to set and snapshot, then chunked re-adds outside it; the lock order is kept (B2) |
+| B-6 re-time on a switch | Gone with ruling 14 |
+| B-7 stored Δs at open | One re-time right after open; the late key has its own `store.Get` (B1) |
+| C-1 to C-5 the chapter hint | Its own landing matched by target, strict `>`, a one-frame tolerance, Home and late-resume hooks, the no-op guard (D) |
+| D items | The MP4 exclusion before `SetActiveStreams`; the settle callback marshals to the UI; the LRU on kept entries is intended; characterization test (1) covers a cue removed before it enters |
+
+# For review
+
+None of these blocks building.
+
+1. **The resync jump** (approach A3), on files and over the network (ruling 15), versus investing in a seamless splice (A2, PCM route
+   first). **This needs the owner**: whether the cost is acceptable is a judgement from real use. It is owner checks 1, 2 and 8.
+2. **The keys:** VLC's J/K and G/H, or mpv's (Ctrl + "+" / "−" for audio, Z/X for subtitles). The orchestrator has ruled for VLC's.
