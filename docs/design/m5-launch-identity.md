@@ -147,8 +147,8 @@ Written under `HKCU` only, by `Registration` (Core, behind an `IRegistryWriter` 
 Today a launch without a source (the Start menu, right after install) shows the "No source given" error card. M5 replaces it
 with a **ready screen** *(my call; builder check)*: black, with "Marquee" and one line, "Play something in Stremio and it opens
 here", in the card's type at the top-left; the first-run card sits on top of it when setup isn't done. Done and Not now close
-the card and leave the ready screen; closing the window exits. The installer's last page offers "Launch Marquee" (unticked by
-default), which lands here.
+the card and leave the ready screen; closing the window exits. The installer's last page offered "Launch Marquee" (unticked by
+default), which landed here, until 0.8.2 dropped it: Inno Setup drew its checkbox out of line at 150 % scaling (owner ruling).
 
 - A second launch **without** a source just brings the running Marquee to the front; it never replaces anything.
 - A ready (idle) Marquee that is handed a source takes the **first-open** path, auto-HDR preparation included, not the Retry path.
