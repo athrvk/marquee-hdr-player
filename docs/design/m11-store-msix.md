@@ -1,8 +1,9 @@
 # Marquee M11: the Microsoft Store, as an MSIX
 
-Date: 2026-12-04. **Status: drafted for owner review.** The owner's decisions below are binding. Every other call is in
-[Rulings](#rulings) as "orchestrator, owner may override" until the owner confirms it. One of them, S9, would amend an earlier
-owner ruling (M5 ruling 5) for the Store build, so it needs the owner's yes.
+Date: 2026-12-04. **Status: drafted for owner review. The builder check is resolved** (see
+[Builder check: resolved](#builder-check-2026-12-04-resolved)). The owner's decisions below are binding, including the S9 ruling
+(2026-12-04: the Store copy's auto-HDR is the same as the GitHub copy's). Every other call is in [Rulings](#rulings) as
+"orchestrator, owner may override" until the owner confirms it.
 
 This design extends [m5-launch-identity.md](m5-launch-identity.md) (registration, the first-run card, single instance, the release
 pipeline) and [m6-local-files.md](m6-local-files.md) (the video-file registration). It aligns with the M10 design
@@ -47,6 +48,9 @@ Success:
 3. **Codecs come from the Store.** The spike confirmed that a packaged Marquee loads the Store's HEVC, Dolby Vision and DD+ codecs,
    and that `SET_HDR_STATE` works from the package. WACK passed overall locally, with 2 optional failures (WinUI winmd GUID
    duplicates, and a "blocked executables" string scan).
+4. **Auto-HDR in the Store copy is the same as in the GitHub copy** (2026-12-04, rejecting the proposed S9: "No, same as
+   GitHub"). M5 ruling 5 stands unchanged for both packagings: the switch is on by default, shown on the first-run card, and recorded.
+   There is no Store-only consent gate and no extra first-run card.
 
 ## Goals
 
@@ -55,7 +59,7 @@ Success:
 | Manifest | `Package.appxmanifest` with placeholder identity, `runFullTrust`, Windows 11 as the minimum, a file type association for the 2 playlist and 8 video types the registration covers, and a `Marquee.exe` execution alias |
 | Build | The same `Marquee.App.csproj`, switched by `-p:MarqueePackaging=Msix`, producing an x64 `.msixupload` with the Windows App SDK self-contained. The default build is unchanged, and that is checked |
 | App data | Under identity, `AppPaths` answers from the package's own `LocalState` folder. The shared `%LOCALAPPDATA%\Marquee` is never touched |
-| Identity-gated behaviour | Registration off (already), the update check off (M10), the first-run card's default check and Settings link for a packaged app, auto-HDR only after its consent has been shown, a separate single-instance key, the first launch's source from File activation |
+| Identity-gated behaviour | Registration off (already), the update check off (M10), the first-run card's default check and Settings link for a packaged app, a separate single-instance key, the first launch's source from File activation |
 | CI | An `msix` job in the Release workflow on `v*` tags and `workflow_dispatch`: build, an identity check, WACK (best effort), and the `.msixupload` as a workflow artifact. Never on the GitHub Release |
 | Store drafts | `docs/store/` (listing, certification notes, screenshot plan) and `PRIVACY.md`, specified here and written in the build |
 | Owner material | A numbered owner checklist and the owner checks after the first Store install |
@@ -78,7 +82,7 @@ Success:
   everything that differs is decided at run time from package identity.
 - **The Store copy taking over the GitHub copy's hand-off.** No `MigrationProgIds`, no HKCU writes, no shared single-instance key
   (S5, S8).
-- **Switching Windows HDR without consent in the Store build** (Store policy 10.2.8, S9).
+- **A Store-only auto-HDR behaviour.** The Store copy switches and restores HDR exactly as the GitHub copy does (decision 4).
 - **The owner's identity in the repo.** Name, Publisher and PublisherDisplayName live only in repo variables (S6).
 - **An agent installing an MSIX on the owner's PC.** A packaged build declares file associations, and installing it changes the
   owner's "Open with" list. Agents may build the MSIX; only the owner installs it (as in the spike).
@@ -107,7 +111,8 @@ Success:
   name comes from the HKCU `RegisteredApplications` entry, which a packaged build never writes.
 - **Auto-HDR consent:** `App` reads `FirstRun.Load().AutoHdr` into `HdrSession.AutoSwitch` (`App.xaml.cs:43`). It is on by default
   (M5 ruling 5). The card is not shown on a launch that opens a local file (`MainWindow.xaml.cs:611-615`, M6). So a first launch on
-  a local HDR file switches HDR before the user has seen the toggle.
+  a local HDR file switches HDR before the user has seen the toggle. The owner keeps this for the Store copy too (decision 4); see
+  [Auto-HDR](#auto-hdr-the-same-as-the-github-copy) for the certification risk.
 - **The project:** `WindowsPackageType=None`, `EnableMsixTooling=true` (for `Marquee.pri`), `WindowsAppSDKSelfContained=true`,
   `SelfContained=true`, and `TargetPlatformMinVersion` 10.0.19041.0 (`src/Marquee.App/Marquee.App.csproj:10-15`,
   `Directory.Build.props:4`). The README asks for Windows 11, x64.
@@ -185,9 +190,17 @@ default build can never pick it up (S3). It is included only when `MarqueePackag
 | `Application` | `Id="App"`, `Executable="$targetnametoken$.exe"`, `EntryPoint="$targetentrypoint$"` (as the spike) | — |
 
 - **MinVersion 10.0.22000.0** matches the README's "Windows 11", which is all that has been tested. The project's
-  `TargetPlatformMinVersion` stays 10.0.19041.0 for the GitHub build. The single-project tooling may rewrite `TargetDeviceFamily`
-  from the project's properties. If it does, the MSIX group sets `TargetPlatformMinVersion` to 10.0.22000.0, and the builder
-  checks the values in the built `AppxManifest.xml` *(builder check)*.
+  `TargetPlatformMinVersion` stays 10.0.19041.0 for **both** builds. The single-project tooling may rewrite `TargetDeviceFamily`
+  from the project's properties. **The MSIX group never overrides `TargetPlatformMinVersion` if that changes `Marquee.dll`** (it
+  likely would, through `SupportedOSPlatformVersion`; builder check item 6). Instead, in this order:
+  1. turn off the tooling's manifest-version replacement, so the manifest's own `MinVersion` and `MaxVersionTested` stand (the
+     properties are believed to be `AppxOSMinVersionReplaceManifestVersion` and `AppxOSMaxVersionTestedReplaceManifestVersion`;
+     verify);
+  2. or set `MinVersion` directly in the manifest at a step after the replacement (for example in the `Set-Identity.ps1` copy, if
+     the tooling doesn't rewrite it later).
+  The builder verifies on the first build that the built `AppxManifest.xml` says 10.0.22000.0 and 10.0.26100.0, and that
+  `Marquee.dll` is unchanged by the switch (see [The default build is unchanged](#the-default-build-is-unchanged)). An override
+  of `TargetPlatformMinVersion` is the last resort, used only if neither works, and recorded with the difference it makes.
 - **No `internetClient` or other capabilities.** A full-trust app isn't capability-checked for the network, and declaring
   capabilities it doesn't need only lengthens the listing's permission list.
 
@@ -231,7 +244,10 @@ Two associations, matching the two ProgIDs the registration writes (`src/Marquee
 ### Logos and images
 
 **Committed PNGs, made by a committed script** (S13). `installer/msix/New-PackageAssets.ps1` reads `Marquee.ico`'s 256 px frame and
-writes PNGs into `src/Marquee.App/Packaging/Images/`. The owner or the builder runs it by hand when the icon changes. CI never
+writes PNGs into `src/Marquee.App/Packaging/Images/`. In the package they sit at **`Images\…`**, which is what the manifest says: the
+Content item carries a `Link="Images\%(Filename)%(Extension)"` (or the equivalent `TargetPath`), because a Content item's package
+path is otherwise its project-relative path (`Packaging\Images\…`), and manifest validation would fail on missing logos (builder
+check item 3). The owner or the builder runs the script by hand when the icon changes. CI never
 generates images, so a build never depends on `System.Drawing` on the runner, and the committed PNGs are what gets reviewed.
 
 | Image | Sizes written |
@@ -255,6 +271,7 @@ generates images, so a build never depends on `System.Drawing` on the runner, an
   <Identity Name="Marquee.Placeholder" Publisher="CN=Marquee Placeholder" Version="0.0.1.0" ProcessorArchitecture="x64" />
   <Properties> DisplayName, PublisherDisplayName, Logo=Images\StoreLogo.png </Properties>
   <Dependencies> <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" /> </Dependencies>
+  <Resources> <Resource Language="x-generate" /> </Resources>   <!-- as in the spike; the single-project tooling expects it -->
   <Applications>
     <Application Id="App" Executable="$targetnametoken$.exe" EntryPoint="$targetentrypoint$">
       <uap:VisualElements … />
@@ -288,16 +305,19 @@ build today), the project evaluates exactly as now.
 </PropertyGroup>
 <ItemGroup Condition="'$(MarqueePackaging)' == 'Msix'">
   <AppxManifest Include="$(MarqueeManifest)" />                   <!-- default: Packaging\Package.appxmanifest -->
-  <Content Include="Packaging\Images\*.png" />
+  <Content Include="Packaging\Images\*.png" Link="Images\%(Filename)%(Extension)" />   <!-- package path Images\… -->
 </ItemGroup>
 ```
 
 - **`MarqueeManifest`** defaults to the committed placeholder manifest. CI points it at a filled copy outside the source tree, so
   the committed file is never edited (S6).
 - **`MarqueePackaging` is the only switch.** `WindowsPackageType=None` stays the unconditional default above it.
-- The builder confirms the invocation that produces the `.msixupload` with the `dotnet` CLI (`dotnet publish … -r win-x64
-  -p:Platform=x64 -p:MarqueePackaging=Msix`), or with Visual Studio's `msbuild` if the CLI can't. The spike's (unrecorded) way is
-  the first thing to try, and the builder records the command in `CONTRIBUTING.md` *(builder check)*.
+- **Task 1 of the M11 plan is a local `StoreUpload` build** (builder check item 7). The spike built and signed a sideload package,
+  never a `.msixupload`. Before anything else depends on it, the builder proves that a `StoreUpload` build produces one x64
+  `.msixupload` holding one `.msix`, with the expected manifest (identity, `TargetDeviceFamily`, the images at `Images\…`, the file
+  associations) and PRI name. The invocation is the `dotnet` CLI (`dotnet publish … -r win-x64 -p:Platform=x64
+  -p:MarqueePackaging=Msix`), or Visual Studio's `msbuild` if the CLI can't. The builder records the command in `CONTRIBUTING.md`.
+  The same task runs the unchanged-build proof below and answers items 4 and 6.
 
 ### The flow
 
@@ -337,12 +357,32 @@ flowchart LR
 
 ### The default build is unchanged
 
-Proven once by the builder, on the commit that adds the switch, before any code change (S3):
+Proven by the builder in Task 1 (S3, builder check item 5). The risk isn't the conditional property group. It's the **new files in
+the project folder** (`Packaging\Package.appxmanifest` and `Packaging\Images\*.png`), which default globbing or MRT's default PRI
+items could pull into `Marquee.pri` or the publish folder. So the proof runs **with those files present**:
 
-1. `dotnet publish` the GitHub way (the workflow's exact command) on the commit before, and on the commit with the switch.
-2. Compare the two folders: the same file list, and the same SHA-256 for every file. The build is deterministic, so the
-   Marquee assemblies match too. A difference fails the task, unless it is explained and recorded in the design's build notes.
-3. The workflow's existing checks (the file version, `Marquee.pri` present) still pass.
+1. `dotnet publish` the GitHub way (the workflow's exact command, with the same `-p:Version`) on the commit before M11, and on the
+   commit with the switch, the manifest and the images.
+2. **Compare the file list:** names and sizes of every file in the two folders, except the version-stamped binaries (`Marquee.exe`,
+   `Marquee.dll`, `Marquee.Core.dll` and their `.pdb` files). The .NET SDK puts the commit into `AssemblyInformationalVersion`, so
+   those differ between any two commits. Any other added, missing or resized file fails the task. That includes a PNG or manifest
+   in the output, or a `Marquee.pri` that grew because it indexed the images.
+3. **Compare the binaries without the version resource:** for `Marquee.dll` and `Marquee.Core.dll`, a small script reads the
+   metadata with `System.Reflection.Metadata` (no loading, no reflection) and compares:
+   - the set of type definitions (namespace and name, public and internal);
+   - the assembly-level attributes other than the version attributes (`AssemblyInformationalVersion`, `AssemblyFileVersion`,
+     `AssemblyVersion`). So a changed `SupportedOSPlatform` or `TargetPlatform` attribute, which is item 6's leak, fails.
+   `Marquee.exe` is the SDK's apphost plus the version resource, so its presence is all that is checked.
+4. The workflow's existing checks (the file version, the PRI file present) still pass.
+
+**What it can't catch:**
+- a same-size change in a non-stamped file (a PRI entry of the same length; unlikely, and the size check catches added resources);
+- a change in method bodies (IL) that keeps the same types and attributes. Only a compile-time difference could cause one, and the
+  switch adds no `DefineConstants` and no `#if` (anti-goal);
+- a change inside the version resource itself, which is excluded on purpose.
+
+If the files do leak, the fallback is to keep the manifest and the images outside the project folder (under `installer/msix/`) and
+link them in only under the switch.
 
 A later CI guard isn't needed: the MSIX group is inert without the property, and the `release` job never sets it.
 
@@ -392,8 +432,7 @@ flag. Core stays testable without a package.
 | `--unregister` | Restores a pending HDR record, then removes entries | Restores a pending HDR record only (already) |
 | `.m3u` default check (the card's step 2) | UserChoice ProgId = `Marquee.m3u` or `Applications\Marquee.exe` | UserChoice ProgId's `Application\AppUserModelID` = this app's AUMID (S14) |
 | "Open Default apps" | `ms-settings:defaultapps?registeredAppUser=Marquee` | `ms-settings:defaultapps?registeredAUMID=<AUMID>` *(builder check)* |
-| Auto-HDR | On per the first-run state (M5) | Only after the consent toggle has been shown once (S9) |
-| First-run card on a local-file launch | Hidden (M6) | Shown once if the consent hasn't been shown (S9) |
+| Auto-HDR, and the first-run card on a local-file launch | M5 ruling 5 and M6 | **The same** (decision 4) |
 | Single-instance key | `Marquee` / `Marquee-Dev` | `Marquee-Store` / `Marquee-Store-Dev` (S8) |
 | First launch's source | `args` | `args`, else the File activation's path (S4) |
 | Relaunch for a source that arrived while closing (`SingleInstance.Relaunch`, `SingleInstance.cs:125`) | `Process.Start(Environment.ProcessPath, "--", source)` | The same, **if** a child started from the `WindowsApps` exe path keeps package identity (and so `LocalState`, `Marquee-Store` and the gates). If not, it starts through the `Marquee.exe` alias *(builder check)* |
@@ -416,27 +455,24 @@ Only the two mechanics change:
   falls back to plain `ms-settings:defaultapps` *(builder check, owner check 4)*.
 - **The update row** is hidden (M10).
 
-### Auto-HDR consent in the Store build
+### Auto-HDR: the same as the GitHub copy
 
-Store policy 10.2.8 says apps "must obtain user consent to change any user's Windows settings". **M5 owner ruling 5 already settled
-consent**: the toggle is on by default, behaviour is unchanged unless the user turns it off, and the recorded choice is what "a later
-Store listing needs". This section is therefore **a proposed amendment to that ruling, for the Store build only, and it needs the
-owner's yes** (S9, open question 1). The gap it closes: since M6, a first launch that opens a local file never shows the card, so on
-that path HDR switches before the user has seen the toggle, and a reviewer double-clicking a clip takes exactly that path. The
-GitHub build keeps M5 ruling 5 as it is. If the owner says no, the Store build behaves like the GitHub build and the certification
-notes rely on the card as it is today. The amendment:
+**Owner decision 4 (2026-12-04):** the Store copy switches Windows HDR exactly as the GitHub copy does. M5 ruling 5 stands:
+- the switch is on by default;
+- it sits on the first-run card, and the ready screen's Setup link reopens the card;
+- the choice is recorded in `first-run.json`;
+- HDR is restored when the video closes, and after a crash at the next launch.
 
-- **First-run state gains `HdrConsentShown`** (absent = false). It becomes true the moment the first-run card is shown with its HDR
-  row, on either build. Writing it on the GitHub build is harmless and keeps one schema.
-- **Store build:** `HdrSession.AutoSwitch = state.AutoHdr && state.HdrConsentShown`. Until the card has been shown once, HDR and DV
-  content plays on whatever the display is set to, as when the toggle is off.
-- **Store build:** the card is also shown on a launch that opens a local file (M6 hides it there), **until `HdrConsentShown` is
-  true**. So a reviewer who double-clicks a clip sees the consent at once. As before, the card is a layer, not a gate: the file plays
-  behind it.
-- **When it takes effect:** as for the toggle today, from the next open. The item that showed the card was already prepared, so the
-  very first HDR item of a Store install may play without switching. That is the price of asking first, and it happens once.
-- The pure rule (`HdrConsent.AutoSwitch(state, packaged)`, and `FirstRun.ShouldShow` gaining `packaged` and `localLaunch`) lives in
-  Core and is unit-tested.
+There's no Store-only gate, no new first-run state, and no change to when the card shows (M6 still hides it on a local-file launch).
+M11 changes nothing in `HdrSession`, `FirstRunStore` or `FirstRun.ShouldShow`.
+
+**Risk:**
+- Store policy 10.2.8 says apps "must obtain user consent to change any user's Windows settings".
+- A reviewer who opens a local HDR file on a first launch sees HDR switch before the card has ever shown.
+- If certification objects to Marquee switching Windows HDR, **revisit then, with the certifier's actual reason**: what they flagged,
+  on which path, and what they ask for. Until then, Marquee doesn't guess at a fix.
+- The certification notes explain the behaviour and the restore up front (see
+  [the certification notes](#docsstorecertification-notesmd)), which is the cheapest way to avoid the objection.
 
 ### Single instance
 
@@ -506,8 +542,9 @@ Steps:
 4. **Check the package:**
    - exactly one `.msixupload`, holding one x64 `.msix`;
    - its `AppxManifest.xml` has the expected `Identity` (`Name`, `Publisher` and `Version`, compared without printing them) and
-     both file type associations;
-   - `Marquee.exe`, `Marquee.pri` and the 7 FFmpeg DLLs are present;
+     both file type associations, `MinVersion` 10.0.22000.0, and the logos at `Images\…`;
+   - `Marquee.exe`, the PRI file and the 7 FFmpeg DLLs are present. The PRI file is `Marquee.pri` or `resources.pri`, whichever the
+     first local build (Task 1) produces; the builder pins that one name in the check (builder check item 4);
    - `avutil` reports an LGPL licence. That's already a unit test; here it's just a file presence check.
 5. **WACK, best effort** (S17):
    - Look for `appcert.exe` in the Windows SDK's App Certification Kit folder. If it isn't there, log
@@ -580,13 +617,25 @@ Text the owner pastes into Partner Center:
   trust to run its media engine: FFmpeg libraries for demuxing and audio decoding, Windows Media Foundation for video and Dolby audio,
   and the Win32 display configuration API for HDR (below). It also opens playlist and video files passed to it by the shell. It
   installs no services or drivers, and it writes only inside its own package data folder."
-- **The display-settings justification** (policy 10.2.8):
-  - What it does: "Marquee can switch Windows HDR on for HDR and Dolby Vision videos, and back to its previous state afterwards. It
-    uses the documented `DisplayConfigSetDeviceInfo` API (`DISPLAYCONFIG_SET_HDR_STATE`, or `SET_ADVANCED_COLOR_STATE` on older
-    builds)."
-  - Consent: "It only does so after showing the user a switch for it on the first-run card. The user can turn it off there, and it is
-    reachable again from the ready screen's Setup link."
-  - Restoring the display: "It restores the previous state when the video closes, and after a crash at the next launch."
+- **The display-settings justification** (policy 10.2.8). The draft text, to paste as one block in "Notes for certification". The
+  builder checks each sentence against `HdrSession` and `WindowsHdrDisplay` before it goes into `docs/store/`, and corrects the
+  text, not the code, where they differ:
+
+  > **About the Windows HDR setting.** Marquee is a Dolby Vision and HDR player. Dolby Vision and HDR video only display correctly
+  > when Windows HDR is on, so Marquee can turn it on for the user while such a video plays, and turn it back off afterwards.
+  >
+  > - **When it changes the setting:** only when the user opens an HDR or Dolby Vision video, only on a display that supports HDR,
+  >   and only if Windows HDR is off at that moment. SDR videos, and displays without HDR, are never touched.
+  > - **How:** through the documented Win32 display configuration API, `DisplayConfigSetDeviceInfo` (`DISPLAYCONFIG_SET_HDR_STATE`,
+  >   or `DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE` on older Windows 11 builds), for that one display only. No other setting is changed.
+  > - **The user's control:** the first-run setup card has a switch, "Switch Windows HDR on automatically for HDR and Dolby Vision
+  >   videos". It is on by default and its choice is saved. The user can turn it off there at any time; the card reopens from the
+  >   Setup link on Marquee's start screen. When it is off, Marquee never changes the setting.
+  > - **How it is put back:** Marquee records the display's previous state before it changes anything, and restores it when the
+  >   video closes, when Marquee closes, and when the next item is SDR. If Marquee is closed abnormally (a crash or a killed process),
+  >   the next launch reads the record and restores the display before doing anything else.
+  > - **To see it:** open an HDR10 or Dolby Vision file on an HDR-capable display with Windows HDR off. HDR turns on before the video
+  >   starts, and back off when you close the window.
 - **No reviewer credentials are needed:** there is no sign-in.
 
 ### `PRIVACY.md` (repo root, served at its GitHub URL)
@@ -685,7 +734,7 @@ After the first Store install (private audience). Results go in `docs/acceptance
 |---|---|---|
 | 1 | **Dolby Vision:** a DV profile 8.1 title from Stremio | The monitor's DV logo; `environment: dolbyVisionInstalled=True` in the Store copy's log |
 | 2 | **Atmos objects:** Dolby's JOC test file | Patterned noise (objects), not flat static (bed only); `dolbyDecoderPresent=True` |
-| 3 | **Auto-HDR:** a fresh install; first an HDR title before the card was ever shown, then after | Before: no switch, and the card is shown. After: HDR on before the video and back off on close. Then kill the process mid-play and relaunch: HDR is restored |
+| 3 | **Auto-HDR, as on the GitHub copy:** with Windows HDR off, an HDR title from Stremio; then the toggle off on the card and the same title; then the toggle back on, kill the process mid-play, and relaunch | HDR on before the video and back off on close; with the toggle off, no switch; after the kill, the relaunch restores HDR off |
 | 4 | **The Stremio hand-off through the file association** | Set Marquee (Store) as the `.m3u` default through the card's "Open Default apps" (it opens Marquee's page). The card's step 2 shows ✓. A cold "Play" in Stremio opens and plays (note any Windows "How do you want to open" prompt). A local `.mkv` double-click plays |
 | 5 | **Single instance** | A second "Play" replaces the item in the same window; `Marquee.exe -- <file>` through the alias does the same; a "Play" while the window is closing starts a new Store Marquee (its log is in `LocalState`, with `(store)` on the first line) |
 | 6 | **No update check** | No `update:` line except `off (packaged)`, no update row on the card, no `update*.json` anywhere |
@@ -703,7 +752,7 @@ Unit tests in `tests/Marquee.Core.Tests`, through seams, with no package needed.
   - `ResolveRoot` with no package folder gives `%LOCALAPPDATA%\Marquee`, and with one gives that folder exactly;
   - every path (`Logs`, `ResumeStore`, `CinemetaCache`, `HdrRestoreRecord`, `FirstRunState`, M9's `Settings`, M10's files) lies under
     the resolved root;
-  - with a package folder, no path lies under `%LOCALAPPDATA%\Marquee`;
+  - with a package folder, no path lies under `%LOCALAPPDATA%\Marquee` (compared by whole path segments, not a string prefix);
   - M10's dev variants give the same names under either root.
 - **Manifest and registration in step:** a test reads `src/Marquee.App/Packaging/Package.appxmanifest` (found from the test's source
   path) and asserts:
@@ -721,10 +770,7 @@ Unit tests in `tests/Marquee.Core.Tests`, through seams, with no package needed.
   - with `ownAumid` null, today's results are unchanged.
 - **The Default apps URI:** `DefaultAppsLink.For(packaged, aumid)` gives `registeredAppUser=Marquee` unpackaged, and
   `registeredAUMID=<escaped AUMID>` packaged.
-- **HDR consent:** `HdrConsent.AutoSwitch(state, packaged)`. Unpackaged follows `AutoHdr` alone. Packaged needs `AutoHdr` and
-  `HdrConsentShown`. A missing `HdrConsentShown` in an old `first-run.json` reads as false, and the file round-trips with it.
-- **`FirstRun.ShouldShow`:** an unpackaged local launch stays hidden (M6). A packaged local launch shows until `HdrConsentShown`,
-  then follows the old rule. Dismissal and the default work as before.
+- **Auto-HDR and `FirstRun.ShouldShow`:** no new tests. Their code doesn't change (owner decision 4), and the existing tests stand.
 - **Instance keys:** `InstanceKeys.For(debug, packaged)` gives the four names, all distinct.
 - **The first launch's source:** `ActivationArgs.FromFile(paths)` gives `["--", path]` for one file, the first for several, and
   nothing for none. A pure `FirstLaunch.Argv(args, kind, files)` takes `args` when it has a source, and the File path otherwise.
@@ -735,19 +781,19 @@ Unit tests in `tests/Marquee.Core.Tests`, through seams, with no package needed.
 
 ## Rulings
 
-Every call the owner hasn't made. Each is **orchestrator, owner may override**.
+Every call the owner hasn't made is **orchestrator, owner may override**. S9 is the owner's own decision.
 
 | # | Ruling | Why | Status |
 |---|---|---|---|
 | S1 | MSIX for the Store only. The GitHub Release never carries an MSIX, `.appinstaller` or sideload package | Decision 1. A sideload MSIX needs a trusted signature, which GitHub builds don't have | orchestrator, owner may override |
 | S2 | The same csproj, switched by `-p:MarqueePackaging=Msix`, single-project MSIX. No `.wapproj` | One project and one set of binaries. The spike built it this way | orchestrator, owner may override |
-| S3 | The manifest lives at `Packaging\Package.appxmanifest`, and it and its images are included only under the switch. The builder proves the default publish is identical (file list and SHA-256) before and after | The zip and the installer must not change. A root-level `Package.appxmanifest` could be picked up by `EnableMsixTooling` | orchestrator, owner may override |
+| S3 | The manifest lives at `Packaging\Package.appxmanifest`, and it and its images are included only under the switch. The builder proves the default publish is unchanged with the new files present (file list, and the binaries minus their version resource) | The zip and the installer must not change. A root-level `Package.appxmanifest` could be picked up by `EnableMsixTooling` | orchestrator, owner may override |
 | S4 | A manifest file type association for `.m3u`/`.m3u8` and the 8 video types, with `"%1"` parameters. `Main` falls back to the File activation's path on a cold launch | The only association a package can declare. The fallback makes the hand-off independent of how Windows passes the path | orchestrator, owner may override |
 | S5 | **No `MigrationProgIds`** | It could move a default the user gave the GitHub copy, which breaks M5's never-take-over rule. Its exact behaviour isn't checked | orchestrator, owner may override |
 | S6 | **Identity through repo variables** (`MSIX_IDENTITY_NAME`, `MSIX_PUBLISHER`, `MSIX_PUBLISHER_DISPLAY_NAME`, `MSIX_DISPLAY_NAME`), substituted into a copy by `Set-Identity.ps1`. Placeholders when unset, with the artifact marked "not for upload" | Nothing personal in the repo. The values aren't secret, and seeing them in logs helps debug a mismatch | orchestrator, owner may override. **High attention** |
 | S7 | The Windows App SDK and .NET stay **self-contained** inside the MSIX | The same runtime as the zip, and the configuration the spike's acceptance covered | orchestrator, owner may override |
 | S8 | Declare the **`Marquee.exe` execution alias**. The packaged **instance key is `Marquee-Store`** (`-Store-Dev` for Debug) | The alias keeps the `Marquee.exe -- <url>` contract for a Store-only user. A distinct key means two copies never redirect into each other, however the SDK scopes keys | orchestrator, owner may override. **High attention** |
-| S9 | **Proposed amendment to M5 owner ruling 5, Store build only:** auto-HDR only after the consent toggle has been shown once (`HdrConsentShown`), and the first-run card shows on a local-file launch until it has. The GitHub build is unchanged | **It conflicts with an owner ruling.** M5 ruling 5 judged the on-by-default, recorded toggle enough for policy 10.2.8. But since M6 a first launch on a local file skips the card, so on that path HDR switches before the toggle was ever seen, and reviewers will take that path | **Needs the owner's yes** (not just no override). Open question 1 |
+| S9 | **Auto-HDR in the Store copy is the same as in the GitHub copy.** M5 ruling 5 stands unchanged: no `HdrConsentShown`, no Store-only gate, no extra first-run card on a local-file launch. (The proposed Store-only consent gate was **rejected**: "No, same as GitHub".) | One behaviour in both packagings. **Risk:** policy 10.2.8. If certification objects to Marquee switching Windows HDR, revisit then, with the certifier's actual reason. The certification notes explain the switch and the restore up front | **owner, 2026-12-04** |
 | S10 | **The packaged app keeps every file in its own `LocalState`**, through `AppPaths`. It never touches `%LOCALAPPDATA%\Marquee` | The same behaviour on every PC, a clean uninstall, no cross-copy races, and in line with M10 | orchestrator, owner may override. **High attention** |
 | S11 | **No import** of a GitHub copy's resume points or choices into the Store copy | A cross-copy read and merge for a one-time convenience. An open item | orchestrator, owner may override |
 | S12 | `MinVersion` **10.0.22000.0** (Windows 11), `MaxVersionTested` 10.0.26100.0 | README requires Windows 11, and nothing was tested on Windows 10 | orchestrator, owner may override |
@@ -769,7 +815,7 @@ Every call the owner hasn't made. Each is **orchestrator, owner may override**.
   - **install one copy, not both.** If you have both, each keeps its own resume points and settings, and Windows sends Stremio's
     "Play" to whichever you chose in Default apps.
 - **README, "Logs":** the Store copy's folder (`%LOCALAPPDATA%\Packages\<Marquee's package folder>\LocalState\logs`).
-- **README, "First run":** unchanged steps. A Store note: the HDR switch waits until you have seen it on the setup card.
+- **README, "First run":** unchanged, for both copies.
 - **README, uninstall:** uninstalling the Store copy removes its data. If Marquee crashed with HDR on, open Marquee once before
   uninstalling, or switch HDR off in Settings → Display.
 - **README, "Using it from a command line":** the Store copy answers to `Marquee.exe` through its alias. `--register` and
@@ -794,7 +840,9 @@ Every call the owner hasn't made. Each is **orchestrator, owner may override**.
   CONTRIBUTING.md.
 - **How `MarqueeManifest` reaches the tooling:** the `AppxManifest` item, or a documented property, as long as the committed file is
   never edited.
-- **Whether the tooling rewrites `TargetDeviceFamily`** from project properties, and the built `AppxManifest.xml`'s final values.
+- **How `MinVersion` stays 10.0.22000.0** without changing `Marquee.dll`: the replacement turned off, or the manifest set after it
+  (see [Identity and basics](#identity-and-basics)). Verified on the first build.
+- **The PRI file's name** in the package (`Marquee.pri` or `resources.pri`), pinned in the CI check after the first build.
 - **The file type association's markup:** the namespace for `Parameters`, whether the `open` verb can be single-select, the info
   tips and logos.
 - **The packaged default check's source:** the UserChoice ProgId's `Application\AppUserModelID`, or `AssocQueryString` with
@@ -810,8 +858,23 @@ Every call the owner hasn't made. Each is **orchestrator, owner may override**.
 
 ## Open questions for the owner
 
-1. **S9 amends your M5 ruling 5 for the Store build:** no HDR switch until the consent toggle has been seen once, and the card shows
-   on a first local-file launch. Yes or no?
-2. Any of the other rulings to override. The ones most worth a look are S10 (separate data), S6 (identity through repo variables),
-   S19 (private audience first) and S8 (the alias and a separate instance key).
-3. Whether the Store build should carry over the GitHub copy's resume points (S11), now or never.
+1. Any of the orchestrator's rulings to override. The ones most worth a look are S10 (separate data), S6 (identity through repo
+   variables), S19 (private audience first) and S8 (the alias and a separate instance key).
+2. Whether the Store build should carry over the GitHub copy's resume points (S11), now or never.
+
+## Builder check (2026-12-04): resolved
+
+The builder check (`.superpowers/m11-builder-check.md`, local) raised 7 questions. Each one's resolution:
+
+| # | Question | Resolution |
+|---|---|---|
+| 1 | What the Store card's HDR switch shows, and when auto-HDR turns on under S9 | **Moot.** The owner rejected S9 (decision 4). The switch shows the session value as today, and nothing new gates it |
+| 2 | A Store copy that is already the `.m3u` default never shows the card, so S9's consent would never be recorded | **Moot**, for the same reason. `FirstRun.ShouldShow` is unchanged |
+| 3 | The images would land at `Packaging\Images\…` in the package, not at the manifest's `Images\…`, and the skeleton dropped the spike's `<Resources>` | **Fixed.** The Content item links each image to `Images\…` ([The switch](#the-switch), [Logos](#logos-and-images)), and the skeleton has `<Resources><Resource Language="x-generate" /></Resources>` again |
+| 4 | The CI check requires `Marquee.pri`, but a packaged build may write `resources.pri` | **The check accepts `Marquee.pri` or `resources.pri`**, whichever the first local build produces. The builder confirms which on that build and pins it ([CI](#ci-the-msix-job), step 4) |
+| 5 | The unchanged-build proof must cover the new files' presence, and SHA-256 across commits fails on the commit stamp | **Redefined** ([The default build is unchanged](#the-default-build-is-unchanged)). It runs with the PNGs and the manifest present. It compares the file list (names and sizes, minus the version-stamped binaries) and, for `Marquee.dll` and `Marquee.Core.dll`, the type definitions and the non-version assembly attributes, read with `System.Reflection.Metadata`. It can't catch a same-size change in a non-stamped file, an IL-only change, or anything inside the version resource; why those don't matter here is stated |
+| 6 | Overriding `TargetPlatformMinVersion` under the switch would likely change `Marquee.dll` | **Not overridden if it changes `Marquee.dll`.** Turn off the tooling's manifest-version replacement, or set the manifest's `MinVersion` directly. The override is a recorded last resort. The builder verifies it on the first build ([Identity and basics](#identity-and-basics)) |
+| 7 | The spike proved a sideload package, never a `StoreUpload` `.msixupload` | **Task 1 of the M11 plan** is a local `StoreUpload` build, before anything else depends on it. It also answers 4, 5 and 6 ([The switch](#the-switch)) |
+
+The builder check's verdicts on the self-contained runtime, the Store rules, the hand-off and the `AppPaths` tests need no change.
+One detail is adopted: the test "no path lies under `%LOCALAPPDATA%\Marquee`" compares whole path segments, not a string prefix.
