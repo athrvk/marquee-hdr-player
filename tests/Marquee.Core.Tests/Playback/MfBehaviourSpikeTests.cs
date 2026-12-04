@@ -198,9 +198,9 @@ public class MfBehaviourSpikeTests(ITestOutputHelper output)
     }
 
     /// <summary>
-    /// X spans the position, Z (the sentinel) comes after X's own end. X enters, [paused: the player pauses], X is removed
-    /// [paused: and the player plays on], then Z exits: the content bound for everything X could still do. Returns the
-    /// rig's view of what X did after the removal.
+    /// X spans the position and lasts 20 s, so it can't exit on its own whatever the machine's speed. X enters, [paused: the
+    /// player pauses], X is removed [paused: and the player plays on], then the sentinel Z exits: the content bound for
+    /// everything X could still do. Returns the rig's view of what X did after the removal.
     /// </summary>
     private async Task<(bool ExitedAfterRemoval, bool EnteredAfterRemoval)> RemoveActiveCueAsync(bool paused)
     {
@@ -208,13 +208,12 @@ public class MfBehaviourSpikeTests(ITestOutputHelper output)
         try
         {
             var p = await OpenFrozenAsync(rig);
-            rig.AddCue("X", p - 0.5, 2.0);
-            rig.AddCue("Z", p + 1.6, 0.3); // after X's own end (p + 1.5)
+            rig.AddCue("X", p - 0.5, 20.0);
+            rig.AddCue("Z", p + 1.6, 0.3);
             rig.Play();
             await rig.UntilAsync(() => rig.Entered("X") || rig.Ended, "cue X entering");
             Assert.True(rig.Entered("X"), $"a cue spanning the position never entered: {rig}");
             if (paused) await rig.PauseAsync();
-            Assert.False(rig.Exited("X"), $"X ended on its own before it was removed (the machine was too slow to remove it in time): {rig}");
 
             int mark = rig.Mark("remove X");
             rig.RemoveCue("X");
@@ -235,19 +234,18 @@ public class MfBehaviourSpikeTests(ITestOutputHelper output)
         try
         {
             var p = await OpenFrozenAsync(rig);
-            rig.AddCue("X", p - 0.5, 2.0);
+            rig.AddCue("X", p - 0.5, 20.0);
             rig.AddCue("Z", p + 1.6, 0.3);
             rig.Play();
             await rig.UntilAsync(() => rig.Entered("X") || rig.Ended, "cue X entering");
             Assert.True(rig.Entered("X"), $"a cue spanning the position never entered: {rig}");
             if (paused) await rig.PauseAsync();
-            Assert.False(rig.Exited("X"), $"X ended on its own before it was removed (the machine was too slow to remove it in time): {rig}");
 
             int mark = rig.Mark("remove X, add X2");
             rig.RemoveCue("X");
-            rig.AddCue("X2", p - 0.5, 2.0); // the same window
+            rig.AddCue("X2", p - 0.5, 20.0); // the same window
             if (paused) rig.Play();
-            // Paused or playing, X2 enters by its end at the latest: Z (after it) exits later.
+            // Paused or playing, X2 enters once the player plays: Z (p + 1.6) exits later.
             await rig.UntilAsync(() => rig.Exited("Z") || rig.Ended, "the sentinel cue Z exiting");
             Assert.True(rig.Exited("Z"), $"the sentinel cue never exited: {rig}");
             Assert.True(rig.EnteredAfter(mark, "X2"), $"a cue re-added over the position never entered: {rig}");
@@ -257,26 +255,37 @@ public class MfBehaviourSpikeTests(ITestOutputHelper output)
         finally { output.WriteLine(rig.ToString()); }
     }
 
+    /// <summary>
+    /// Observed: removing the active cue raises its CueExited (right after the removal, on an MTA thread), and it never
+    /// enters again. The retimer may therefore remove the old cues and rely on that exit (CueRetimer.RemoveOld = true).
+    /// </summary>
     [FfmpegFact]
-    public async Task Removing_an_active_cue_while_playing_OBSERVE()
+    public async Task Removing_an_active_cue_while_playing_raises_its_exit()
     {
         var (exited, entered) = await RemoveActiveCueAsync(paused: false);
-        output.WriteLine($"OBSERVED playing: exit after removal={exited}, re-entered={entered}");
+        Assert.True(exited, "removing the active cue raised no CueExited before the sentinel exited");
+        Assert.False(entered, "the removed cue entered again");
     }
 
+    /// <summary>The same with the player paused when the cue is removed, and playing on afterwards.</summary>
     [FfmpegFact]
-    public async Task Removing_an_active_cue_while_paused_OBSERVE()
+    public async Task Removing_an_active_cue_while_paused_raises_its_exit()
     {
         var (exited, entered) = await RemoveActiveCueAsync(paused: true);
-        output.WriteLine($"OBSERVED paused: exit after removal={exited}, re-entered={entered}");
+        Assert.True(exited, "removing the active cue raised no CueExited before the sentinel exited");
+        Assert.False(entered, "the removed cue entered again");
     }
 
     /// <summary>
-    /// A cue removed before it enters: while paused at p, Y spans p and is removed before Play. A later cue Z (p + 1.0) exits
-    /// first; Y never entered.
+    /// A cue removed before it enters: while paused at p, Y spans p and is removed before Play. Observed: Media Foundation
+    /// does NOT reliably forget it. Added over the position, Y's entry is already queued, so it usually still enters at
+    /// Play (9 runs in 10; once it never entered) and then exits at once, before a later cue Z (p + 1.0) exits. The
+    /// app's epochs (a handler ignores a cue of an old epoch) must cover that entry. This pins only what holds either way:
+    /// if Y entered, it also exited. That bound assumes Media Foundation exits a removed cue at once, as observed in the
+    /// active-cue tests. Only the paused form exists: a cue can only be placed relative to a frozen position while paused.
     /// </summary>
     [FfmpegFact]
-    public async Task A_cue_removed_before_it_enters_never_enters()
+    public async Task A_cue_removed_before_it_enters_may_still_enter_and_then_exits()
     {
         using var rig = await Rig.CreateAsync(withCueTrack: true);
         try
