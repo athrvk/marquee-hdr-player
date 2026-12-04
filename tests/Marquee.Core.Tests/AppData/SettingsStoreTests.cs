@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Marquee.Core.AppData;
 
 namespace Marquee.Core.Tests.AppData;
@@ -159,5 +160,121 @@ public class SettingsStoreTests : IDisposable
         var store = new SettingsStore(PathOf);
         Assert.Equal(TimeSpan.Zero, store.LoadAudioOffset());
         Assert.False(store.SaveAudioOffset(Ms(50)));
+    }
+
+    [Fact]
+    public void Update_check_is_on_when_missing()
+    {
+        Assert.True(new SettingsStore(PathOf).LoadUpdateCheck());
+        Assert.False(File.Exists(PathOf));
+    }
+
+    [Fact]
+    public void Update_check_is_on_when_the_key_is_missing()
+    {
+        File.WriteAllText(PathOf, "{\"audioOffsetMs\":-150}");
+        Assert.True(new SettingsStore(PathOf).LoadUpdateCheck());
+    }
+
+    [Fact]
+    public void Update_check_round_trips_false_then_true()
+    {
+        var store = new SettingsStore(PathOf);
+        Assert.True(store.SaveUpdateCheck(false));
+        Assert.False(store.LoadUpdateCheck());
+        Assert.False(new SettingsStore(PathOf).LoadUpdateCheck());
+        Assert.True(store.SaveUpdateCheck(true));
+        Assert.True(store.LoadUpdateCheck());
+        Assert.Equal(SettingsStore.UpdateCheckKey, "updateCheck");
+    }
+
+    [Fact]
+    public void Update_check_reads_null_for_a_corrupt_file_and_a_save_refuses_and_never_overwrites()
+    {
+        File.WriteAllText(PathOf, "{not json");
+        var before = File.ReadAllBytes(PathOf);
+        var log = new List<string>();
+        var store = new SettingsStore(PathOf, log.Add);
+
+        Assert.Null(store.LoadUpdateCheck());
+        Assert.False(store.SaveUpdateCheck(false));
+        Assert.Contains("settings: not saved, the file could not be read", log);
+        Assert.Equal(before, File.ReadAllBytes(PathOf));
+    }
+
+    [Fact]
+    public void Update_check_reads_null_for_a_locked_file()
+    {
+        File.WriteAllText(PathOf, "{\"updateCheck\":true}");
+        using var held = new FileStream(PathOf, FileMode.Open, FileAccess.Read, FileShare.None);
+        Assert.Null(new SettingsStore(PathOf).LoadUpdateCheck());
+    }
+
+    [Theory]
+    [InlineData("\"no\"")]
+    [InlineData("\"false\"")]
+    [InlineData("0")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    public void Update_check_reads_off_for_a_non_boolean_value(string json)
+    {
+        File.WriteAllText(PathOf, "{\"updateCheck\":" + json + "}");
+        Assert.False(new SettingsStore(PathOf).LoadUpdateCheck());
+    }
+
+    [Fact]
+    public void Update_check_reads_a_json_true_as_on()
+    {
+        File.WriteAllText(PathOf, "{\"updateCheck\":true}");
+        Assert.True(new SettingsStore(PathOf).LoadUpdateCheck());
+    }
+
+    [Fact]
+    public void Saving_the_update_check_keeps_unknown_keys()
+    {
+        File.WriteAllText(PathOf, "{\"oledCare\":true,\"audioOffsetMs\":-150}");
+        Assert.True(new SettingsStore(PathOf).SaveUpdateCheck(false));
+
+        var json = JsonNode.Parse(File.ReadAllText(PathOf))!.AsObject();
+        Assert.True(json["oledCare"]!.GetValue<bool>());
+        Assert.Equal(-150, json["audioOffsetMs"]!.GetValue<long>());
+        Assert.False(json["updateCheck"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void Saving_the_audio_offset_keeps_the_update_check()
+    {
+        var store = new SettingsStore(PathOf);
+        Assert.True(store.SaveUpdateCheck(false));
+        Assert.True(store.SaveAudioOffset(Ms(-100)));
+        Assert.False(store.LoadUpdateCheck());
+        Assert.Equal(Ms(-100), store.LoadAudioOffset());
+    }
+
+    [Fact]
+    public void A_hand_edit_between_load_and_save_survives_the_next_save()
+    {
+        var s = new SettingsStore(PathOf);
+        Assert.True(s.SaveAudioOffset(Ms(-50)));
+        File.WriteAllText(PathOf, "{\"audioOffsetMs\":-50,\"updateCheck\":false,\"oledCare\":true}");
+
+        Assert.True(s.SaveAudioOffset(Ms(-100)));
+        var json = JsonNode.Parse(File.ReadAllText(PathOf))!.AsObject();
+        Assert.False(json["updateCheck"]!.GetValue<bool>());
+        Assert.True(json["oledCare"]!.GetValue<bool>());
+        Assert.Equal(-100, json["audioOffsetMs"]!.GetValue<long>());
+    }
+
+    [Fact]
+    public void A_save_after_the_file_was_corrupted_with_no_load_between_refuses()
+    {
+        var s = new SettingsStore(PathOf);
+        Assert.True(s.SaveAudioOffset(Ms(-50)));
+        File.WriteAllText(PathOf, "{ broken");
+        var before = File.ReadAllBytes(PathOf);
+
+        Assert.False(s.SaveAudioOffset(Ms(-100)));
+        Assert.False(s.SaveUpdateCheck(false));
+        Assert.Equal(before, File.ReadAllBytes(PathOf));
     }
 }

@@ -43,7 +43,7 @@ static class Program
     {
         WinRT.ComWrappersSupport.InitializeComWrappers();
 
-        var paths = AppPaths.ForCurrentUser();
+        var paths = AppPaths.ForCurrentUser(Dev);
         LaunchArgs? launch = null;
         string? error = null;
         try
