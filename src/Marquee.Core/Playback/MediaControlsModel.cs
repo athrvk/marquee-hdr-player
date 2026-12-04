@@ -18,6 +18,10 @@ public static class MediaControlsModel
     /// <summary>The flyout's title when nothing is identified.</summary>
     public const string DefaultTitle = "Marquee";
 
+    /// <summary>The same from the screen's state: Paused is the paused card (the intent-aware flag).</summary>
+    public static MediaControlsState From(bool hasItem, ScreenState state, bool nextAvailable) =>
+        From(hasItem, state.Card, paused: state.Card == Card.Paused, nextAvailable);
+
     /// <param name="paused">The screen's intent-aware Paused flag (a Play pending counts as playing).</param>
     public static MediaControlsState From(bool hasItem, Card card, bool paused, bool nextAvailable)
     {

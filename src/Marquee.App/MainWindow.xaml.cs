@@ -61,6 +61,10 @@ public sealed partial class MainWindow : Window
     // The screen (M4): one model, rendered by the view on the UI thread. Errors reach the screen only through it.
     readonly ScreenModel _screen = new(TimeProvider.System);
     readonly ScreenView _view;
+    // Keeps the display awake while playing (UI thread only: the execution state is per thread).
+    readonly DisplayAwake _awake = new(new AwakeRequest(), AppLog.Info);
+    int _awakeRefreshQueued;
+    ScreenSaverGuard? _saverGuard;
     readonly VolumeKeys _volume;
     PlaybackEnvironment? _env;
     readonly SubtitleOverlay _subtitleOverlay;
@@ -272,6 +276,9 @@ public sealed partial class MainWindow : Window
             _screen.Changed += QueueMediaRefresh;
             _view.TimelineTick += UpdateMediaTimeline;
         }
+        _screen.Changed += QueueAwakeRefresh;
+        _view.TimelineTick += RefreshAwake; // a safety net: a missed minimise or restore heals within a tick (transitions only)
+        _saverGuard = new ScreenSaverGuard(_hwnd, _awake.ShouldBlockScreenSaver);
         Closed += OnClosed;
         AppWindow.Changed += OnAppWindowChanged;
         ToggleFullscreen();
@@ -283,6 +290,7 @@ public sealed partial class MainWindow : Window
         // The launch's item is published at once (Playing: the app's own start is a Play), not on the first screen change,
         // which a normal start may never make (the card stays None through the opening and Playing).
         if (_launch?.Source is not null) RefreshMediaControls();
+        RefreshAwake();
 #if DEBUG
         DevStatsAtLaunch(launch);
         DevPicturesAtLaunch(launch);
@@ -459,6 +467,7 @@ public sealed partial class MainWindow : Window
             _view.Refresh();
             if (_stats.IsShown) RenderStats();
             RefreshMediaControls(); // the old item's title and Next go
+            RefreshAwake();
 
             // 4. The old pipeline is disposed on a worker (disposing waits briefly for the pump thread).
             if (old is not null)
@@ -1054,6 +1063,22 @@ public sealed partial class MainWindow : Window
         if (!_ui.TryEnqueue(RefreshMediaControls)) Interlocked.Exchange(ref _mediaRefreshQueued, 0);
     }
 
+    /// <summary>A screen change (any thread, often): one display-awake evaluation queued to the UI thread.</summary>
+    void QueueAwakeRefresh()
+    {
+        if (_closed || Interlocked.Exchange(ref _awakeRefreshQueued, 1) == 1) return;
+        if (!_ui.TryEnqueue(RefreshAwake)) Interlocked.Exchange(ref _awakeRefreshQueued, 0);
+    }
+
+    /// <summary>The display request follows the play state and the window (UI thread): see <see cref="DisplayAwake"/>.</summary>
+    void RefreshAwake()
+    {
+        Interlocked.Exchange(ref _awakeRefreshQueued, 0);
+        if (_closed) return;
+        var status = MediaControlsModel.From(hasItem: _launch?.Source is not null, _screen.State, nextAvailable: false).Status;
+        _awake.Evaluate(status, IsIconic(_hwnd));
+    }
+
     /// <summary>
     /// The media controls follow the screen (UI thread): the status and buttons from the intent-aware card
     /// (<see cref="MediaControlsModel.From"/>; Next while the Finished card offers Play next), the title (the cards'
@@ -1064,8 +1089,7 @@ public sealed partial class MainWindow : Window
         Interlocked.Exchange(ref _mediaRefreshQueued, 0);
         if (_closed || _media is null) return;
         var state = _screen.State;
-        _media.Update(MediaControlsModel.From(
-            hasItem: _launch?.Source is not null, state.Card, paused: state.Card == Card.Paused, nextAvailable: _next is not null));
+        _media.Update(MediaControlsModel.From(hasItem: _launch?.Source is not null, state, nextAvailable: _next is not null));
         var display = MediaControlsModel.Display(_title);
         _media.SetTitle(display.Title, display.Subtitle);
         UpdateMediaTimeline(); // a pause freezes the position: the flyout gets where it stopped
@@ -3133,6 +3157,7 @@ public sealed partial class MainWindow : Window
     void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs e)
     {
         // F, Esc, a double-click or the bar's button: the bar's full-screen button shows what a click would do.
+        if (!_closed) RefreshAwake(); // a minimise or restore changes the size or position
         if (!_closed && e.DidPresenterChange) _view.SetFullscreen(sender.Presenter.Kind == AppWindowPresenterKind.FullScreen);
         // Another monitor (resolution or scale): the one case where the video surface is resized. A no-op on the same one.
         if (!_closed && (e.DidPositionChange || e.DidSizeChange)) SizeVideoToMonitor();
@@ -3327,6 +3352,14 @@ public sealed partial class MainWindow : Window
         // Restore first, so a teardown that hangs or throws can't leave HDR on. Runs even when playback never started;
         // Dispose also blocks any later switch. Each step is guarded so one failure can't skip the rest.
         Teardown("hdr session dispose", _hdr.Dispose);
+        // On the UI thread, the request's own; the screen's later changes no longer reach it.
+        Teardown("display awake release", () =>
+        {
+            _screen.Changed -= QueueAwakeRefresh;
+            _view.TimelineTick -= RefreshAwake;
+            _saverGuard?.Dispose();
+            _awake.Close();
+        });
         // The final resume save (on the UI thread, the one store write that is), then no more timer saves; before the player
         // goes. Nothing is saved if playback never started, or while a resumed open's start seek hadn't landed.
         Teardown("resume save", () =>
