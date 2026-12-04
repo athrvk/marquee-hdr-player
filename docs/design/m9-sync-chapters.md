@@ -626,6 +626,7 @@ Each step takes the path the input takes, and the parser stays inert in Release 
 | `audio-offset <±ms>` (e.g. `audio-offset -150`, `+0`) | Sets the wanted value through the same setter (clamped, rounded to 50) | As above |
 | `subtitle-offset earlier` / `later` / `reset` / `<±ms>` | G / H / Shift+G, or set, on the shown track (clamped per ruling 17) | The re-time of the shown track is done (or at once with subtitles off) |
 | `chapter next` / `prev` / `<n>` | PgDn / PgUp, or the menu pick of chapter n (1-based) | The seek landed (`dev script: <n> landed, position <s>`), or at once when it was a no-op (logged) |
+| `… nowait` after `seek`, `skip`, `audio-offset` or `subtitle-offset` (pre-flight F2) | The same step | At once, once issued or staged; the next step starts in the same tick. So a burst (`audio-offset earlier nowait` ×3, then `audio-offset earlier`) and a change during a skip in flight (`skip +10 nowait`, then `audio-offset +200`) can be scripted |
 
 - The parser accepts a sign on these arguments only. Times keep their no-sign rule (`DevScript.cs:40-41`).
 - **`state`** gains, at the end of its fixed form:
@@ -645,6 +646,8 @@ Each step takes the path the input takes, and the parser stays inert in Release 
 
 ```
 # chapters-sync.mkv: chapters at 0, 4, 8, 12 s; a cue "Line two" from 5.0 to 7.0 s
+# subtitles start off on this clip (pre-flight F8), so its embedded track (stream 2) is picked first
+subtitle 2
 at 1 chapter next
 state
 chapter next
@@ -1137,3 +1140,37 @@ stats' chapter input; `BottomBar` draws the ticks and the title line; `ScreenVie
     the reasons and their order, the hint, LastChapter, the clamp, F4's busy input and the paused card.
   - PgUp/PgDn with the track panel open log `chapter: keys ignored (the panel is open)`, once per item. The hover title sits 2 px
     above the time.
+
+### Task 9: the driver steps, the scripted checks and the docs
+
+`Core/Dev/DevScript.cs` parses `audio-offset`, `subtitle-offset` and `chapter` (`DevStepKind.AudioOffset`, `SubtitleOffset`,
+`Chapter`; `DevMove`; `DevStep.Move` and `Value`), and `MainWindow.DevScript.cs` drives them through the keys' and the menu's
+handlers. Tests: `DevScriptTests`.
+
+- **`nowait` (pre-flight F2).** E's completion rules (a skip waits for its landing, an offset for its resync) made "one resync per
+  burst" and "a change during a skip in flight" impossible to script. A trailing `nowait` on `seek`, `skip`, `audio-offset` and
+  `subtitle-offset` completes the step once issued or staged (`DevStep.NoWait`, the record's last field), and the step after it
+  starts **in the same tick**: a local seek lands in about 25 ms, well within the 250 ms tick, so without that the next step
+  never meets the seek in flight. Anywhere else `nowait` is an unexpected argument. E's table has the row.
+- **`subtitle 2` in the example (F8).** The clip's audio has no language tag, so `TrackRanking.PickSubtitle` shows forced tracks
+  only and the English SRT starts off. The example (E) picks the embedded track first.
+- **Completion.** `audio-offset` waits while `AudioSyncNow()` is Settling or Applying, then logs `in effect`, `held (paused)`, or
+  `not applied (<why>)` (Pending and NotApplicable). `subtitle-offset` waits on `SubtitleSyncBusy` (Task 7), not on "the settle
+  not running and no re-time in flight": that reads done in the gap after the settle fires and before its UI step starts the
+  re-time. Both have a 30 s hang limit for the driver only (logged, and the script goes on). `chapter` completes at once for the
+  NoOp, LastChapter and Ignored decisions (`chapter: no seek (within 0.5 s|last chapter|<why>)`) and waits for a Seeked jump's
+  landing as `seek` does.
+- **`JumpChapter` returns its `ChapterJumpDecision`** (it returned the result only), so the driver can log why a jump was
+  ignored. The key and menu callers ignore it. Its two early exits get their own reasons (`no item`, `the position can't be read`).
+- **`state`'s offsets are always signed** (`+0` for zero), by a driver-local formatter; `SyncText.SignedMs` keeps its unsigned `0`
+  for the `sync:` lines.
+- **The scripted checks** (Debug, SDR clips under `%TEMP%`, `dev-run.ps1`, one launch at a time) passed: the E example on
+  `chapters-sync.mkv` (`chapter=2/4`, `3/4`, then `2/4` for `chapter prev`; `text="Line two"` at 5.5 s, `none` after
+  `subtitle-offset +2000`, `"Line two"` at 7.5 s; one resync for −150 ms, served − stream = −0.150 s; `Sync=audio −150 ms ·
+  subtitles +2.0 s`); one resync for a burst of four; held while paused and `audio resync on Play`; per-track offsets with no
+  re-time on a switch and the −1000 ms clamp; `chapter prev` at 0, `chapter 3`, `last chapter`; `chapter 40` on the 40-chapter file;
+  the MP4's chapter jump with one subtitle row. **A change during a skip in flight** on a local file is bound by the skip itself
+  (`not needed (bound by seek)`, no resync): the change reaches the source before Media Foundation's Starting. The other branch
+  (one resync after the skip's landing) is covered by Core tests only (`open-items.md`).
+- **The cue lead** on synthetic SDR clips with an embedded SRT: 1.2 s and 1.0 s on TrueHD (PCM), 5.2 s and 7.0 s on E-AC-3
+  (compressed). The recon's estimate holds; M8's "half a minute" is corrected in the M8 design and in architecture section 13.

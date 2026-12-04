@@ -1,11 +1,13 @@
 #if DEBUG
 using System.Globalization;
 using Marquee.Core;
+using Marquee.Core.Chapters;
 using Marquee.Core.Dev;
 using Marquee.Core.Playback;
 using Marquee.Core.Screen;
 using Marquee.Core.Stats;
 using Marquee.Core.Subtitles;
+using Marquee.Core.Sync;
 using Marquee.Core.Tracks;
 using Microsoft.UI.Windowing;
 using AudioTrack = Marquee.Core.Tracks.AudioTrack;
@@ -18,14 +20,18 @@ namespace Marquee.App;
 /// check playback on a real file without the owner's mouse or keyboard. Each step takes the path a person's input takes:
 /// seeks the bar's scrub (<see cref="ScrubTo"/>), skips the ← / → press (<see cref="SkipPress"/>), play and pause the play
 /// intent (as Windows' media keys), track picks the panel's pick (<see cref="OnPanelPicked"/>), the bar
-/// <see cref="ScreenModel.SetPointerOverBar"/>, the window <c>AppWindow</c>, full screen the toggle Esc uses. Nothing is sent
-/// as input.
+/// <see cref="ScreenModel.SetPointerOverBar"/>, the window <c>AppWindow</c>, full screen the toggle Esc uses, the sync offsets
+/// the J / K and G / H presses (<see cref="AudioSyncPress"/>, <see cref="SubtitleSyncPress"/>, or their setters), chapters
+/// PgUp / PgDn and the menu's pick (<see cref="JumpChapter"/>). Nothing is sent as input.
 /// <para>
 /// It is driven by the bar's 250 ms times tick (<see cref="ScreenView.DevTick"/>) and reads the bar's position (a pending
 /// seek's target), so <c>at</c> steps are deterministic with respect to the position. One step starts per tick at most, so
-/// what a step changed on screen (the bar, a resize) is drawn before the next one reads it. Only <c>wait</c>, the <c>at</c> limit and the
-/// <c>snap</c> timeout use real time. Every step logs <c>dev script: &lt;n&gt; &lt;step text&gt;</c> as it starts, and an
-/// asynchronous one (seek, skip, snap, wait) logs its completion. It stops if the item changes.
+/// what a step changed on screen (the bar, a resize) is drawn before the next one reads it. The one exception is a step
+/// after a <c>nowait</c> one, which starts in the same tick: a seek on a local file lands well within a tick, and only then
+/// does the next step meet it in flight (a change during a skip in flight). Only <c>wait</c>, the <c>at</c> limit and the
+/// <c>snap</c> timeout use real time (and the offsets' hang limit). Every step logs <c>dev script: &lt;n&gt; &lt;step text&gt;</c>
+/// as it starts, and an asynchronous one (seek, skip, a chapter seek, the offsets, snap, wait) logs its completion; with
+/// <c>nowait</c> (pre-flight F2) a seek, a skip or an offset completes once issued or staged. It stops if the item changes.
 /// </para>
 /// </summary>
 public sealed partial class MainWindow
@@ -35,6 +41,12 @@ public sealed partial class MainWindow
 
     /// <summary>How long an <c>at</c> step waits, in real time while playing, before the script stops.</summary>
     static readonly TimeSpan DevAtLimit = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// How long an offset step waits for its resync or re-time, in real time, before it is logged as not done and the script
+    /// moves on (a hang guard for the driver only: nothing here measures time).
+    /// </summary>
+    static readonly TimeSpan DevOffsetLimit = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// <c>MARQUEE_DEV_SCRIPT</c> is set (read once). Such a run never touches the owner's app data: no resume tracker (as in a
@@ -160,6 +172,9 @@ public sealed partial class MainWindow
         run.Started = false;
         run.Phase = 0;
         run.AtWaitedMs = run.AtLastTick = 0;
+        // After a nowait step the next one starts in this same tick (still on the UI thread, before anything it issued
+        // could land or settle).
+        if (step.NoWait && !run.Done) DevScriptAdvance(run);
     }
 
     /// <summary>
@@ -188,11 +203,17 @@ public sealed partial class MainWindow
             case DevStepKind.Seek:
                 run.LandingsBefore = Volatile.Read(ref _seeksLanded);
                 ScrubTo(step.Time, "scrub (dev script)");
-                return DevSeekIgnored(run);
+                return step.NoWait ? DevSeekIssued(run) : DevSeekIgnored(run);
             case DevStepKind.Skip:
                 run.LandingsBefore = Volatile.Read(ref _seeksLanded);
                 SkipPress(step.Forward ? SkipCoalescer.ForwardStep : -SkipCoalescer.BackStep);
-                return DevSeekIgnored(run);
+                return step.NoWait ? DevSeekIssued(run) : DevSeekIgnored(run);
+            case DevStepKind.AudioOffset:
+                return DevAudioOffsetBegin(run, step);
+            case DevStepKind.SubtitleOffset:
+                return DevSubtitleOffsetBegin(run, step);
+            case DevStepKind.Chapter:
+                return DevChapterBegin(run, step);
             case DevStepKind.Play or DevStepKind.Pause:
                 DevPlayIntent(step.Kind == DevStepKind.Play);
                 return true;
@@ -255,7 +276,11 @@ public sealed partial class MainWindow
     {
         switch (step.Kind)
         {
-            case DevStepKind.Seek or DevStepKind.Skip:
+            case DevStepKind.AudioOffset:
+                return DevAudioOffsetDone(run);
+            case DevStepKind.SubtitleOffset:
+                return DevSubtitleOffsetDone(run);
+            case DevStepKind.Seek or DevStepKind.Skip or DevStepKind.Chapter:
                 // OnSeekLanded counts the landing before the coalescer lets go of the seek: idle with no landing is a release.
                 if (_skips.InFlight is not null || _skips.Queued is not null) return false;
                 bool landed = Volatile.Read(ref _seeksLanded) != run.LandingsBefore;
@@ -290,6 +315,159 @@ public sealed partial class MainWindow
     {
         if (_skips.InFlight is not null || _skips.Queued is not null || Volatile.Read(ref _seeksLanded) != run.LandingsBefore) return false;
         AppLog.Info($"dev script: {run.Number} started no seek");
+        return true;
+    }
+
+    /// <summary>
+    /// A <c>nowait</c> seek or skip (F2): complete once issued, with what the coalescer holds now (the seek in flight and the
+    /// queued one), so a step that follows at once is known to have met them.
+    /// </summary>
+    bool DevSeekIssued(DevScriptRun run)
+    {
+        string Time(TimeSpan? t) => t is { } v ? v.TotalSeconds.ToString("0.000", CultureInfo.InvariantCulture) : "none";
+        AppLog.Info($"dev script: {run.Number} issued (nowait): in flight {Time(_skips.InFlight)}, queued {Time(_skips.Queued)}");
+        return true;
+    }
+
+    // ---- The sync offsets and chapters (design M9, E) ----
+
+    static SyncMove DevSyncMove(DevMove move) => move switch
+    {
+        DevMove.Earlier => SyncMove.Earlier,
+        DevMove.Later => SyncMove.Later,
+        _ => SyncMove.Reset,
+    };
+
+    /// <summary>An offset in whole milliseconds, always signed (<c>+0</c> for zero): the <c>state</c> line's form.</summary>
+    static string DevSigned(TimeSpan v) => SyncText.SignedMs(v) is var ms && ms == "0" ? "+0" : ms;
+
+    /// <summary>
+    /// <c>audio-offset</c>: one J / K / Shift+J press, or the set value through the same setter (<c>script</c>). With
+    /// <c>nowait</c> it completes once staged on the source (with the seek in flight, if any); else it waits for
+    /// <see cref="AudioSyncNow"/> to leave Settling and Applying.
+    /// </summary>
+    bool DevAudioOffsetBegin(DevScriptRun run, DevStep step)
+    {
+        var inFlight = _skips.InFlight;
+        if (step.Move == DevMove.Set) AudioSyncSet(TimeSpan.FromMilliseconds(step.Value), "script");
+        else AudioSyncPress(DevSyncMove(step.Move), "script");
+        if (step.NoWait)
+        {
+            string during = inFlight is { } t ? string.Create(CultureInfo.InvariantCulture, $", a seek to {t.TotalSeconds:0.000} in flight") : "";
+            AppLog.Info($"dev script: {run.Number} audio offset {DevSigned(_audioWanted)} ms staged (nowait{during})");
+            return true;
+        }
+        run.Deadline = Environment.TickCount64 + (long)DevOffsetLimit.TotalMilliseconds;
+        return DevAudioOffsetDone(run);
+    }
+
+    /// <summary>The audio offset step's completion: in effect, held while paused, or not applied (and why).</summary>
+    bool DevAudioOffsetDone(DevScriptRun run)
+    {
+        var phase = AudioSyncNow();
+        var p = _pipeline;
+        string wanted = DevSigned(_audioWanted);
+        switch (phase)
+        {
+            case AudioSyncPhase.Settling or AudioSyncPhase.Applying:
+                if (Environment.TickCount64 < run.Deadline) return false;
+                AppLog.Warn(string.Create(CultureInfo.InvariantCulture,
+                    $"dev script: {run.Number} audio offset {wanted} ms not in effect after {DevOffsetLimit.TotalSeconds:0} s ({phase}); the script goes on"));
+                return true;
+            case AudioSyncPhase.Settled:
+                AppLog.Info($"dev script: {run.Number} audio offset {DevSigned(p?.Source.AudioOffsetInEffect ?? TimeSpan.Zero)} ms in effect");
+                return true;
+            case AudioSyncPhase.Held:
+                AppLog.Info($"dev script: {run.Number} audio offset {wanted} ms held (paused)");
+                return true;
+            case AudioSyncPhase.Pending:
+                AppLog.Info($"dev script: {run.Number} audio offset {wanted} ms not applied (no resync target; the next seek applies it)");
+                return true;
+            default:
+                AppLog.Info($"dev script: {run.Number} audio offset {wanted} ms not applied ({DevAudioNotApplicableWhy(p)})");
+                return true;
+        }
+    }
+
+    /// <summary>Why <see cref="AudioSyncNow"/> is NotApplicable, in its own order.</summary>
+    string DevAudioNotApplicableWhy(MediaPipeline? p) =>
+        _closed || p is null ? "no item"
+        : p.Source.Video is null ? "no video"
+        : !p.Source.CanSyncAudio ? "no audio"
+        : !p.Source.Mss.CanSeek ? "the source can't seek"
+        : _screen.State.Card == Card.Finished ? "the Finished card"
+        : "not applicable";
+
+    /// <summary>
+    /// <c>subtitle-offset</c>: one G / H / Shift+G press on the shown track, or the set value (clamped per track). With
+    /// subtitles off it completes at once (the press shows "No subtitles"); with <c>nowait</c> once staged; else when the
+    /// shown track's re-time is done (<see cref="SubtitleSyncBusy"/> false: no change waiting for its settle step, the F6
+    /// gap included, and no re-time running).
+    /// </summary>
+    bool DevSubtitleOffsetBegin(DevScriptRun run, DevStep step)
+    {
+        var p = _pipeline;
+        var shown = p?.Selection.Subtitle;
+        if (step.Move == DevMove.Set) SubtitleSyncSet(TimeSpan.FromMilliseconds(step.Value), "script");
+        else SubtitleSyncPress(DevSyncMove(step.Move), "script");
+        if (p is null || shown is null)
+        {
+            AppLog.Info($"dev script: {run.Number} subtitle offset not applied (no subtitles)");
+            return true;
+        }
+        if (p.OffsetKeyOf(shown) is null)
+        {
+            AppLog.Info($"dev script: {run.Number} subtitle offset not applied (the track has no offset key)");
+            return true;
+        }
+        if (step.NoWait)
+        {
+            AppLog.Info($"dev script: {run.Number} subtitle offset {DevSigned(ShownSubtitleOffset(p))} ms staged (nowait)");
+            return true;
+        }
+        run.Deadline = Environment.TickCount64 + (long)DevOffsetLimit.TotalMilliseconds;
+        return DevSubtitleOffsetDone(run);
+    }
+
+    /// <summary>The subtitle offset step's completion: the shown track's re-time is done.</summary>
+    bool DevSubtitleOffsetDone(DevScriptRun run)
+    {
+        var p = _pipeline;
+        string wanted = p is null ? "+0" : DevSigned(ShownSubtitleOffset(p));
+        if (SubtitleSyncBusy)
+        {
+            if (Environment.TickCount64 < run.Deadline) return false;
+            AppLog.Warn(string.Create(CultureInfo.InvariantCulture,
+                $"dev script: {run.Number} subtitle offset {wanted} ms not re-timed after {DevOffsetLimit.TotalSeconds:0} s; the script goes on"));
+            return true;
+        }
+        AppLog.Info($"dev script: {run.Number} subtitle offset {wanted} ms re-timed");
+        return true;
+    }
+
+    /// <summary>
+    /// <c>chapter</c>: PgDn / PgUp, or the menu's pick of chapter n (index n − 1), through <see cref="JumpChapter"/>
+    /// (<c>script</c>). A seek completes at its landing, as <c>seek</c>; a no-op, the last chapter or an ignored jump at once,
+    /// logged with why.
+    /// </summary>
+    bool DevChapterBegin(DevScriptRun run, DevStep step)
+    {
+        run.LandingsBefore = Volatile.Read(ref _seeksLanded);
+        var decision = step.Move switch
+        {
+            DevMove.Next => JumpChapter(ChapterMove.Next, null, "script"),
+            DevMove.Prev => JumpChapter(ChapterMove.Previous, null, "script"),
+            _ => JumpChapter(null, step.Value - 1, "script"),
+        };
+        string? why = decision.Result switch
+        {
+            ChapterJumpResult.Seeked => null,
+            ChapterJumpResult.NoOp => "within 0.5 s",
+            ChapterJumpResult.LastChapter => "last chapter",
+            _ => decision.IgnoredWhy ?? "ignored",
+        };
+        if (why is null) return DevSeekIgnored(run);
+        AppLog.Info($"dev script: {run.Number} chapter: no seek ({why})");
         return true;
     }
 
@@ -396,10 +574,18 @@ public sealed partial class MainWindow
         bool fullscreen = AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
         string audio = p?.Selection.Audio?.StreamIndex.ToString(inv) ?? "none";
         string subtitle = p?.Selection.Subtitle?.StreamIndex.ToString(inv) ?? "off";
+        // M9: the window's wanted audio offset, the one the item's audio is served with, the shown subtitle track's offset,
+        // and the current chapter (0 before the first; none without shown chapters).
+        string inEffect = DevSigned(p?.Source.AudioOffsetInEffect ?? TimeSpan.Zero);
+        string subtitleOffset = p is null || p.Selection.Subtitle is null ? "off" : DevSigned(ShownSubtitleOffset(p));
+        string chapter = p is not null && ShownChapters(p) is { } chapters
+            ? string.Create(inv, $"{(CurrentChapter(p, chapters) is { } i ? i + 1 : 0)}/{chapters.Count}")
+            : "none";
         return string.Create(inv,
             $"dev script: state pos={DevPosition()} playing={Bool(playing)} picture={picture} overlay={drawn} text={text} " +
             $"bar={Bool(_view.BarShown)} fullscreen={Bool(fullscreen)} host={hostWidth:0.##}x{hostHeight:0.##} video={video} " +
-            $"audio={audio} subtitle={subtitle} awake={Bool(_awake.Held)}");
+            $"audio={audio} subtitle={subtitle} awake={Bool(_awake.Held)} " +
+            $"audio_offset={DevSigned(_audioWanted)} audio_offset_in_effect={inEffect} subtitle_offset={subtitleOffset} chapter={chapter}");
     }
 
     static string DevRect(PixelRect r) =>

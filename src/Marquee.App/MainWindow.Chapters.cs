@@ -119,8 +119,9 @@ public sealed partial class MainWindow
     /// <item>Seeked: <see cref="UserSeek"/> (which clears any hint), the hint for the exact clamped target the source will
     /// report back, then <see cref="SeekTo"/>.</item>
     /// </list>
+    /// Returns the decision carried out (the driver logs its result and, when ignored, its reason).
     /// </summary>
-    internal ChapterJumpResult JumpChapter(ChapterMove? move, int? index, string tag)
+    internal ChapterJumpDecision JumpChapter(ChapterMove? move, int? index, string tag)
     {
         if (!PlaybackReady || _pipeline is not { } pipeline) return IgnoreChapterKeys("no item");
         var source = pipeline.Source;
@@ -129,7 +130,7 @@ public sealed partial class MainWindow
         catch (Exception ex)
         {
             AppLog.Warn($"chapter: reading the position failed: {ex.Message}");
-            return ChapterJumpResult.Ignored;
+            return new ChapterJumpDecision(ChapterJumpResult.Ignored, IgnoredWhy: "the position can't be read");
         }
         var times = ShownTimes();
         var chapters = source.Chapters;
@@ -144,7 +145,7 @@ public sealed partial class MainWindow
             case ChapterJumpResult.LastChapter:
                 _screen.ShowNotice(Notices.LastChapter);
                 AppLog.Info("chapter: last chapter");
-                return ChapterJumpResult.LastChapter;
+                return decision;
         }
 
         var chapter = chapters.Items[decision.Index];
@@ -156,7 +157,7 @@ public sealed partial class MainWindow
             _chapterHint.Jumped(decision.Index, decision.Start, decision.Clamped, landed: true);
             _screen.ShowNotice(Notices.Chapter(chapter, chapters.Count));
             AppLog.Info(line + " (no seek: within 0.5 s)");
-            return ChapterJumpResult.NoOp;
+            return decision;
         }
         UserSeek(); // ends the Home window and any late jump, and clears the hint: set again just below
         // The exact clamped target the source reports back at the landing (SeekTo clamps with the same duration).
@@ -164,14 +165,14 @@ public sealed partial class MainWindow
         _screen.ShowNotice(Notices.Chapter(chapter, chapters.Count));
         AppLog.Info(line);
         SeekTo(decision.Start, "chapter");
-        return ChapterJumpResult.Seeked;
+        return decision;
     }
 
     /// <summary>A chapter key or pick that does nothing: <c>chapter: keys ignored (&lt;why&gt;)</c>, once per reason per item.</summary>
-    ChapterJumpResult IgnoreChapterKeys(string why)
+    ChapterJumpDecision IgnoreChapterKeys(string why)
     {
         if (_chapterIgnoredLogged.Add(why)) AppLog.Info($"chapter: keys ignored ({why})");
-        return ChapterJumpResult.Ignored;
+        return new ChapterJumpDecision(ChapterJumpResult.Ignored, IgnoredWhy: why);
     }
 
     /// <summary>The menu's Chapters ▸ (the rows and the current one), or null when chapters are hidden (no submenu at all).</summary>

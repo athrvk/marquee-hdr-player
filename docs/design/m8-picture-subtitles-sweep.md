@@ -114,6 +114,11 @@ pump thread                         Media Foundation              UI thread
   when drawn), with a **cap of 64 MB** *(my calls)*. A typical dialogue image is about 150 KB indexed, and the pump reads about half a
   minute ahead, so the cap holds every track's upcoming events even on a remux with 20 picture tracks: within the cap, a switch shows
   the next event at once (anti-goal 3).
+  - **Corrected in M9:** the pump does not read half a minute ahead. Picture packets are decoded on the pump thread as it demuxes
+    them, and the pump stops at its first full queue, so the store holds only the cue lead's worth of upcoming events: the shorter
+    of the video and audio queues plus Media Foundation's 1 s `BufferTime`, measured at about 1 s on TrueHD and 5 to 7 s on E-AC-3
+    at 24 fps (`docs/design/m9-sync-chapters.md`, recon; the `sync: cue lead` line). The cap therefore holds them with a wide
+    margin.
 - It is filled on the pump thread and read on the UI thread, under its own lock. The App tells it the playhead and the presented track
   (a thread-safe setter, updated on each cue enter and on seeks and picks).
 - When it would pass the cap it drops whole events, **ended and farthest behind the playhead first**, then the events farthest ahead on

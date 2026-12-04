@@ -903,9 +903,12 @@ flowchart TD
 ```
 
 - **Filled** on the pump thread, **read** on the UI thread, under the store's own lock. There is one store per opened item.
-- **Indexed.** One byte per pixel plus the event's palette. A typical dialogue image is about 150 KB, and the pump reads about half
-  a minute ahead, so the cap should hold every track's upcoming events even with 20 picture tracks (an estimate from those sizes,
-  not a measurement).
+- **Indexed.** One byte per pixel plus the event's palette. A typical dialogue image is about 150 KB. Picture packets are decoded
+  on the pump thread as it demuxes them, so the store holds only the events the pump has read ahead of playback: the cue lead,
+  which is bounded by the shorter of the video and audio queues plus Media Foundation's 1 s `BufferTime` (about 1 s on TrueHD and
+  about 5 to 7 s on E-AC-3 or AAC at 24 fps, measured in M9 with the `sync: cue lead` line). M8 said "about half a minute ahead";
+  that was wrong (corrected in M9). So the cap holds every track's upcoming events with a wide margin, even with 20 picture tracks
+  (an estimate from those sizes).
 - **The playhead and the presented track** come from the App: the playhead on each picture cue entered and each landed seek, the
   presented track from `CueRouter.PresentedChanged`. "Ended" means the event's end (its duration, else the next start on its
   track, at most 60 s) is at or before the playhead. Dropping an event that is **ahead** of the playhead is logged. Under that
@@ -1017,6 +1020,38 @@ sequenceDiagram
 - **No video, no offset.** Without a video lane there is nothing to sync against: the pump keeps 0 (`audio offset ignored: no video
   lane`, once), and `MarqueeSource.CanSyncAudio` is false, so `SetAudioOffset` returns false.
 
+**The App side** (`MainWindow.Sync.cs`). J / K / Shift+J (and the menu's Audio ▸ sync items, and the driver) change the window's
+wanted value, stage it on the source at once, show the notice and restart the 500 ms `SyncSettle`. The settle's step (on the UI
+thread) saves the value to `settings.json` and arms `AudioResync`, which is checked then, at every landing or release, at an audio
+switch's end and at every Play through the intent:
+
+```mermaid
+flowchart TD
+  C["AudioResync.Check (armed)"] --> A{"video and audio?"}
+  A -- no --> X1["disarm (no video)"]
+  A -- yes --> W{"wanted == in effect?"}
+  W -- yes --> X2["disarm: not needed<br/>(a seek or a switch bound it)"]
+  W -- no --> S{"source can seek?"}
+  S -- no --> X3["disarm: from the next item"]
+  S -- yes --> F{"Finished card?"}
+  F -- yes --> X4["disarm: the next seek applies it"]
+  F -- no --> R{"settle running<br/>(or its UI step queued)?"}
+  R -- yes --> K1["keep armed: the settle's step checks"]
+  R -- no --> B{"a seek, a switch or<br/>a start in flight?"}
+  B -- yes --> K2["keep armed: after the landing"]
+  B -- no --> P{"paused (the play intent)?"}
+  P -- yes --> K3["keep armed: held, issued on Play"]
+  P -- no --> T{"a target 0.5 s away<br/>(back, or ahead under 0.5 s)?"}
+  T -- no --> X5["disarm: the next seek applies it"]
+  T -- yes --> I["SkipCoalescer.Resync(target):<br/>Position = target (not a user seek)"]
+```
+
+- **Phases** (`AudioSyncNow`, for the driver and the stats' Sync row): Settling, Applying (a seek, switch, start or the resync on
+  its way), Held (paused), Settled (wanted is in effect), Pending (nothing will apply it before the next seek) and NotApplicable.
+- **The stored value** is read once per launch, at the first open of any kind; Retry and a replace carry the window's value. A
+  scripted run and a check mode read and write nothing and open at 0.
+- **Flushes.** The close, a replace and a Retry flush the settle, disarm the resync and save a change not yet saved.
+
 ### The shift in the read loop
 
 ```mermaid
@@ -1083,6 +1118,13 @@ flowchart LR
   keyed by (track, picture id), which a re-time keeps.
 - **Stored offsets.** The resume entry keeps a map of track key (`stream:<n>`, `file:<name>`) to ticks, non-zero values only.
   `Save` keeps it, and `Clear` keeps an entry with offsets at position 0, so finishing a film doesn't lose them.
+- **The App side** (`MainWindow.Sync.cs`, `MediaPipeline`). G / H / Shift+G (and the menu's Subtitles ▸ sync items, and the
+  driver) change the shown track's wanted value in the item's `SubtitleOffsetBook`; with subtitles off the notice reads "No
+  subtitles". The same settle as the audio offset re-times every unapplied track of the pipeline (`MediaPipeline.Retime`, on a
+  worker) and saves each change in the resume entry once its run is done, through a save permit that a newer press or a flush
+  makes stale (`SubtitleSyncChanges`). At open the entry's offsets are loaded and re-timed before the player gets the item; a Retry
+  carries the book; a late resume key merges the stored values under the session's changes. `SubtitleSyncBusy` (a change waiting
+  for its settle step, or a re-time running) is what the driver waits on.
 
 ### Chapters
 
@@ -1127,3 +1169,60 @@ stateDiagram-v2
 - **No-op guard.** `ChapterJump.IsNoOp` (a target within 0.5 s of the session position seeks nothing) applies through
   `ChapterJump.MayShortCircuit` only when the skip coalescer is idle and no start is pending (F4); otherwise the jump goes through
   `SeekTo`, which retargets or queues. A no-op jump sets the hint as already landed (F35), since no landing will come.
+- **The App side** (`MainWindow.Chapters.cs`). PgUp / PgDn, the menu's Chapters ▸ (Previous, Next, one row per chapter) and the
+  driver all go through `JumpChapter`, which carries out `ChapterJump.Decide`: ignored (logged once per reason per item), "Last
+  chapter", a no-op, or `UserSeek` then `SeekTo` with the hint set for the exact clamped target. The bar draws a 2 px tick for each
+  chapter after 0 once the item has opened, and the hovered chapter's title above the time. Chapters are hidden (no ticks, keys,
+  menu or stats row) when the source can't seek or the duration is unknown.
+
+### The driver and what is verified where
+
+Debug builds run `MARQUEE_DEV_SCRIPT` steps through the same handlers as the keys and the menu (`MainWindow.DevScript.cs`; the
+parser is `Core/Dev/DevScript.cs`). M9 adds three steps, and a `nowait` suffix (pre-flight F2):
+
+```mermaid
+flowchart LR
+  AO["audio-offset earlier|later|reset|±ms"] --> AP["AudioSyncPress / AudioSyncSet (script)"]
+  AP --> AW{"AudioSyncNow()"}
+  AW -- "Settling, Applying" --> AP2["wait (next tick)"]
+  AW -- Settled --> AD["'audio offset … ms in effect'"]
+  AW -- Held --> AH["'… held (paused)'"]
+  AW -- "Pending, NotApplicable" --> AN["'… not applied (why)'"]
+  SO["subtitle-offset earlier|later|reset|±ms"] --> SP["SubtitleSyncPress / Set (script)"]
+  SP --> SW{"SubtitleSyncBusy?"}
+  SW -- yes --> SP2["wait (next tick)"]
+  SW -- no --> SD["'subtitle offset … ms re-timed'"]
+  CH["chapter next|prev|n"] --> CJ["JumpChapter (script)"]
+  CJ -- Seeked --> CL["wait for the landing:<br/>'landed, position …'"]
+  CJ -- "NoOp, LastChapter, Ignored" --> CN["'chapter: no seek (why)'"]
+```
+
+- **`nowait`** on `seek`, `skip`, `audio-offset` and `subtitle-offset` completes the step once issued or staged, and the next step
+  starts in the same tick, so a burst and a change during a skip in flight can be scripted.
+- **`state`** ends with `audio_offset=<±ms> audio_offset_in_effect=<±ms> subtitle_offset=<±ms|off> chapter=<n>/<count>|none`
+  (always signed; `chapter=0/<count>` before the first chapter); **`stats`** prints the Sync and Chapter rows.
+
+| What | Where it is verified |
+|---|---|
+| The shift on served samples (served − stream = Δa), the generation binding, the audio floor, the PCM trim | Core tests (`AudioOffsetPumpTests`, `AudioOffsetSourceTests`) and the `sync: generation` line in scripted runs |
+| One resync per burst, held while paused, a change during a skip in flight, bound by a seek | `SyncSettleTests`, `AudioResyncTests`, `SkipCoalescerResyncTests`; scripted runs on an SDR clip |
+| Cue removal and re-adding in Media Foundation, the half-second resync seek | MF-level characterization (`MfBehaviourSpikeTests`, `ResyncSeekTests`) |
+| The subtitle re-time, epochs, per-track offsets, the −1 s floor | `CueRetimerTests`, `CueRouterOffsetTests`, `SubtitleOffsetsTests`; scripted runs (`text=` before and after `subtitle-offset +2000`) |
+| Chapters: reading, clean-up, the hint, the jump decision | `ChapterListTests`, `ChapterHintTests`, `ChapterReadTests`, `ChapterJumpDecideTests`; scripted `chapter` steps |
+| Perceived sync, the Δa > 0 start gap, Atmos objects and the DV logo after a resync, the keys themselves (Shift matching), the hover title, ticks, a long Chapters menu | Owner checks (spec, Owner acceptance checks) |
+
+### In the log
+
+- `sync: audio offset <±ms> ms wanted (<key J|key K|key Shift+J|menu|script>)`, `… saved`, `… read: <±ms>`, and `… 0 ms (a
+  scripted run reads no settings)` or `(a check mode reads no settings)`.
+- `sync: audio resync seek to <t> for <±ms> ms`, or why none: `not needed (bound by seek|switch)`, `after the landing`, `held
+  (paused)`, `on Play`, `skipped (<why>)`.
+- `core: sync: generation <g>: audio offset <±ms> ms in effect, first audio sample stream <t> served <t> (start <t>)`.
+- `sync: subtitle offset <±ms> ms wanted (<tag>), track <key>`, `sync: subtitle offset <±ms> ms (<tag>), track <key>, epoch <e>: <n>
+  cues re-timed in <ms> ms`, `sync: subtitle offset at the built-in limit (-1000 ms)`, the `saved` / `read` / `flushed` / `kept
+  for this session` lines.
+- `sync: cue lead <s> s (sink read position − playback position)` (`--log` only).
+- `core: chapters: <n> (first "<title>" at <t>)` or `chapters: none`; `chapter: <next|prev|menu|script> -> <i> / <n> "<title>" at <t>
+  (from <t>)` (with `(no seek: within 0.5 s)` for a no-op), `chapter: last chapter`, `chapter: keys ignored (<why>)`.
+- Debug: `dev script: <n> audio offset … in effect|held (paused)|not applied (…)|staged (nowait…)`, `dev script: <n> subtitle
+  offset … re-timed|staged (nowait)|not applied (…)`, `dev script: <n> chapter: no seek (…)`, `dev script: <n> issued (nowait): …`.

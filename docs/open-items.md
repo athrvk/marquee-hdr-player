@@ -263,13 +263,19 @@ M9 adds an audio offset, applied by one resync seek per settled change, and a su
     with Δa > 0 the video lane runs at 0 to 1 queued frames (spec A3 edges).
 - **The video queue sized in time.** 120 samples is 5 s at 24 fps but 2 s at 60 fps. So a negative audio offset at 60 fps runs about
   1 s on overflow (about 12.5 MB at 100 Mbit/s, within the 64 MiB budget). A queue sized in time would cover −2 s without overflow.
-- **M8's read-ahead figure is wrong.** M8 says the pump reads "about half a minute ahead"
-  (`docs/design/m8-picture-subtitles-sweep.md`, The store). Subtitle packets reach their sinks only as the pump demuxes, and the
-  pump stops at the first full queue. So the cue lead is roughly the shorter queue plus Media Foundation's 1 s `BufferTime`: about
-  1.3 s on TrueHD, about 6 s on AAC or E-AC-3 at 24 fps, and about 3 s at 60 fps (spec, recon). The picture store's claim that its
-  64 MB cap "holds every track's upcoming events" was sized from that figure. The upcoming events are only the cue lead's worth,
-  not half a minute's, so the cap is ample; correct the M8 text and re-check the claim with the lead measured (the `sync: cue lead`
-  line).
+- **The audio queue counts samples, so the cue lead is audio-bound on TrueHD.** Measured on synthetic SDR clips (320×240, 24 fps,
+  stereo, an embedded SRT, 20 s of playback, `--log`): `sync: cue lead` read **1.2 s and 1.0 s** on TrueHD (decoded to PCM) and
+  **5.2 s and 7.0 s** on E-AC-3 (compressed). The spec's estimate (about 1.3 s and about 6 s) holds. The time-based queue above is
+  what would raise the TrueHD figure.
+- **M8's read-ahead figure was wrong (corrected in M9).** M8 said the pump reads "about half a minute ahead". Picture packets are
+  decoded on the pump thread as it demuxes them, and the pump stops at the first full queue, so the store holds only the cue lead's
+  worth of upcoming events (the measurements above). The M8 design and architecture section 13 now say so; the 64 MB cap is ample
+  for that. Nothing in the code changed.
+- **A change during a skip in flight is bound by the skip on a local file.** With the driver's `skip +10 nowait` then
+  `audio-offset +200` in the same tick, the change is staged before Media Foundation's Starting reaches the pump, so the skip's own
+  generation binds it (`sync: audio resync not needed (bound by seek)`, no resync). A local seek lands within about 25 ms, so the
+  other branch (the change after the skip's generation bump and before its landing: one resync after the landing) can't be timed
+  from the driver. The Core tests cover it (`SkipCoalescerResyncTests`, `AudioResyncTests`); on a stream it is part of owner check 8.
 
 ### The subtitle offset
 
@@ -280,7 +286,30 @@ M9 adds an audio offset, applied by one resync seek per settled change, and a su
 - **The −1 s floor on embedded tracks (ruling 17).** An embedded track's cues reach Media Foundation only as far ahead as the pump
   reads (the cue lead: about 1.3 s on TrueHD). A larger negative offset would show lines late, or lose short ones, so
   `SyncOffsets.SubtitleBuiltInEarliest` is −1 s. Subtitle files are added whole at open and keep −30 s. The time-based audio queue
-  above (at least 5 s) would lift the floor.
+  above (at least 5 s) would lift the floor. The measured TrueHD lead (1.0 to 1.2 s) leaves the floor almost no margin: at −1 s, a
+  line can reach Media Foundation just as it should show, so the start of a short line may be cut. This is owner check 5.
+
+### Chapters
+
+- **A start-offset Matroska file's duration includes the start offset.** Matroska stores the last timestamp, so a file whose
+  packets start at 10 s reports 26 s for 16 s of content, and the bar's total time reads long. Chapters, seeks and `SeekClamp` all
+  use the same duration, so they agree. This was there before M9 (MPEG-TS already reports end − start); found in M9 Task 5 and
+  left alone.
+- **An MP4's untitled chapter.** FFmpeg's QuickTime chapter track drops an untitled chapter's own entry, so the four-chapter MP4
+  fixture shows three chapters (Matroska keeps all four). `ChapterList` names a blank title `Chapter N` when one comes through.
+
+### The driver and the scripted checks
+
+- One scripted run on the MP4 chapter fixture had the UI thread silent for about 2.4 s after the first chapter seek landed (no
+  ticks, then Media Foundation's Buffering and Playing in the same millisecond). A second run with a plain seek and two chapter
+  seeks on the same file landed each within a tick. Not reproduced; if it recurs, it is worth a look at what the UI thread waits on
+  after an MP4's first landing.
+
+### Tests
+
+- **A lead on the unnamed flakes above.** Two full suites run at once (for example in two worktrees) share the `%TEMP%` synthetic-clip
+  folder, and one fails with access denied on `File.Move` (M9 Task 5; the "Tests" note under M8). Run one suite at a time; a
+  failure on a lone run is a real finding.
 - **The pump's `AddCue` may wait one re-time chunk** (pre-flight F14): the retimer holds its lock across one chunk of 32 cues (at
   most 64 Media Foundation calls). The `sync: subtitle offset` line logs the time per re-time; if a track with thousands of cues makes it noticeable, shrink
   `CueRetimer.ChunkSize`.
@@ -293,6 +322,15 @@ M9 adds an audio offset, applied by one resync seek per settled change, and a su
 
 ## Owner acceptance
 
+- **M9, pending (the SDR checks were run by agents with the scripted driver; see the spec's Build notes):**
+  - perceived sync on the flash-and-beep clips, AAC and E-AC-3, both signs (the Δa > 0 start gap), and paused then Play (owner
+    checks 1 and 2); Atmos objects and the DV logo after a resync; the stored value across titles (3);
+  - per-title subtitle offsets on a real file and an embedded track at the −1 s floor on a TrueHD remux (4, 5);
+  - chapters over DV, on a stream after a stall, and a J / K burst on a Stremio stream (6, 7, 8);
+  - the keys themselves: J / K / G / H with and without Shift (whether a plain accelerator fires with Shift held is unverified;
+    the guard makes either answer safe), PgUp / PgDn;
+  - the hover title's look, the ticks over the played part (about 48 % white on the line), and the Chapters ▸ flyout with 40
+    chapters (does it scroll; 60+ rows or long titles are unbounded).
 - Owner check (display awake): with the screen saver at 1 min, play past 1 min full screen and windowed; minimise and restore while playing (expect `display: released (minimised)` then `display: kept awake (playing)`). Note whether the log shows `display: screen saver blocked`: if it doesn't, `ES_DISPLAY_REQUIRED` alone kept the screen on. The block covers only Marquee as the foreground window.
 - The full-screen toggle hitch (under investigation).
 - A stall while paused, never run in M2 because there was no pause key yet.
