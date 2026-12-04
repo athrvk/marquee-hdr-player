@@ -3,6 +3,7 @@ using Marquee.Core.Demux;
 using Marquee.Core.IO;
 using Marquee.Core.Playback;
 using Marquee.Core.Tests.Fixtures;
+using Marquee.Core.Tests.IO;
 using Marquee.Core.Tests.Playback;
 
 namespace Marquee.Core.Tests.Demux;
@@ -43,6 +44,13 @@ public class ChapterReadTests
             Assert.Equal([false, false, false, true], demuxer.Streams.Select(s => s.DiscardedAtOpen));
             Assert.Equal("mov_text", demuxer.Streams[2].CodecName);
             Assert.NotEmpty(demuxer.Chapters);
+            // Nothing is ever read from the chapter stream: it is never listed or un-discarded.
+            // The streams the source reads (the listed tracks), as MarqueeSource activates them.
+            demuxer.SetActiveStreams(new HashSet<int> { 0, 1, 2 });
+            var seen = new HashSet<int>();
+            while (demuxer.TryReadPacket(out var packet)) seen.Add(packet.StreamIndex);
+            Assert.Equal(new HashSet<int> { 0, 1, 2 }, seen);
+            Assert.DoesNotContain(3, seen);
         }
 
         var env = await PlaybackEnvironment.DetectAsync();
@@ -65,6 +73,31 @@ public class ChapterReadTests
         Assert.Equal(4, source.Chapters.Count);
         Assert.All(source.Chapters.Items.Zip(new[] { 0.0, 4, 8, 12 }),
             p => Assert.InRange(p.First.Start.TotalSeconds, p.Second - 0.001, p.Second + 0.001));
+    }
+
+    [FfmpegFact]
+    public async Task A_chapter_starts_where_the_player_reports_its_first_frame()
+    {
+        // Chapter 2 is written at stream time 14 s in a file whose packets start at 10 s: its start must be the 0-based time at
+        // which the first packet of that chapter is served (stream time minus StartPosition), and the hint's clamped target is
+        // computed on the same duration the source seeks with.
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.ChaptersOffsetMkv()), env);
+        var second = source.Chapters.Items[1];
+
+        PumpSample? keyframe = null;
+        for (var i = 0; i < 1000 && keyframe is null; i++)
+        {
+            var sample = await Guard.ResultAsync(source.TakeQueuedAsync(source.Video!.Index), "a video sample")
+                ?? throw new InvalidOperationException("video ended before the chapter");
+            if (sample.IsKeyframe && sample.Timestamp >= S(14) - S(0.001)) keyframe = sample;
+        }
+
+        Assert.NotNull(keyframe);
+        Assert.InRange((keyframe!.Timestamp - source.StartPosition - second.Start).TotalMilliseconds, -1, 1);
+        // The last chapter's own end is on the same timeline; the source's duration (what SeekClamp uses) is the container's.
+        Assert.Equal(S(16), source.Chapters.Items[^1].End);
+        Assert.Equal(source.ClampSeekTarget(second.Start), SeekClamp.Target(second.Start, source.Mss.Duration));
     }
 
     [FfmpegFact]
