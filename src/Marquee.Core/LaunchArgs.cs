@@ -2,12 +2,13 @@ namespace Marquee.Core;
 
 /// <summary>
 /// Command line: <c>Marquee.exe [&lt;file | http(s) url | .m3u/.m3u8&gt;] [--log] [--overlay-check] [--seek-test] [--volume-check]
-/// [--register] [--unregister]</c>, or the public contract <c>Marquee.exe -- &lt;url&gt;</c>. A null <see cref="Source"/> is the ready screen.
+/// [--register] [--unregister] [--after-update]</c>, or the public contract <c>Marquee.exe -- &lt;url&gt;</c>. A null <see cref="Source"/> is the ready screen.
 /// <see cref="FromPlaylist"/>: the source given was a <c>.m3u</c>/<c>.m3u8</c>, and <see cref="Source"/> is its first playable
 /// entry (Stremio's hand-off is one, so the first-run card treats it as a playlist launch whatever the entry is).
+/// <see cref="AfterUpdate"/>: the installer reopened this copy after an update (an internal flag, never a source).
 /// </summary>
 public sealed partial record LaunchArgs(string? Source, bool Log, bool OverlayCheck, bool SeekTest = false, bool VolumeCheck = false,
-    bool Register = false, bool Unregister = false, bool FromPlaylist = false)
+    bool Register = false, bool Unregister = false, bool FromPlaylist = false, bool AfterUpdate = false)
 {
     public bool IsCheckMode => OverlayCheck || SeekTest || VolumeCheck;
 
@@ -21,7 +22,7 @@ public sealed partial record LaunchArgs(string? Source, bool Log, bool OverlayCh
     {
         ArgumentNullException.ThrowIfNull(args);
         string? source = null;
-        bool log = false, overlayCheck = false, seekTest = false, volumeCheck = false, register = false, unregister = false;
+        bool log = false, overlayCheck = false, seekTest = false, volumeCheck = false, register = false, unregister = false, afterUpdate = false;
         for (var i = 0; i < args.Length; i++)
         {
             var arg = args[i];
@@ -37,6 +38,7 @@ public sealed partial record LaunchArgs(string? Source, bool Log, bool OverlayCh
             else if (arg.Equals("--volume-check", StringComparison.OrdinalIgnoreCase)) volumeCheck = true;
             else if (arg.Equals("--register", StringComparison.OrdinalIgnoreCase)) register = true;
             else if (arg.Equals("--unregister", StringComparison.OrdinalIgnoreCase)) unregister = true;
+            else if (arg.Equals("--after-update", StringComparison.OrdinalIgnoreCase)) afterUpdate = true;
             else if (source is null && !arg.StartsWith("--", StringComparison.Ordinal)) source = arg;
         }
 
@@ -46,7 +48,7 @@ public sealed partial record LaunchArgs(string? Source, bool Log, bool OverlayCh
 
         bool fromPlaylist = source is not null && IsPlaylist(source);
         if (fromPlaylist) source = FirstPlayableEntry(source!);
-        return new LaunchArgs(source, log, overlayCheck, seekTest, volumeCheck, register, unregister, fromPlaylist);
+        return new LaunchArgs(source, log, overlayCheck, seekTest, volumeCheck, register, unregister, fromPlaylist, afterUpdate);
     }
 
     private static bool IsPlaylist(string source) =>

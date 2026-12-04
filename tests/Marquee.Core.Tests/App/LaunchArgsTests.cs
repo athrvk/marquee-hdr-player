@@ -26,6 +26,25 @@ public sealed class LaunchArgsTests : IDisposable
     }
 
     [Fact]
+    public void After_update_is_a_flag()
+    {
+        var a = LaunchArgs.Parse(["--after-update"]);
+        Assert.True(a.AfterUpdate);
+        Assert.Null(a.Source);
+        Assert.True(LaunchArgs.Parse(["--AFTER-UPDATE", "http://127.0.0.1:1/x/0"]).AfterUpdate);
+        Assert.Equal("http://127.0.0.1:1/x/0", LaunchArgs.Parse(["--After-Update", "http://127.0.0.1:1/x/0"]).Source);
+        Assert.False(LaunchArgs.Parse(["http://127.0.0.1:1/x/0"]).AfterUpdate);
+    }
+
+    [Fact]
+    public void After_update_after_the_separator_is_a_source()
+    {
+        var a = LaunchArgs.Parse(["--", "--after-update"]);
+        Assert.Equal("--after-update", a.Source);
+        Assert.False(a.AfterUpdate);
+    }
+
+    [Fact]
     public void Parses_volume_check()
     {
         var args = LaunchArgs.Parse(["--volume-check", "http://127.0.0.1:1/x/0"]);

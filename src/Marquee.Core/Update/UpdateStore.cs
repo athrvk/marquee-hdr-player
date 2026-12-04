@@ -83,7 +83,7 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
                 var dir = System.IO.Path.GetDirectoryName(Path);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 File.WriteAllText(temp, Serialize(next).ToJsonString());
-                Replace(temp, Path);
+                AtomicFile.Replace(temp, Path);
                 return true;
             }
             catch (Exception ex)
@@ -93,17 +93,6 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
                 return false;
             }
         }
-    }
-
-    // File.Move(overwrite) is refused while another process holds the target open, even with FileShare.Delete; File.Replace with
-    // a backup file succeeds then (the old file is renamed away, and deleted once its readers close).
-    private static void Replace(string temp, string target)
-    {
-        if (!File.Exists(target)) { File.Move(temp, target); return; }
-        var backup = target + ".bak";
-        try { File.Delete(backup); } catch (Exception) { }
-        File.Replace(temp, target, backup);
-        try { File.Delete(backup); } catch (Exception) { }
     }
 
     // Under the lock. False only when the file could not be read (any failure but not-found); an unparsable file reads as the defaults.
