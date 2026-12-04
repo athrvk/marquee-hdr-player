@@ -878,3 +878,84 @@ The builder check (`.superpowers/m11-builder-check.md`, local) raised 7 question
 
 The builder check's verdicts on the self-contained runtime, the Store rules, the hand-off and the `AppPaths` tests need no change.
 One detail is adopted: the test "no path lies under `%LOCALAPPDATA%\Marquee`" compares whole path segments, not a string prefix.
+
+## Build notes (M11)
+
+### Task 1: the switch, the manifest and the StoreUpload proof (2026-12-04)
+
+**The command** (the `dotnet` CLI; Visual Studio's `msbuild` wasn't needed):
+
+```powershell
+dotnet publish src/Marquee.App/Marquee.App.csproj -c Release -r win-x64 -p:Platform=x64 -p:MarqueePackaging=Msix `
+  [-p:MarqueeManifest=<file>] [-p:MarqueeMsixOut=<folder>\] -p:Version=X.Y.Z -p:AssemblyVersion=X.Y.Z.0 -p:FileVersion=X.Y.Z.0
+```
+
+- `MarqueeMsixOut` must end in `\`. Its default is `src/Marquee.App/bin/AppPackages/`. Pass it unquoted, or quoted without a
+  trailing `\"`, which would escape the quote.
+- **The output** is named after the project, not `Marquee_…` (C13). The upload is `Marquee.App_X.Y.Z.0_x64.msixupload`, and it
+  holds one entry, `Marquee.App_X.Y.Z.0_x64.msix`.
+  - The same build also writes `Marquee.App_X.Y.Z.0_x64_Test\`: a sideload `.msix`, `Install.ps1` and `Add-AppDevPackage.ps1` (R1).
+    **Nothing in `_Test\` is ever run.** Scripts and CI select `*.msixupload` only.
+  - `GenerateTemporaryStoreCertificate` is never set.
+- **Warnings: 0.** It took two packaging-only changes, both under the switch.
+  - **The first build** warned that `mspdbcmf.exe` (Visual Studio's C++ tools) wasn't found, and warned on a FastLink PDB. It then
+    failed:
+    - error MSB6011 in `WinAppSdkCheckFastlinkPdb`;
+    - `WinAppSdkCreateAppStoreContainer` threw on the missing `.appxsym`. Under the .NET MSBuild that surfaced as a
+      `System.Security.Permissions` load failure.
+  - **`AppxSymbolPackageEnabled=false`**: no `.appxsym`. The Store doesn't require symbols.
+  - **Target `ExcludeImportLibrariesFromPackage`**, after `_ComputeAppxPackagePayload`, drops `.lib` and `.pdb` from both package
+    payloads.
+    - The 7 FFmpeg `.lib` import libraries were in the package, though the zip leaves them out (`ExcludeImportLibrariesFromPublish`).
+    - A `.pdb` never ships in a package. But while one is in the payload, `_EnsurePdbCmfExeFullPath` warns when `mspdbcmf.exe` is
+      missing, even with symbols off.
+- **The PRI file is `resources.pri`** in the package. Task 4's check pins it. The zip keeps `Marquee.pri`.
+- **MinVersion:** `AppxAddDefaultTargetDeviceFamilyItem=false` under the switch (R2, the spec's option 1). With no
+  `TargetDeviceFamily` item, the tooling keeps the manifest's own element, so the built `AppxManifest.xml` says `10.0.22000.0` /
+  `10.0.26100.0`.
+  - No explicit `TargetDeviceFamily` item was needed.
+  - `TargetPlatformMinVersion` stays 10.0.19041.0 for both builds. Proof B shows `Marquee.dll` is unchanged.
+- **How `MarqueeManifest` reaches the tooling:** as an explicit `<AppxManifest Include="$(MarqueeManifest)" />` item in the
+  switch's item group. The tooling auto-includes only a root `Package.appxmanifest`, and there is none. The committed file is never
+  edited.
+- **Images:** `Content Include="Packaging\Images\*.png" Link="Images\%(Filename)%(Extension)"`. All 22 land at `Images\` in the
+  package, and the build's manifest validation passed.
+  - `New-PackageAssets.ps1` reads the 256 px frame's bytes from the ICO directory. The frame is PNG-compressed, so its alpha is kept.
+    It draws with System.Drawing, using high-quality bicubic.
+  - The unplated variants are for targetsize only (C3), which makes 22 files.
+  - `Wide310x150Logo` is the icon at 150 px, centred on a transparent 310×150 canvas.
+- **Licences:** `LICENSE.txt` and `THIRD-PARTY\FFmpeg\*.txt` (8 files) are in the package with no change. R3 wasn't needed, and
+  `Marquee.Core.csproj` is unchanged.
+- **The associations:** `Parameters="&quot;%1&quot;"` goes on `uap3:FileTypeAssociation`. The uap3 schema also has
+  `MultiSelectModel` on the association itself. It is declared `Single` on `marquee.video` only (C4), and a test pins it.
+  `marquee.m3u` has none, the same as its HKCU ProgID today.
+- **The built `AppxManifest.xml`:**
+  - the placeholder identity, x64;
+  - `Executable="Marquee.exe" EntryPoint="Windows.FullTrustApplication"`;
+  - both associations with their types and parameters, and the alias;
+  - every logo under `Images\`;
+  - **no `PackageDependency`** (self-contained, S7).
+  - `x-generate` became `EN-US`.
+- **The package also holds** `Marquee.exe`, the 7 FFmpeg DLLs, `Microsoft.WindowsAppRuntime.dll` and `coreclr.dll`.
+- **The `.msixupload` carries no `.appxsym`.**
+
+**Proofs.** Before the MSIX build, and again before proof A's working-tree publish, `bin` and `obj` of App and Core were deleted
+(B1). So each build compiled both projects from scratch.
+
+- **A, the default build is unchanged.** The workflow's exact publish ran on the base commit (a temporary worktree) and on the
+  working tree, with the manifest and PNGs present. The result: 524 files each, 0 added, missing or resized. `Marquee.pri` is the
+  same size, and there's no PNG or manifest in the output. `Marquee.dll` and `Marquee.Core.dll` show 0 type or non-version
+  attribute differences. The workflow's checks pass (FileVersion `0.0.1.0`, `Marquee.pri` present).
+  - **The first run differed in 104 type names in `Marquee.Core.dll`.** All of them are the Regex source generator's file-local
+    types, `<RegexGenerator_g>F<64 hex>__…`, whose hex is a hash of the source file's full path.
+  - **The C14 control** published the base commit at two paths. It showed exactly those 104 names and nothing else.
+  - **The comparer now replaces that hash** with a fixed token for cross-tree comparisons. With it, the control and proof A both
+    pass.
+  - The spec's fallback (moving the files to `installer/msix/`) wasn't needed.
+- **B, the same binaries in both packagings.** Proof A's `Marquee.dll` and `Marquee.Core.dll` were compared with the package's,
+  with no hash replacement (same tree). The result: 0 differences, and the files are byte-identical.
+- The proof scripts (`Compare-Assemblies.ps1`, `Compare-Publish.ps1`) are local scratch under `.superpowers/m11/` in the M11
+  worktree, never committed. They are re-run after the rebase.
+
+**Package state.** `Get-AppxPackage *Marquee*` returned no packages before the builds and none after. Nothing was installed,
+registered or trusted, and nothing in `_Test\` was run.

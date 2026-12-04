@@ -15,6 +15,25 @@ dotnet test tests/Marquee.Core.Tests -c Debug
 The tests need the ffmpeg CLI, from the `MARQUEE_FFMPEG` environment variable or from PATH; they generate their own small test clips
 with it. A change only counts as passing with **0 skipped** tests.
 
+### Store package (MSIX)
+
+The Microsoft Store build is the same project with one switch. It writes an unsigned x64 `.msixupload` (the Store signs it):
+
+```powershell
+dotnet publish src/Marquee.App/Marquee.App.csproj -c Release -r win-x64 -p:Platform=x64 -p:MarqueePackaging=Msix `
+  [-p:MarqueeManifest=<file>] [-p:MarqueeMsixOut=<folder>\] -p:Version=X.Y.Z -p:AssemblyVersion=X.Y.Z.0 -p:FileVersion=X.Y.Z.0
+```
+
+- **The default output** is `src/Marquee.App/bin/AppPackages/`. `MarqueeMsixOut` must end in `\`.
+- **The manifest** is `src/Marquee.App/Packaging/Package.appxmanifest`. Its identity is a placeholder and stays one: a real identity
+  goes into a copy, passed with `MarqueeManifest`.
+- **The logos** under `Packaging/Images/` are made by `installer/msix/New-PackageAssets.ps1`. Run it by hand when the icon changes.
+- **Without the switch, the build is the zip's build, unchanged.**
+- **The upload** is the `*.msixupload`. The same build also writes a `*_Test\` folder with a sideload package and install scripts;
+  never run them.
+- **Agents build and inspect the package, but never install it.** They never sign it, trust a certificate or turn on Developer
+  Mode either. Installing is an owner step.
+
 ## No timing-sensitive tests (hard rule)
 
 A test must never pass or fail because of how fast the machine is:

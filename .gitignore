@@ -6,6 +6,12 @@ obj/
 TestResults/
 *.binlog
 
+# MSIX build output (the Store package)
+AppPackages/
+*.msix
+*.msixupload
+*.appxsym
+
 # Local run data: logs, test media, stream indexes (may contain stream URLs)
 logs/
 media/
