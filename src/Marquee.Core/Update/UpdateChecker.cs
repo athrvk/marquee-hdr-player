@@ -101,22 +101,22 @@ public sealed class UpdateChecker(
         }
 
         state = store.Load();
-        return Offer(state.Latest, state);
+        return Offer(state.Latest, state, always: true);
     }
 
-    // Decide, and say what came of it (once per distinct line).
-    private UpdateOffer? Offer(CachedRelease? latest, UpdateState state)
+    // Decide, and say what came of it (once per distinct line, unless this follows a real request).
+    private UpdateOffer? Offer(CachedRelease? latest, UpdateState state, bool always = false)
     {
         var offer = Decide(latest, kind, current, state, file => File.Exists(Path.Combine(updatesDir, file)));
         if (latest is null) return null;
         if (ReleaseVersion.TryParse(latest.Version, out var v))
         {
-            if (state.SkippedVersion is { } skipped && ReleaseVersion.TryParse(skipped, out var s) && v <= s && v > current)
-                LogOnce("result", $"update: latest v{v} skipped by the user");
+            if (state.SkippedVersion is { } skipped && ReleaseVersion.TryParse(skipped, out var s) && v == s && v > current)
+                Say("result", $"update: latest v{v} skipped by the user", always);
             else
             {
                 var outcome = offer is not null ? "offered" : v <= current ? "up to date" : "nothing installable";
-                LogOnce("result", $"update: latest v{v}, running {current} → {outcome}");
+                Say("result", $"update: latest v{v}, running {current} → {outcome}", always);
             }
         }
         return offer;
@@ -133,7 +133,7 @@ public sealed class UpdateChecker(
         if (latest is null || kind == UpdateKind.Packaged) return null;
         if (!ReleaseVersion.TryParse(latest.Version, out var version)) return null;
         if (version <= current) return null;
-        if (state.SkippedVersion is { } skipped && ReleaseVersion.TryParse(skipped, out var s) && version <= s) return null;
+        if (state.SkippedVersion is { } skipped && ReleaseVersion.TryParse(skipped, out var s) && version == s) return null;
 
         if (kind == UpdateKind.Portable)
             return new UpdateOffer(version, current, kind, latest.HtmlUrl, null, null, null, PageOnly: true, FailedHere: false);
@@ -144,6 +144,14 @@ public sealed class UpdateChecker(
 
         var ready = state.Ready is { } y && y.Version == version.ToString() && readyFileExists(y.File) ? y : null;
         return new UpdateOffer(version, current, kind, latest.HtmlUrl, latest.Setup, latest.Sums, ready, PageOnly: false, FailedHere: false);
+    }
+
+    // A real request's result is always written; it is still recorded, so later not-due calls deduplicate against it.
+    private void Say(string category, string line, bool always)
+    {
+        if (!always) { LogOnce(category, line); return; }
+        _logged[category] = line;
+        log?.Invoke(line);
     }
 
     private void LogOnce(string category, string line)

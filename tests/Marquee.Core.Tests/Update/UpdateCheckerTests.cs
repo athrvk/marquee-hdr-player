@@ -224,6 +224,21 @@ public sealed class UpdateCheckerTests : IDisposable
         await Guard.ResultAsync(checker.CheckAsync(true, default), "second");
         Assert.Equal(2, _fake.Count(GitHubReleaseFeed.LatestUrl));
         Assert.Equal(T0 + UpdateSchedule.Interval, _store.Load().LastCheckUtc);
+        // A real request's result is written every time, even when it reads the same.
+        Assert.Equal(2, _log.Count(l => l == "update: latest v0.10.1, running 0.10.0 → offered"));
+    }
+
+    [Fact]
+    public void Older_than_skipped_but_newer_than_current_is_offered()
+        => Assert.NotNull(Decide(Latest("0.10.1"), Installed, "0.10.0", new() { SkippedVersion = "0.10.2" }));
+
+    [Fact]
+    public async Task Older_than_skipped_logs_no_skipped_line()
+    {
+        _store.Change(s => s with { SkippedVersion = "0.10.2" });
+        Serve("0.10.1");
+        Assert.NotNull(await Guard.ResultAsync(Checker().CheckAsync(true, default), "check"));
+        Assert.DoesNotContain(_log, l => l.Contains("skipped by the user"));
     }
 
     [Fact]
