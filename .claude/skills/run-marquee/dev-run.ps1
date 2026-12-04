@@ -18,8 +18,9 @@
     -UpdateKind installed|portable set MARQUEE_DEV_UPDATE_FEED, _CURRENT and _KIND for that process only. Any of the three
     not given is removed from its environment, so a variable left in this shell never reaches the run.
 
-    -OverlayCheck adds --overlay-check before -- (flags are read only before it), so the run is the overlay check's ten
-    phases. The script is still required but a check mode never runs it: no snaps come, and the run ends at -TimeoutSec.
+    -OverlayCheck adds --overlay-check before -- (flags are read only before it), so the run is the overlay check's 13
+    phases (10 s each). The script is still required but a check mode never runs it: no snaps come, and the run ends at
+    -TimeoutSec.
 
 .EXAMPLE
     .\dev-run.ps1 -Exe $exe -Source $clip -Script "$env:TEMP\check.txt"
@@ -28,7 +29,7 @@
     .\dev-run.ps1 -Exe $exe -Source $clip -Script "$env:TEMP\check.txt" -UpdateFeed "$env:TEMP\marquee-feed" -UpdateKind portable -UpdateCurrent 0.0.1
 
 .EXAMPLE
-    .\dev-run.ps1 -OverlayCheck -Exe $exe -Source $clip -Script "$env:TEMP\check.txt" -TimeoutSec 110
+    .\dev-run.ps1 -OverlayCheck -Exe $exe -Source $clip -Script "$env:TEMP\check.txt" -TimeoutSec 150
 #>
 param(
     [Parameter(Mandatory)] [string] $Exe,

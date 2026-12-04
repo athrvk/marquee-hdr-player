@@ -297,6 +297,9 @@ sealed class ScreenView
         // XAML can raise a move with no motion (an element appearing under a still pointer, a layout pass): only a real move
         // counts, or the bar and cursor would never hide.
         // The first event only records where the pointer is: the window appearing under a still pointer raises one.
+        // On the root, never the overlay layer: OLED care's shift moves the layer, and a step under a still pointer must not
+        // read as a move (it would wake the bar every step). It is a motion test, not a hit test: the layer's own controls
+        // (the bar's line and buttons) take their pointer events through XAML's hit testing, which follows the shift.
         var at = e.GetCurrentPoint(_root).Position;
         var last = _lastPointer;
         _lastPointer = at;

@@ -99,7 +99,14 @@ sealed class BottomBar
 
         // The gradient is drawn, never hit: only the line and the two hit boxes take input, so a click on the rest of the
         // strip still reaches the picture (pause, double-click, closing the panel). The host has no background for the same reason.
-        _host.Children.Add(new Border { Background = Gradient(), IsHitTestVisible = false });
+        // OLED care: it reaches OledView.EdgeBleed past the left, right and bottom edges, so the overlay shift never opens a
+        // gap at the window's edge; its stops are placed on the bar's own 200 DIP, so at no shift it looks as before.
+        _host.Children.Add(new Border
+        {
+            Background = Gradient(),
+            Margin = new Thickness(-OledView.EdgeBleed, 0, -OledView.EdgeBleed, -OledView.EdgeBleed),
+            IsHitTestVisible = false,
+        });
 
         var content = new Grid
         {
@@ -637,18 +644,23 @@ sealed class BottomBar
 
     /// <summary>
     /// The scrim: transparent at the top to about 64% black at the bottom edge on a smoothstep curve, so it has no visible top
-    /// edge and is darkest under the controls. It can only darken the picture.
+    /// edge and is darkest under the controls. It can only darken the picture. The brush spans the bar's height plus the
+    /// bleed under the bottom edge (OLED care): the curve ends at the window's edge and holds its darkest past it.
     /// </summary>
     static Brush Gradient()
     {
         const double MaxAlpha = 0.64;
+        const double Edge = BarHeight / (BarHeight + OledView.EdgeBleed); // the window's bottom edge, in the brush's span
         var brush = new LinearGradientBrush { StartPoint = new Windows.Foundation.Point(0, 0), EndPoint = new Windows.Foundation.Point(0, 1) };
+        Color color = default;
         for (int i = 0; i <= 8; i++)
         {
             double t = i / 8.0;
             double s = t * t * (3 - 2 * t);
-            brush.GradientStops.Add(new GradientStop { Color = Color.FromArgb((byte)Math.Round(255 * MaxAlpha * s), 0, 0, 0), Offset = t });
+            color = Color.FromArgb((byte)Math.Round(255 * MaxAlpha * s), 0, 0, 0);
+            brush.GradientStops.Add(new GradientStop { Color = color, Offset = t * Edge });
         }
+        brush.GradientStops.Add(new GradientStop { Color = color, Offset = 1 });
         return brush;
     }
 

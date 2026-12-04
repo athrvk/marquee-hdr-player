@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Shapes;
 
 namespace Marquee.App;
@@ -137,6 +138,42 @@ sealed class StatsPanel
         _host.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
         if (!shown) HoverStyle.Reset(_close);
         UpdateLeftEdge();
+    }
+
+    /// <summary>OLED care's stats fade: the panel fades out over 1 s, and comes back at once.</summary>
+    static readonly Duration FadeLength = new(TimeSpan.FromSeconds(1));
+    Storyboard? _fade;
+    bool _faded;
+
+    /// <summary>
+    /// OLED care (design R5): <paramref name="faded"/> fades the panel to nothing over 1 s, and its <c>[×]</c> stops taking
+    /// the pointer, so a click there reaches the picture as anywhere else on the panel; unfaded, it is back at once. It
+    /// never shows, hides or closes the panel: <see cref="IsShown"/> and <see cref="LeftEdge"/> are unchanged, so the text
+    /// kept left of it stays put. The fade outlasts <see cref="Show"/>: the owner unfades it.
+    /// </summary>
+    public void SetFaded(bool faded)
+    {
+        if (faded == _faded) return;
+        _faded = faded;
+        _close.IsHitTestVisible = !faded;
+        // A finished storyboard holds its end value over the local one: stop it before the opacity is set.
+        _fade?.Stop();
+        if (!faded)
+        {
+            _host.Opacity = 1;
+            return;
+        }
+        HoverStyle.Reset(_close); // it stops taking the pointer under it: no exit comes
+        if (_fade is null)
+        {
+            var animation = new DoubleAnimation { Duration = FadeLength, To = 0, EnableDependentAnimation = false };
+            Storyboard.SetTarget(animation, _host);
+            Storyboard.SetTargetProperty(animation, "Opacity");
+            _fade = new Storyboard();
+            _fade.Children.Add(animation);
+        }
+        ((DoubleAnimation)_fade.Children[0]).From = _host.Opacity;
+        _fade.Begin();
     }
 
     /// <summary>

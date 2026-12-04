@@ -43,13 +43,17 @@ sealed class TrackPanel
             VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        // OLED care: the sheet reaches OledView.EdgeBleed past the top, right and bottom edges, so the overlay shift never
+        // opens a gap at the window's edge. Its padding grows by the same, so its left edge and its rows stay where they were.
+        const double Bleed = OledView.EdgeBleed;
         _sheet = new Grid
         {
-            Width = SheetWidth,
+            Width = SheetWidth + Bleed,
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Stretch,
             Background = new SolidColorBrush(Color.FromArgb(0xB8, 0, 0, 0)), // 72% black over the picture
-            Padding = new Thickness(40, 64, 40, 64),
+            Margin = new Thickness(0, -Bleed, -Bleed, -Bleed),
+            Padding = new Thickness(40, 64 + Bleed, 40 + Bleed, 64 + Bleed),
             Opacity = 0,
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,

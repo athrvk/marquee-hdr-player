@@ -147,6 +147,8 @@ public sealed partial class MainWindow : Window
     // target; read through HdrUserOn). A failing tick is logged once.
     bool _statsFailing;
     readonly StatsPanel _stats;
+    // OLED care (docs/design/oled-care.md): the black cover, the stats panel's fade and the overlay shift (UI thread).
+    readonly OledView _oledView;
     bool _statsTextHeld;
     readonly StatsModel _statsModel = new(TimeProvider.System);
     readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _statsTimer;
@@ -208,6 +210,8 @@ public sealed partial class MainWindow : Window
         _stats = new StatsPanel(OverlayLayer);
         _stats.CloseClicked += () => ToggleStats("[×]");
         _stats.LeftEdgeChanged += KeepTextLeftOfStats;
+        // OLED care's applier: its cover goes on the root last, above the video, the dims and the overlay layer.
+        _oledView = new OledView(Root, OverlayLayer, OverlayShift, _stats);
         _statsTimer = DispatcherQueue.CreateTimer();
         _statsTimer.Interval = TimeSpan.FromSeconds(1);
         _statsTimer.IsRepeating = true;
@@ -2479,7 +2483,7 @@ public sealed partial class MainWindow : Window
             RequestPlay();
             if (launch.OverlayCheck)
             {
-                _overlayCheck = new OverlayCheck(this, Root, OverlayLayer, _player, DispatcherQueue, _subtitleOverlay);
+                _overlayCheck = new OverlayCheck(this, Root, OverlayLayer, _player, DispatcherQueue, _subtitleOverlay, _oledView);
                 _overlayCheck.Start();
             }
         }
