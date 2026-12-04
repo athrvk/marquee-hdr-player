@@ -689,7 +689,7 @@ Chapter titles are logged as written (titles stay; `LogMasker` still masks URLs 
 | The Atmos routing | Compressed E-AC-3 samples keep their bytes; only their times move. Objects are an owner check after a resync |
 | Resilience values | Unchanged. Overflow covers negative audio offsets within the budget (A, edges) |
 | No timing-sensitive tests | Debounce and coalescing on `FakeTimeProvider`. MF-level tests wait on signals with a 30 s guard |
-| Never freeze | The subtitle re-time holds the pipeline lock only to set Δs and snapshot, never across the re-adds, so the pump's `AddCue` never waits behind it |
+| Never freeze | The subtitle re-time holds the retimer's lock to set Δs and snapshot, and then per chunk of the re-adds, never across the whole run: the pump's `AddCue` waits at most one chunk (≤ 64 Media Foundation calls; pre-flight F14, Build notes Task 4) |
 
 # Tests
 
@@ -919,3 +919,49 @@ items in the notice, menu, stats and path tests. No App wiring (Task 6).
   left out when the submenu has no track rows. A parent counts its sync items when it decides whether it is enabled.
 - **`SeekClamp.Target`** is the one clamp to [0, max(0, duration - 1 s)]; `MarqueeSource.ClampSeekTarget` delegates to it, unchanged
   in behaviour.
+
+### Task 4: the subtitle re-time in Core
+
+Tests: `CueIdTests`, `CueRetimerTests`, `CueRouterOffsetTests` (and one case in `CueRouterTests`), `SubtitleOffsetsTests`,
+`ResumeStoreTests`. No App wiring (Task 7).
+
+- **Raw cues are recorded by the retimer (pre-flight F13).** B2 snapshots the source's `_cueHistory` plus the file cues. Instead,
+  `CueRetimer.Add` records every cue it places (the pump's, and the file cues at open) in content time, including the ones a
+  negative Δs drops. `Begin` snapshots that list under the retimer's own lock. This closes a race between a `_cueHistory` snapshot
+  and the lock, and a run re-times from the raw cues as B2 wants. The lock order is `_cueGate`, then the retimer's lock.
+- **The pump may wait one chunk (pre-flight F14).** Every writer call (`AddCue`, `RemoveCue`) is made under the retimer's lock, so a
+  `Close()` that returns means no call is running or will start (the tracks can go). A run holds the lock per chunk of
+  `ChunkSize` = 32 cues (at most 64 calls), never across the whole run, so the pump's `Add` waits at most one chunk. The invariants
+  table (G, "Never freeze") is amended to say so. The time per run is logged by the App, never asserted.
+- **Runs are per track.** A newer `Begin` supersedes an older run on the **same** track only. The older run stops where it is, and
+  the newer one moves every cue once (each raw cue keeps its serial across epochs, so ids stay unique). A run on another track is
+  never stopped by it: that would leave a track half re-timed.
+- **Content starts in ids (pre-flight F24).** The id now carries the cue's content start, before the shift and the clamp. A cue
+  that straddles the origin therefore has a negative id start where M8 wrote 0: "today's ids stay byte-identical" holds for every
+  cue that starts at or after 0. M8's "event and clear both clamped to 0" tie no longer ties (the clear starts later), and it still
+  shows nothing (`The_M8_origin_tie_still_shows_the_clear`).
+- **F10.** `Add_places_at_the_tracks_offset_and_epoch` is split: before any `Begin`, a cue at 5 s is placed at 5 s with no `:e`
+  part (`Add_before_any_Begin_places_at_offset_0_and_epoch_0`); after `Begin(track, +2 s)`, at 7 s with id start 5 s and epoch 1.
+- **F11.** M8's skip and suspect cases are one `[Theory]` each in `CueRouterOffsetTests`, over Δs = +2 s and −1 s, with real
+  epoch-1 ids. Their expected values follow B4: the same outcome at both offsets for the content-time rules, plus
+  `The_skip_compares_content_starts_with_the_read_position` (half a second either side of R). The re-entry boundary is
+  `A_suspect_entered_at_a_landing_on_its_start_is_a_playback_entry`: a landing at `start + Δs` is a playback entry, one tick later
+  a re-entry. The originals in `CueRouterTests` are unchanged.
+- **F34.** `A_change_then_a_switch_before_the_settle_leaves_the_change_on_its_track` drives a `CueRetimer` and the router from
+  `book.Unapplied` after the switch, and asserts that track 3 is re-timed (epoch 1, +100 ms) and track 5 is untouched (epoch 0, the
+  same ids, no removals).
+- **The epoch filter.** `Enter`, `EnterPicture` (`PictureEntry.StaleEpoch`, the enum's last member) and `Exit` drop an id whose
+  epoch is lower than its track's; an id that doesn't parse counts as epoch 0, so tracks never re-timed behave as in M8. A newer
+  epoch than the router's is let through (the retimer bumps first; nothing of it enters before the UI step).
+- **`SetTrackTiming` on a stream that isn't a track** is ignored, as `Enter` is.
+- **`ResumeStore.SetSubtitleOffset`** follows the plan: a missing entry is created at position 0 and duration 0, a 0 removes the
+  track's value, and an entry left with no offsets at position 0 is removed. It counts as played (`LastPlayed` = now); `Clear`
+  keeps `LastPlayed`. A zero, a blank key and a missing field in the file all read as "no value". Maps handed out are read-only
+  copies.
+- **`SubtitleOffsetKey.For`** throws for a file track without its file name, rather than give it a `stream:` key (which would
+  carry the built-in −1 s floor).
+- **`SubtitleOffsetBook`.** `Step` and `Set` mark the key changed this session; `Load` doesn't, and leaves the values unapplied
+  (applied counts as 0 until `MarkApplied`), so the open re-times them. `MergeLate` returns every changed key's value, 0 included,
+  so a reset made before the key was known removes the stored value. `Unapplied` is in ordinal order.
+- **Writer failures** are logged after the lock is released and never thrown: a failed add leaves the cue off the track (no id);
+  a failed remove leaves the old cue there, where its epoch makes the router drop it.

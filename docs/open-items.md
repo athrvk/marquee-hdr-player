@@ -271,6 +271,20 @@ M9 adds an audio offset, applied by one resync seek per settled change, and a su
   not half a minute's, so the cap is ample; correct the M8 text and re-check the claim with the lead measured (the `sync: cue lead`
   line).
 
+### The subtitle offset
+
+- **B4's forward-seek miss, widened by Δs > 0.** A forward seek lands at the video keyframe K, and the demuxer reads from there.
+  The cues with a content start in `[K − Δs, K)` should be on screen at Media Foundation time K but are never read. That is the
+  missed line under "Subtitles" above, widened by the track's positive offset. A short subtitle-only read from `K − Δs` would fix
+  both.
+- **The −1 s floor on embedded tracks (ruling 17).** An embedded track's cues reach Media Foundation only as far ahead as the pump
+  reads (the cue lead: about 1.3 s on TrueHD). A larger negative offset would show lines late, or lose short ones, so
+  `SyncOffsets.SubtitleBuiltInEarliest` is −1 s. Subtitle files are added whole at open and keep −30 s. The time-based audio queue
+  above (at least 5 s) would lift the floor.
+- **The pump's `AddCue` may wait one re-time chunk** (pre-flight F14): the retimer holds its lock across one chunk of 32 cues (at
+  most 64 Media Foundation calls). The `sync: subtitle offset` line logs the time per re-time; if a track with thousands of cues makes it noticeable, shrink
+  `CueRetimer.ChunkSize`.
+
 ## Docs
 
 - Confirm that the Flaticon free licence's redistribution terms allow the app icon file in a public repository.

@@ -16,6 +16,9 @@ public enum PictureEntry
 
     /// <summary>Skipped: a suspect, an event skipped before whose end was never read.</summary>
     SkippedEndUnread,
+
+    /// <summary>Dropped: its id is of an older offset epoch than its track's (a cue a re-time removed or is replacing).</summary>
+    StaleEpoch,
 }
 
 /// <summary>
@@ -35,10 +38,10 @@ public enum PictureEntry
 /// <b>Picture cues</b> (<see cref="EnterPicture"/>): of the track's active picture cues, the one with the latest start wins
 /// (Media Foundation can re-enter cues out of order after a seek, so entry order could leave an old image up). On equal starts
 /// the higher <see cref="SubtitleCue.PictureId"/> wins, never the one entered last: ids follow read order, and Media
-/// Foundation's enter order at equal times is unspecified (an event and its clear both clamped to the origin start at 0, and
-/// the clear, read later, wins). A winning clear shows nothing. Entering a cue drops the same id and every open-ended cue
-/// with an earlier start; an open-ended cue that enters with an earlier start than an active cue is dropped at once. An
-/// event replaces the previous one, never joins it.
+/// Foundation's enter order at equal times is unspecified. (M8's case, an event and its clear both clamped to the origin, no
+/// longer ties: the ids keep their content starts, and the clear, read later, starts later.) A winning clear shows nothing.
+/// Entering a cue drops the same id and every open-ended cue with an earlier start; an open-ended cue that enters with an
+/// earlier start than an active cue is dropped at once. An event replaces the previous one, never joins it.
 /// </para>
 /// <para>
 /// <b>A landing past what was read</b> (<see cref="ClearCurrent(TimeSpan, TimeSpan?)"/>, M8): a PGS event read before a seek
@@ -61,7 +64,19 @@ public enum PictureEntry
 /// so what ends it is already on the track or read ahead of playback. With a cue in that span already added its successor
 /// is known: it is skipped this once, no suspect.
 /// Suspects and the added starts live as long as the router (replace and Retry build a new one); a landing never clears
-/// them. With no suspect, nothing changes.
+/// them. With no suspect, nothing changes. A suspect is its event, keyed by (track, picture id), not by its cue id: a
+/// re-time re-adds every cue under a new id, and the suspect must stay one.
+/// </para>
+/// <para>
+/// <b>Subtitle offsets and epochs</b> (M9, spec B2 and B4). Each track has an offset Δs and an offset epoch
+/// (<see cref="SetTrackTiming"/>, set by the UI step of a re-time, which also clears the track with <see cref="ClearTrack"/>).
+/// <see cref="Enter"/>, <see cref="EnterPicture"/> and <see cref="Exit"/> drop a cue whose id is of an older epoch than its
+/// track's (an id that doesn't parse counts as epoch 0): a cue the re-time removed may still enter once, and its removal
+/// raises its exit. Cue starts, as the ids carry them, are in <b>content time</b> (before Δs), and so are the landings and
+/// the read position (the demuxer reads from the video landing whatever Δs is). So the arm (landing past the read position),
+/// the skip (<c>start &lt;= R</c>) and a suspect's span (start, landing] compare content times. Only a suspect's re-entry
+/// asks what Media Foundation did, on its clock: <c>start + Δs &lt; latest landing</c>. A switch never re-times: each track
+/// keeps its own Δs and epoch.
 /// </para>
 /// <para>
 /// Not thread-safe: use it from one thread, the UI thread (marshal <c>CueEntered</c>/<c>CueExited</c> there first).
@@ -91,14 +106,17 @@ public sealed class CueRouter
     // Per track: the start of every picture cue added to its timed track. The source raises each cue once, so this is bounded
     // by the track's cues (a few thousand for a feature).
     private readonly Dictionary<int, SortedSet<TimeSpan>> _added = [];
-    // Events skipped by a landing past the read position whose end was never read, by cue id (see the class notes).
-    private readonly Dictionary<string, Suspect> _suspects = [];
+    // Events skipped by a landing past the read position whose end was never read, by (track, picture id) (see the class notes).
+    private readonly Dictionary<(int Stream, long PictureId), Suspect> _suspects = [];
+    // Per track: its offset epoch and its offset Δs (see the class notes); absent means 0 and zero.
+    private readonly Dictionary<int, int> _epochs = [];
+    private readonly Dictionary<int, TimeSpan> _offsets = [];
 
     private sealed record ActiveCue(string Id, string Text, int Lines, bool ReplacedByNext);
 
     private sealed record ActivePicture(string Id, TimeSpan Start, long PictureId, bool IsClear, bool OpenEnded);
 
-    private sealed record Suspect(int StreamIndex, TimeSpan Start, TimeSpan Landing);
+    private sealed record Suspect(TimeSpan Start, TimeSpan Landing);
 
     /// <param name="tracks">The subtitle tracks, in the order their timed metadata tracks were added.</param>
     public CueRouter(IReadOnlyList<SubtitleTrack> tracks)
@@ -151,7 +169,7 @@ public sealed class CueRouter
     /// </summary>
     public void Enter(int streamIndex, string id, string text, bool replacedByNext = false)
     {
-        if (!_ordinals.ContainsKey(streamIndex)) return;
+        if (!_ordinals.ContainsKey(streamIndex) || IsStale(streamIndex, id)) return;
         if (!_active.TryGetValue(streamIndex, out var cues)) _active[streamIndex] = cues = [];
         cues.RemoveAll(c => c.Id == id || c.ReplacedByNext);
         cues.Add(new ActiveCue(id, text, text.Count(ch => ch == '\n') + 1, replacedByNext));
@@ -162,15 +180,19 @@ public sealed class CueRouter
     /// A picture cue entered (its start was reached): event <paramref name="pictureId"/>, or a <paramref name="clear"/>.
     /// <paramref name="replacedByNext"/>: it came without a duration (open-ended), so a cue with a later start replaces it (it
     /// is dropped when that cue enters, and dropped at once when one is already active). A skipped cue changes nothing; the
-    /// result says whether and why it was skipped (see the class notes).
+    /// result says whether and why it was skipped (see the class notes). <paramref name="start"/> is the id's content start.
     /// </summary>
     public PictureEntry EnterPicture(int streamIndex, string id, TimeSpan start, long pictureId, bool clear, bool replacedByNext)
     {
         if (!_ordinals.ContainsKey(streamIndex)) return PictureEntry.Entered;
-        if (_suspects.ContainsKey(id) && _latestLanding is { } landed && start < landed) return PictureEntry.SkippedEndUnread;
+        if (IsStale(streamIndex, id)) return PictureEntry.StaleEpoch;
+        // The re-entry test is on Media Foundation's clock: the cue entered at start + Δs.
+        var suspect = (streamIndex, pictureId);
+        if (_suspects.ContainsKey(suspect) && _latestLanding is { } landed && start + OffsetOf(streamIndex) < landed)
+            return PictureEntry.SkippedEndUnread;
         if (!clear && replacedByNext && ReadBeforeTheSeek(start))
         {
-            if (!AddedAfter(streamIndex, start, _skipLanding)) _suspects[id] = new Suspect(streamIndex, start, _skipLanding);
+            if (!AddedAfter(streamIndex, start, _skipLanding)) _suspects[suspect] = new Suspect(start, _skipLanding);
             return PictureEntry.SkippedPastRead;
         }
         if (!_pictures.TryGetValue(streamIndex, out var cues)) _pictures[streamIndex] = cues = [];
@@ -182,7 +204,7 @@ public sealed class CueRouter
     }
 
     /// <summary>
-    /// A picture cue (an event or a clear) starting at <paramref name="start"/> (cue timeline) was added to the track's timed
+    /// A picture cue (an event or a clear) starting at <paramref name="start"/> (content time) was added to the track's timed
     /// track: it resolves the track's suspects whose span (start, landing] holds it (see the class notes).
     /// </summary>
     public void NotePictureAdded(int streamIndex, TimeSpan start)
@@ -191,13 +213,17 @@ public sealed class CueRouter
         if (!_added.TryGetValue(streamIndex, out var starts)) _added[streamIndex] = starts = [];
         starts.Add(start);
         if (_suspects.Count == 0) return;
-        foreach (var (id, suspect) in _suspects.ToList())
-            if (suspect.StreamIndex == streamIndex && suspect.Start < start && start <= suspect.Landing) _suspects.Remove(id);
+        foreach (var (key, suspect) in _suspects.ToList())
+            if (key.Stream == streamIndex && suspect.Start < start && start <= suspect.Landing) _suspects.Remove(key);
     }
 
-    /// <summary>A cue (text or picture) exited (its end was reached). Ignored unless it is one of its track's active cues.</summary>
+    /// <summary>
+    /// A cue (text or picture) exited (its end was reached, or it was removed). Ignored unless it is one of its track's active
+    /// cues, and for an id of an older epoch than its track's.
+    /// </summary>
     public void Exit(int streamIndex, string id)
     {
+        if (IsStale(streamIndex, id)) return;
         bool removed = _active.TryGetValue(streamIndex, out var texts) && texts.RemoveAll(c => c.Id == id) > 0;
         removed |= _pictures.TryGetValue(streamIndex, out var pictures) && pictures.RemoveAll(c => c.Id == id) > 0;
         if (removed && _presented == streamIndex) Update(Compose(streamIndex), Winner(streamIndex));
@@ -206,8 +232,8 @@ public sealed class CueRouter
     /// <summary>
     /// A seek landed at <paramref name="landing"/>: <see cref="ClearCurrent()"/>, then, when the landing is past
     /// <paramref name="readPosition"/>, the skip for this landing is armed (see the class notes). The landing is also the
-    /// latest one, which tells a suspect's re-entry from its playback entry. Both are on the cue timeline
-    /// (Media Foundation's 0-based one, the cues' <c>start</c>). <paramref name="readPosition"/> is the latest subtitle packet
+    /// latest one, which tells a suspect's re-entry from its playback entry. Both are on the 0-based timeline, unshifted by any
+    /// subtitle offset: content time, as the cue ids' starts. <paramref name="readPosition"/> is the latest subtitle packet
     /// time read before the seek (<see cref="Playback.MarqueeSource.SeekLanded"/>), or null when none was: nothing is skipped
     /// then.
     /// </summary>
@@ -236,6 +262,37 @@ public sealed class CueRouter
     /// failed, which has no landing to judge.
     /// </summary>
     public void DisarmSkip() => _skipReadBefore = null;
+
+    /// <summary>
+    /// A re-time of the track began (its UI step, before the first cue is removed): records its new
+    /// <paramref name="epoch"/> and offset <paramref name="offset"/>, then <see cref="ClearTrack"/>. From now on the track's
+    /// cues of older epochs are dropped. An offset change is not a landing: the skip, the latest landing and the suspects stay.
+    /// A stream that isn't one of the tracks is ignored.
+    /// </summary>
+    public void SetTrackTiming(int streamIndex, int epoch, TimeSpan offset)
+    {
+        if (!_ordinals.ContainsKey(streamIndex)) return;
+        _epochs[streamIndex] = epoch;
+        _offsets[streamIndex] = offset;
+        ClearTrack(streamIndex);
+    }
+
+    /// <summary>
+    /// Forgets the track's active text and pictures only (the screen blanks when it is presented). Unlike
+    /// <see cref="ClearCurrent()"/>, other tracks, the skip, the latest landing and the suspects are untouched.
+    /// </summary>
+    public void ClearTrack(int streamIndex)
+    {
+        bool had = _active.Remove(streamIndex) | _pictures.Remove(streamIndex);
+        if (had && _presented == streamIndex) Update(null, null);
+    }
+
+    /// <summary>The track's offset Δs (zero before any re-time, and for a stream that isn't a track).</summary>
+    public TimeSpan OffsetOf(int streamIndex) => _offsets.GetValueOrDefault(streamIndex);
+
+    /// <summary>Whether <paramref name="id"/> is of an older epoch than its track's (an id that doesn't parse is epoch 0).</summary>
+    private bool IsStale(int streamIndex, string id) =>
+        _epochs.TryGetValue(streamIndex, out int epoch) && epoch > 0 && (CueId.Parse(id)?.Epoch ?? 0) < epoch;
 
     /// <summary>
     /// Whether a picture cue starting at <paramref name="start"/> was read before a seek that landed past the read position

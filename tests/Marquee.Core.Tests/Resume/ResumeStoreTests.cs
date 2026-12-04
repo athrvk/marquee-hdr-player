@@ -85,6 +85,163 @@ public class ResumeStoreTests : IDisposable
         Assert.Equal(Pos, new ResumeStore(FilePath, _clock).Get(key)?.Position);
     }
 
+    // ---- Per-track subtitle offsets (M9, spec B1) ----
+
+    private static readonly ResumeKey Film = new("Northbound.S01E03.mkv", 1234);
+
+    private static List<(string, TimeSpan)> Offsets(ResumeEntry? entry) =>
+        [.. (entry?.SubtitleOffsets ?? new Dictionary<string, TimeSpan>())
+            .OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => (e.Key, e.Value))];
+
+    [Fact]
+    public void The_map_survives_Save()
+    {
+        var store = new ResumeStore(FilePath, _clock);
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.FromMilliseconds(-800));
+        store.SetSubtitleOffset(Film, "file:Northbound.S01E03.en.srt", TimeSpan.FromSeconds(2));
+
+        store.Save(Film, Pos, Dur);
+
+        var expected = new[] { ("file:Northbound.S01E03.en.srt", TimeSpan.FromSeconds(2)), ("stream:3", TimeSpan.FromMilliseconds(-800)) };
+        Assert.Equal(expected, Offsets(store.Get(Film)));
+        Assert.Equal(Pos, store.Get(Film)?.Position);
+        Assert.Equal(expected, Offsets(new ResumeStore(FilePath, _clock).Get(Film)));
+    }
+
+    [Fact]
+    public void Clear_keeps_an_entry_with_offsets_at_position_0()
+    {
+        var store = new ResumeStore(FilePath, _clock);
+        store.Save(Film, Pos, Dur);
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.FromSeconds(1));
+        var lastPlayed = store.Get(Film)!.LastPlayed;
+        _clock.Advance(TimeSpan.FromHours(2));
+
+        store.Clear(Film);
+
+        foreach (var reader in new[] { store, new ResumeStore(FilePath, _clock) })
+        {
+            var kept = reader.Get(Film);
+            Assert.NotNull(kept);
+            Assert.Equal(TimeSpan.Zero, kept.Position);
+            Assert.Equal(Dur, kept.Duration);
+            Assert.Equal(lastPlayed, kept.LastPlayed);
+            Assert.Equal(new[] { ("stream:3", TimeSpan.FromSeconds(1)) }, Offsets(kept));
+        }
+    }
+
+    [Fact]
+    public void Clear_without_offsets_removes_the_entry()
+    {
+        var store = new ResumeStore(FilePath, _clock);
+        store.Save(Film, Pos, Dur);
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.FromSeconds(1));
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.Zero); // the map is empty again
+
+        store.Clear(Film);
+
+        Assert.Null(store.Get(Film));
+        Assert.Null(new ResumeStore(FilePath, _clock).Get(Film));
+    }
+
+    [Fact]
+    public void An_old_file_reads_an_empty_map()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(FilePath,
+            "{\"Entries\":[{\"FileName\":\"Northbound.S01E03.mkv\",\"Length\":1234,\"PositionTicks\":25300000000,"
+            + "\"DurationTicks\":66410000000,\"LastPlayed\":\"2025-12-31T00:00:00+00:00\"}]}");
+
+        var entry = new ResumeStore(FilePath, _clock).Get(Film);
+
+        Assert.NotNull(entry);
+        Assert.Equal(Pos, entry.Position);
+        Assert.Empty(Offsets(entry));
+        Assert.True(entry.SubtitleOffsets is null or { Count: 0 });
+    }
+
+    [Fact]
+    public void SetSubtitleOffset_creates_and_zero_removes()
+    {
+        var store = new ResumeStore(FilePath, _clock);
+
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.FromMilliseconds(500));
+        var created = store.Get(Film);
+        Assert.NotNull(created);
+        Assert.Equal((TimeSpan.Zero, TimeSpan.Zero), (created.Position, created.Duration));
+        Assert.Equal(_clock.GetUtcNow(), created.LastPlayed);
+        Assert.Equal(new[] { ("stream:3", TimeSpan.FromMilliseconds(500)) }, Offsets(created));
+
+        store.SetSubtitleOffset(Film, "stream:4", TimeSpan.FromMilliseconds(-300));
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.Zero);
+        Assert.Equal(new[] { ("stream:4", TimeSpan.FromMilliseconds(-300)) }, Offsets(store.Get(Film)));
+
+        // The last offset gone from an entry at position 0: nothing is left to remember.
+        store.SetSubtitleOffset(Film, "stream:4", TimeSpan.Zero);
+        Assert.Null(store.Get(Film));
+        Assert.Null(new ResumeStore(FilePath, _clock).Get(Film));
+
+        // A zero for an entry with a position keeps the entry; a zero with no entry creates none.
+        store.Save(Film, Pos, Dur);
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.FromSeconds(1));
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.Zero);
+        Assert.Equal(Pos, store.Get(Film)?.Position);
+        Assert.Empty(Offsets(store.Get(Film)));
+        var other = new ResumeKey("Glass Orchard.mkv", 99);
+        store.SetSubtitleOffset(other, "stream:3", TimeSpan.Zero);
+        Assert.Null(store.Get(other));
+    }
+
+    [Fact]
+    public void A_handed_out_map_never_changes()
+    {
+        var store = new ResumeStore(FilePath, _clock);
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.FromSeconds(1));
+        var before = store.Get(Film)!.SubtitleOffsets!;
+
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.FromSeconds(2));
+        store.SetSubtitleOffset(Film, "stream:4", TimeSpan.FromSeconds(3));
+
+        Assert.Equal(new[] { ("stream:3", TimeSpan.FromSeconds(1)) }, before.Select(e => (e.Key, e.Value)));
+    }
+
+    [Fact]
+    public void A_kept_entry_ages_in_the_LRU()
+    {
+        var store = new ResumeStore(FilePath, _clock);
+        store.Save(Film, Pos, Dur);
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.FromSeconds(1));
+        store.Clear(Film);
+        Assert.NotNull(store.Get(Film));
+
+        for (var i = 0; i < ResumeStore.Capacity; i++)
+        {
+            _clock.Advance(TimeSpan.FromSeconds(1));
+            store.Save(new ResumeKey($"f{i}.mkv", 100), Pos, Dur);
+        }
+
+        Assert.Null(store.Get(Film));
+        Assert.Null(new ResumeStore(FilePath, _clock).Get(Film));
+    }
+
+    [Fact]
+    public void The_map_round_trips_on_disk_as_ticks()
+    {
+        var store = new ResumeStore(FilePath, _clock);
+        store.Save(new ResumeKey("Glass Orchard.mkv", 99), Pos, Dur); // no offsets: no field written
+        store.SetSubtitleOffset(Film, "stream:3", TimeSpan.FromMilliseconds(-800));
+
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(FilePath));
+        var entries = doc.RootElement.GetProperty("Entries").EnumerateArray().ToList();
+        var film = entries.Single(e => e.GetProperty("FileName").GetString() == Film.FileName);
+        var map = film.GetProperty("SubtitleOffsets");
+        Assert.Equal(TimeSpan.FromMilliseconds(-800).Ticks, map.GetProperty("stream:3").GetInt64());
+        var plain = entries.Single(e => e.GetProperty("FileName").GetString() == "Glass Orchard.mkv");
+        Assert.False(plain.TryGetProperty("SubtitleOffsets", out _));
+
+        Assert.Equal(new[] { ("stream:3", TimeSpan.FromMilliseconds(-800)) }, Offsets(new ResumeStore(FilePath, _clock).Get(Film)));
+    }
+
     [Fact]
     public void Locked_file_does_not_throw()
     {

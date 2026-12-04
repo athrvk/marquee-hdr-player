@@ -1048,3 +1048,38 @@ flowchart LR
 - **The proof line.** After serving a generation's first audio sample, `MarqueeSource` logs `sync: generation <g>: audio offset <±ms>
   ms in effect, first audio sample stream <t> served <t> (start <t>)` when the offset isn't 0 or changed. All three times are on
   the 0-based timeline, and served minus stream is Δa, so an agent can prove the shift in either direction.
+
+### The subtitle offset
+
+Each subtitle track has its own offset Δs (ruling 14) and an **offset epoch**. A cue is placed on its Media Foundation track at
+`content start + Δs`, clamped to the origin **after** the shift. Its id (`CueId`) keeps the **content** start, its serial and, once
+the track has been re-timed, `:e<epoch>`. A changed Δs is applied by removing the track's cues and adding them again under the next
+epoch (spec B2). The pieces are `CueRetimer` (Core, thread-safe), `CueRouter` (UI thread) and `SubtitleOffsetBook` (UI thread, the
+wanted and applied values per track key).
+
+```mermaid
+flowchart LR
+    K["G / H / menu / driver<br/>(shown track)"] --> B["SubtitleOffsetBook:<br/>the track's wanted Δs"]
+    B --> T["SyncSettle 500 ms<br/>→ UI: every Unapplied key"]
+    T --> BG["retimer.Begin(track, Δs)<br/>retimer lock, short:<br/>epoch e+1, Δs, snapshot of the raw cues<br/>(an older run on the track: superseded)"]
+    BG --> RT["router.SetTrackTiming(track, e+1, Δs)<br/>→ ClearTrack: skip, landing, suspects kept<br/>stale-epoch Enter / Exit dropped from now on"]
+    RT --> W["MTA worker: Step until false<br/>retimer lock per chunk of 32:<br/>Remove(old id), Add(start + Δs, clamp)"]
+    P["pump thread, under _cueGate:<br/>retimer.Add(raw)"] --> PL["placed at the track's current Δs and epoch<br/>(not in a run's snapshot: never twice)"]
+    W --> SH["Media Foundation enters the e+1 cues<br/>→ router shows them"]
+    W --> S["book.MarkApplied; ResumeStore.SetSubtitleOffset<br/>(not in scripted runs)"]
+```
+
+- **Raw cues.** `CueRetimer.Add` records every cue in content time, including the ones a negative Δs drops (ended before 0), and
+  re-times from these. So a cue dropped or clamped at Δs < 0 comes back at its real start when Δs moves back towards 0.
+- **Locks.** The order is the source's `_cueGate`, then the retimer's lock. Every writer call (`AddCue`, `RemoveCue`) is made under
+  the retimer's lock, so the pump's `Add` waits at most one chunk (at most 64 Media Foundation calls). `Close()` takes the lock: once
+  it returns, no writer call is running or will start. `OffsetOf` and `EpochOf` never wait.
+- **Runs.** A newer `Begin` on the same track supersedes an older run, which stops where it is; the newer run moves every cue once,
+  including the ones the older run had moved. A run on another track is left alone. A switch never re-times.
+- **Removal.** Task 1 found that removing a cue raises its `CueExited`, and that a cue removed before it enters may still enter once.
+  The router drops both by epoch (an id that doesn't parse counts as epoch 0). `CueRetimer.RemoveOld` is true.
+- **The router's clocks (spec B4).** Cue starts, landings and the read position are content time, so M8's arm, skip and suspect
+  span don't change with Δs. Only a suspect's re-entry is on Media Foundation's clock: `start + Δs < latest landing`. Suspects are
+  keyed by (track, picture id), which a re-time keeps.
+- **Stored offsets.** The resume entry keeps a map of track key (`stream:<n>`, `file:<name>`) to ticks, non-zero values only.
+  `Save` keeps it, and `Clear` keeps an entry with offsets at position 0, so finishing a film doesn't lose them.

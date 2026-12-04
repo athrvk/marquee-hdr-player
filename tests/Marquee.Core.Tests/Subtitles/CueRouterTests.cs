@@ -881,4 +881,17 @@ public class CueRouterTests
         // The same event start under another id (another cue) is not the suspect.
         Assert.Equal(PictureEntry.Entered, router.EnterPicture(A, "l2b", S(104), 4, clear: false, replacedByNext: true));
     }
+
+    [Fact]
+    public void A_suspect_is_known_by_its_track_and_picture_id_not_its_cue_id()
+    {
+        // M9: a re-time re-adds every cue under a new id (spec B2), so a suspect is its event (track, picture id), whatever id
+        // the cue carries.
+        var router = SkipL2(out _);
+        router.ClearCurrent(landing: S(120), readPosition: null);
+
+        Assert.Equal(PictureEntry.SkippedEndUnread, router.EnterPicture(A, "l2-readded", S(104), 2, clear: false, replacedByNext: true));
+        // The same picture id on another track is another event.
+        Assert.Equal(PictureEntry.Entered, router.EnterPicture(B, "b2", S(104), 2, clear: false, replacedByNext: true));
+    }
 }
