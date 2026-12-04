@@ -262,4 +262,33 @@ public class ContextMenuModelTests
     [InlineData(Card.Error, true, false)]
     public void OpensOn_truth_table(Card card, bool panelOpen, bool expected) =>
         Assert.Equal(expected, ContextMenuModel.OpensOn(card, panelOpen));
+
+    // ---- M10: the update item ----
+
+    [Fact]
+    public void The_update_item_is_last_after_a_separator_with_the_version()
+    {
+        var m = ContextMenuModel.Build(true, true, [], false, false, updateVersion: "0.10.1");
+        Assert.True(m[^2].IsSeparator);
+        Assert.Equal("Update to Marquee 0.10.1\u2026", m[^1].Label);
+        Assert.Equal(MenuAction.Update, m[^1].Action);
+        Assert.True(m[^1].Enabled);
+    }
+
+    [Fact]
+    public void The_update_item_stays_last_with_sync_and_chapters()
+    {
+        var m = ContextMenuModel.Build(true, true, TwoTrackRows(), false, false, new MenuSync(true, TimeSpan.Zero, true, TimeSpan.Zero),
+            chapters: FourChapters(0), updateVersion: "0.10.1");
+        Assert.Equal(MenuAction.Update, m[^1].Action);
+        Assert.Equal(MenuAction.ToggleStats, m[^3].Action);
+    }
+
+    [Fact]
+    public void No_update_item_without_a_version()
+    {
+        Assert.DoesNotContain(Menu(), i => i.Action == MenuAction.Update);
+        Assert.DoesNotContain(ContextMenuModel.Build(true, true, [], false, false, updateVersion: null), i => i.Action == MenuAction.Update);
+        Assert.Equal(Menu().Select(m => m.Label), ContextMenuModel.Build(true, true, TwoTrackRows(), false, false, updateVersion: "").Select(m => m.Label));
+    }
 }

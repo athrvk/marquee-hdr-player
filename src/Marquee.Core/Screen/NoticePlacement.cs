@@ -9,7 +9,7 @@ public enum NoticeSpot
     BelowCard,
     /// <summary>Under the buffering line in its own place.</summary>
     BelowBuffering,
-    /// <summary>Under the first-run card.</summary>
+    /// <summary>Under the first-run card, or the update card (it places like it; the view picks the open card's bottom).</summary>
     BelowSetupCard,
     /// <summary>Under the buffering line, which is itself under the first-run card.</summary>
     BelowSetupCardAndBuffering,
@@ -23,7 +23,7 @@ public static class NoticePlacement
     /// The opening line takes the buffering line's place (<see cref="ScreenState.WaitLine"/>), so the notice goes under it too.
     /// </summary>
     public static NoticeSpot For(ScreenState state) =>
-        state.SetupCard ? state.WaitLine is not null ? NoticeSpot.BelowSetupCardAndBuffering : NoticeSpot.BelowSetupCard
+        state.SetupCard || state.UpdateCard ? state.WaitLine is not null ? NoticeSpot.BelowSetupCardAndBuffering : NoticeSpot.BelowSetupCard
         : state.Card == Card.Paused ? NoticeSpot.BelowCard
         : state.WaitLine is not null ? NoticeSpot.BelowBuffering
         : NoticeSpot.Top;

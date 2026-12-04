@@ -14,6 +14,10 @@ public enum Card { None, Paused, Finished, Error }
 /// the Finished or Paused card and the notice; the buffering line still shows, placed below it. <see cref="Card"/> is
 /// unchanged by it: the keys still act on the card under it.
 /// </param>
+/// <param name="UpdateCard">
+/// The update card shows (M10). Precedence as <paramref name="SetupCard"/>: Error &gt; the update card &gt; Finished and Paused.
+/// The app never opens it together with the first-run card. <see cref="Card"/> is unchanged by it.
+/// </param>
 /// <param name="OpeningLine">
 /// The opening line (after M6 acceptance): <see cref="ScreenModel.OpeningText"/> once an open has waited
 /// <see cref="ScreenModel.OpeningLineDelay"/> without the item opening, <see cref="ScreenModel.WaitingForStreamText"/> once the
@@ -23,7 +27,7 @@ public enum Card { None, Paused, Finished, Error }
 /// </param>
 public sealed record ScreenState(
     Card Card, bool Dim, bool BarVisible, bool CursorVisible, bool BufferingLine, string? Notice, string? ErrorMessage,
-    bool Retrying = false, bool SetupCard = false, string? OpeningLine = null)
+    bool Retrying = false, bool SetupCard = false, string? OpeningLine = null, bool UpdateCard = false)
 {
     /// <summary>The text in the buffering line's place: "Buffering…", an opening text, or null when the place is empty.</summary>
     public string? WaitLine => BufferingLine ? ScreenModel.BufferingText : OpeningLine;
@@ -67,7 +71,7 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     private readonly object _gate = new();
     private bool _started, _userPaused, _buffering, _ended;
     private PlayIntent _intent; // paused: the player reports Paused and no Play is pending
-    private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying, _ready, _setupCard;
+    private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying, _ready, _setupCard, _updateCard, _noticeCalmOnly;
     // The opening phase: an open is under way (until the item opens, or an error card ends it); its second has passed; the
     // source reported a stall during it.
     private bool _opening, _openingDue, _openStalled;
@@ -264,11 +268,30 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     /// </summary>
     public void SetSetupCardOpen(bool open) => Update(() => _setupCard = open);
 
+    /// <summary>
+    /// The update card is open (true) or closed (M10): it shows unless the error card does (<see cref="ScreenState.UpdateCard"/>),
+    /// and the cursor stays while it is open, for its buttons.
+    /// </summary>
+    public void SetUpdateCardOpen(bool open) => Update(() => _updateCard = open);
+
     public void ShowNotice(string text) => ShowNotice(text, NoticeLife);
 
     public void ShowNotice(string text, TimeSpan life) => Update(() =>
     {
         _notice = text;
+        _noticeCalmOnly = false;
+        Restart(ref _noticeTimer, ref _noticeEpoch, life, OnNoticeElapsed);
+    });
+
+    /// <summary>
+    /// A notice that only a calm screen holds (M10): it is dropped at the first state change where nothing calm holds it, that is
+    /// where there is no ready screen and the card is <see cref="Card.None"/> (playback runs), as well as at the end of
+    /// <paramref name="life"/>. Called with no calm screen, it is dropped at once.
+    /// </summary>
+    public void ShowCalmNotice(string text, TimeSpan life) => Update(() =>
+    {
+        _notice = text;
+        _noticeCalmOnly = true;
         Restart(ref _noticeTimer, ref _noticeEpoch, life, OnNoticeElapsed);
     });
 
@@ -328,14 +351,15 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
         bool bar = !_ready && (_pointerActive || paused || _overBar || _panelOpen) && card is not (Card.Finished or Card.Error);
         // The cursor shows wherever there is something to click: the cards' buttons, the open panel, the bar under the pointer,
         // the ready screen and the first-run card.
-        bool cursor = _pointerActive || card != Card.None || _panelOpen || _overBar || _ready || _setupCard;
+        bool cursor = _pointerActive || card != Card.None || _panelOpen || _overBar || _ready || _setupCard || _updateCard;
         bool buffering = _buffering && card == Card.None;
         // The opening line: in the buffering line's place, never with it, and under any card (as the buffering line is).
         string? opening = _opening && _openingDue && !buffering && card == Card.None && !_ready
             ? _openStalled ? WaitingForStreamText : OpeningText
             : null;
         return new ScreenState(card, card != Card.None, bar, cursor, buffering, _notice,
-            _retrying ? ReconnectingLine : _error, _retrying, SetupCard: _setupCard && card != Card.Error, OpeningLine: opening);
+            _retrying ? ReconnectingLine : _error, _retrying, SetupCard: _setupCard && card != Card.Error, OpeningLine: opening,
+            UpdateCard: _updateCard && card != Card.Error);
     }
 
     private void Update(Action apply)
@@ -346,9 +370,19 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
             if (_disposed) return;
             var before = Compute();
             apply();
+            DropCalmNotice();
             changed = before != Compute();
         }
         if (changed) Changed?.Invoke();
+    }
+
+    /// <summary>A calm-only notice goes when nothing calm holds it: no ready screen, and no card.</summary>
+    private void DropCalmNotice()
+    {
+        if (!_noticeCalmOnly || _notice is null || _ready) return;
+        if (Compute().Card != Card.None) return;
+        _notice = null;
+        _noticeCalmOnly = false;
     }
 
     private void Restart(ref ITimer? timer, ref int epoch, TimeSpan due, Action<int> onElapsed)

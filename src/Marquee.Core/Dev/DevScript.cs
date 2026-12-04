@@ -12,7 +12,16 @@ public enum DevStepKind
     SubtitleOffset,
     /// <summary><c>chapter</c> (M9): PgDn / PgUp, or the menu's pick of a chapter.</summary>
     Chapter,
+    /// <summary><c>update-offer</c> (M10): the dev feed's offer is checked for now (the window's check, as the daily one).</summary>
+    UpdateOffer,
+    /// <summary><c>update-card</c> (M10): opens the update card, as the menu item does.</summary>
+    UpdateCard,
+    /// <summary><c>update-choose</c> (M10): picks a button of the open update card (<see cref="DevStep.Pick"/>).</summary>
+    UpdateChoose,
 }
+
+/// <summary>Which button an <c>update-choose</c> step picks: "Update and restart" or "Install and restart", Skip this version, Not now, the release page.</summary>
+public enum DevUpdatePick { None, Update, Skip, NotNow, Page }
 
 /// <summary>
 /// What an <c>audio-offset</c>, <c>subtitle-offset</c> or <c>chapter</c> step does: a step (<see cref="Earlier"/>,
@@ -40,7 +49,7 @@ public enum DevMove { None, Earlier, Later, Reset, Set, Next, Prev, Number }
 /// </summary>
 public sealed record DevStep(int Line, TimeSpan? At, DevStepKind Kind, string Text, TimeSpan Time = default,
     bool Forward = false, int? Stream = null, bool On = false, int Width = 0, int Height = 0, string? Name = null,
-    DevMove Move = DevMove.None, int Value = 0, bool NoWait = false);
+    DevMove Move = DevMove.None, int Value = 0, bool NoWait = false, DevUpdatePick Pick = DevUpdatePick.None);
 
 /// <summary>The first error in a dev script: its line (1-based) and why.</summary>
 public sealed record DevScriptError(int Line, string Reason);
@@ -58,7 +67,8 @@ public sealed record DevScriptParse(IReadOnlyList<DevStep> Steps, DevScriptError
 /// <c>fullscreen on</c> / <c>fullscreen off</c>, <c>state</c>, <c>stats</c>, <c>snap &lt;name&gt;</c>, <c>wait &lt;seconds&gt;</c>,
 /// <c>quit</c>; and (M9) <c>audio-offset</c> / <c>subtitle-offset</c> with <c>earlier</c>, <c>later</c>, <c>reset</c> or a
 /// signed whole number of milliseconds (<c>+0</c>, <c>-150</c>, <c>+2000</c>), and <c>chapter next</c> / <c>prev</c> /
-/// <c>&lt;n&gt;</c> (n ≥ 1, no sign). <c>seek</c>, <c>skip</c> and the offsets take a trailing <c>nowait</c>.
+/// <c>&lt;n&gt;</c> (n ≥ 1, no sign). <c>seek</c>, <c>skip</c> and the offsets take a trailing <c>nowait</c>. And (M10)
+/// <c>update-offer</c>, <c>update-card</c> and <c>update-choose &lt;update|skip|notnow|page&gt;</c>.
 /// </para>
 /// <para>
 /// A time is seconds (<c>95</c>, <c>95.5</c>), <c>mm:ss</c> or <c>hh:mm:ss[.fff]</c> (the last part may have a fraction;
@@ -208,6 +218,19 @@ public static class DevScript
                 if (!AllDigits(arg) || !int.TryParse(arg, NumberStyles.None, CultureInfo.InvariantCulture, out var n) || n < 1)
                     return Fail($"bad chapter \"{arg}\": chapter takes next, prev or a number from 1 (no sign)");
                 return Ok(step with { Kind = DevStepKind.Chapter, Move = DevMove.Number, Value = n });
+            }
+            case "update-offer" or "update-card":
+            {
+                if (Arity(0, "") is { } f) return f;
+                return Ok(step with { Kind = keyword == "update-offer" ? DevStepKind.UpdateOffer : DevStepKind.UpdateCard });
+            }
+            case "update-choose":
+            {
+                if (Arity(1, "update, skip, notnow or page") is { } f) return f;
+                DevUpdatePick pick = Is(args[0], "update") ? DevUpdatePick.Update : Is(args[0], "skip") ? DevUpdatePick.Skip
+                    : Is(args[0], "notnow") ? DevUpdatePick.NotNow : Is(args[0], "page") ? DevUpdatePick.Page : DevUpdatePick.None;
+                if (pick == DevUpdatePick.None) return Fail($"bad choice \"{args[0]}\": update-choose takes update, skip, notnow or page");
+                return Ok(step with { Kind = DevStepKind.UpdateChoose, Pick = pick });
             }
             default:
                 return Fail($"unknown step \"{words[next]}\"");

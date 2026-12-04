@@ -113,4 +113,12 @@ public class LogMaskerTests
     {
         Assert.Equal("seek to 12.5 s", LogMasker.Mask("seek to 12.5 s", null));
     }
+
+    [Fact]
+    public void Update_lines_mask_the_profile()
+    {
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).TrimEnd('\\');
+        var line = $"update: downloading to {profile}\\AppData\\Local\\Marquee\\updates\\x.part";
+        Assert.Equal("update: downloading to ~\\AppData\\Local\\Marquee\\updates\\x.part", LogMasker.Mask(line, profile));
+    }
 }

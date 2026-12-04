@@ -29,4 +29,13 @@ public class NoticePlacementTests
     [Fact]
     public void The_setup_card_outranks_the_paused_card_it_hides() =>
         Assert.Equal(NoticeSpot.BelowSetupCard, NoticePlacement.For(State(Card.Paused, setup: true)));
+
+    [Fact]
+    public void Under_the_update_card_like_the_setup_card()
+    {
+        var plain = new ScreenState(Card.None, false, false, false, false, "n", null, UpdateCard: true);
+        Assert.Equal(NoticeSpot.BelowSetupCard, NoticePlacement.For(plain));
+        Assert.Equal(NoticeSpot.BelowSetupCard, NoticePlacement.For(plain with { Card = Card.Paused }));
+        Assert.Equal(NoticeSpot.BelowSetupCardAndBuffering, NoticePlacement.For(plain with { BufferingLine = true }));
+    }
 }
