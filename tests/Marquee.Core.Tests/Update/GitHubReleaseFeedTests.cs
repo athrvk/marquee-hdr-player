@@ -135,6 +135,33 @@ public sealed class GitHubReleaseFeedTests
         Assert.Equal("bad tag_name", r.Detail);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_forged_asset_name_never_reaches_the_log_or_the_detail(bool urlMatchesTheForgedName)
+    {
+        const string forged = "Marquee-\nupdate: forged line-setup.exe";
+        var body = Body();
+        var setup = SetupAsset(body);
+        setup["name"] = forged;
+        setup["browser_download_url"] = urlMatchesTheForgedName ? GitHubReleaseFeed.AssetUrl(Tag, forged) : "https://elsewhere.test/x";
+        var r = await Get(body);
+
+        // A wrong URL rejects the release; a matching one is another version's installer, so no setup asset is taken.
+        if (urlMatchesTheForgedName)
+        {
+            Assert.Equal(FeedOutcome.Release, r.Outcome);
+            Assert.Null(r.Release!.Setup);
+        }
+        else
+        {
+            Assert.Equal(FeedOutcome.NoRelease, r.Outcome);
+        }
+        Assert.DoesNotContain("forged", r.Detail);
+        Assert.All(_log, line => Assert.DoesNotContain("forged", line));
+        Assert.All(_log, line => Assert.DoesNotContain('\n', line));
+    }
+
     [Fact]
     public async Task A_foreign_html_url_gives_none()
     {
