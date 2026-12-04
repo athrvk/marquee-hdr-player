@@ -399,7 +399,7 @@ public sealed partial class MainWindow
         return string.Create(inv,
             $"dev script: state pos={DevPosition()} playing={Bool(playing)} picture={picture} overlay={drawn} text={text} " +
             $"bar={Bool(_view.BarShown)} fullscreen={Bool(fullscreen)} host={hostWidth:0.##}x{hostHeight:0.##} video={video} " +
-            $"audio={audio} subtitle={subtitle}");
+            $"audio={audio} subtitle={subtitle} awake={Bool(_awake.Held)}");
     }
 
     static string DevRect(PixelRect r) =>

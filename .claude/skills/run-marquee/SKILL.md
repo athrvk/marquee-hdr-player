@@ -61,6 +61,7 @@ What to look for in the log:
 | `picture: shown event …`, `picture: re-placed event …`, `picture: held event …`, `picture: images arrived …`, `picture: cleared (stream n)` | **Only with `--log`.** The picture on screen: the images' host rectangles (`[x,y,w,h; …]`), the host size and the bar's height (`bar 0` hidden); `re-placed … for the bar (shown\|hidden[, unmoved])` is the lift; `held` means no video size yet; `no images in the store` means the store dropped the event |
 | `dev pictures: <step>` | The `MARQUEE_DEV_PICTURES=1` script's steps (Debug only, see below) |
 | `dev script: …` | The `MARQUEE_DEV_SCRIPT` driver's steps, completions, `state` and `stats` lines (Debug only, see "Scripted runs") |
+| `display: kept awake (playing)`, `display: released (<reason>)` | The display is held awake while playing (any window state, not minimised) and released on pause, the Finished or error card, no item, a minimised window and the close; transitions only, the reason is `paused`, `ended or failed`, `no item`, `minimised` or `closing` |
 | `activation:` | A redirected launch (the running instance logs it), or one kept for a relaunch while closing |
 
 ## Keys and mouse (M4)
@@ -130,11 +131,11 @@ A scripted run never touches the owner's app data: there is no resume (nothing r
 Cinemeta lookup (the cards show the cleaned file name, and the cache is not written). The state line has a fixed form:
 
 ```
-dev script: state pos=<s.fff> playing=<bool> picture=<none|event <id> stream <s> start <s.fff>> overlay=<none|<id> [x,y,w,h; …]> text=<none|"…"> bar=<bool> fullscreen=<bool> host=<w>x<h> video=<x,y,w,h|none> audio=<idx|none> subtitle=<idx|off>
+dev script: state pos=<s.fff> playing=<bool> picture=<none|event <id> stream <s> start <s.fff>> overlay=<none|<id> [x,y,w,h; …]> text=<none|"…"> bar=<bool> fullscreen=<bool> host=<w>x<h> video=<x,y,w,h|none> audio=<idx|none> subtitle=<idx|off> awake=<bool>
 ```
 
 `picture` is the router's current picture, `overlay` what `PictureOverlay` draws (host rectangles), `text` the subtitle line (60
-characters at most, quotes escaped), `video` the picture's rectangle (`PicturePlacement.PictureRect`), `playing` the play intent (no
+characters at most, quotes escaped), `video` the picture's rectangle (`PicturePlacement.PictureRect`), `awake` whether the display is held awake (`DisplayAwake`), `playing` the play intent (no
 card up).
 
 Run it with `dev-run.ps1` (next to this file). It launches the exe with `--log` and the variable set for that process only, tails

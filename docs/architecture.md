@@ -66,7 +66,7 @@ The rule of thumb: **every decision lives in Core and is unit-tested**; the app 
 | `src/Marquee.Core/Demux` | FFmpeg through a custom AVIO context (`AvioBridge`), `MediaDemuxer`, `StreamInfo`, `DoviConfig` |
 | `src/Marquee.Core/Video` | `VideoFormatBuilder` (HEVC/H.264/AV1 to Windows), `HevcBitstream` (Annex-B), `DolbyVisionSupport` |
 | `src/Marquee.Core/Audio` | `AudioRouter` (compressed or PCM), `PcmDecoder`, `DolbyDecoderProbe`, `ChannelMasks` |
-| `src/Marquee.Core/Playback` | `PacketPump`, `SeekGate`, `MarqueeSource`, `SkipCoalescer`, `PlaybackStatus`, `RetryPoint`, `ErrorMessages`, `MediaControlsModel`, `LocalSource` |
+| `src/Marquee.Core/Playback` | `PacketPump`, `SeekGate`, `MarqueeSource`, `SkipCoalescer`, `PlaybackStatus`, `RetryPoint`, `ErrorMessages`, `MediaControlsModel`, `DisplayAwake` (keeps the display awake while playing), `LocalSource` |
 | `src/Marquee.Core/Tracks` | `TrackCatalog`, `TrackRanking`, `TrackSelection`, `TrackCycle`, `PanelModel`, `LanguageTag` |
 | `src/Marquee.Core/Subtitles` | `SubtitleDecoder`, `SubtitleText` (plain text), `SubtitleCue`, `CueId`, `CueRouter`; picture subtitles: `PictureSubtitleDecoder`, `PictureEvent`, `ImageStore`, `PicturePlacement`; the subtitle files next to a video: `SidecarFiles` (find and label), `SidecarReader`, `SubtitleEncoding` |
 | `src/Marquee.Core/Screen` | `ScreenModel`, `CardModel`, `Notices`, `VolumeCurve`, `ContextMenuModel` |
@@ -78,7 +78,7 @@ The rule of thumb: **every decision lives in Core and is unit-tested**; the app 
 | `src/Marquee.Core/Resume` | `ResumeStore`, `ResumePolicy`, `ResumeTracker`: where you left off |
 | `src/Marquee.Core/Launch` | `Registration` and `RegistrationEntries` (per-user registry for `.m3u` and the video types, behind `IRegistryWriter`), `ActivationArgs` (a redirected launch's command line; `LaunchArgs` itself is in `Core`) |
 | `src/Marquee.Core/Native` | `FFmpegRuntime`: loads the FFmpeg 8 DLLs and refuses a non-LGPL build |
-| `src/Marquee.App` | The window, the views, `MediaPipeline`, `MediaControls`, `AppLog`, `Program` and `SingleInstance`, the ready screen and first-run card, and the check modes (`OverlayCheck`, `SeekTest`, `VolumeCheck`) |
+| `src/Marquee.App` | The window, the views, `MediaPipeline`, `MediaControls`, `AwakeRequest` (the display-awake request), `AppLog`, `Program` and `SingleInstance`, the ready screen and first-run card, and the check modes (`OverlayCheck`, `SeekTest`, `VolumeCheck`) |
 | `installer/`, `.github/workflows/` | The per-user Inno Setup script and the `Release` workflow |
 | `tests/Marquee.Core.Tests` | xUnit tests; `Fixtures/SyntheticClips.cs` makes the test media with the ffmpeg CLI |
 | `docs/` | This document, the [designs](design/), the normative [DV and Atmos recipe](dolby-vision-and-atmos.md), [research](research/), [acceptance results](acceptance/) and [open items](open-items.md) |
