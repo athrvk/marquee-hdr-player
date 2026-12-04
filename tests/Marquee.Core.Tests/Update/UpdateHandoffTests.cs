@@ -92,7 +92,18 @@ public sealed class UpdateHandoffTests : IDisposable
     private const int DeadPid = 123;
     private const int LiveOtherPid = 777;
 
-    private HandoffFile Handoff(Func<int, bool> isAlive) => new(HandoffPath, _log.Add) { IsAlive = isAlive };
+    private static readonly DateTime WrittenAt = new(2026, 12, 5, 10, 0, 0, DateTimeKind.Utc);
+
+    private HandoffFile Handoff(Func<int, DateTime?> processStart) => new(HandoffPath, _log.Add) { ProcessStart = processStart };
+
+    // A temp "written" at WrittenAt, as another launch's write in flight would leave it.
+    private string TempOf(int pid, string kind = "")
+    {
+        var f = HandoffPath + $".{pid}{kind}.tmp";
+        File.WriteAllText(f, "{\"source\":\"w\"}");
+        File.SetLastWriteTimeUtc(f, WrittenAt);
+        return f;
+    }
 
     [Fact]
     public void Take_and_Delete_remove_stray_temp_and_backup_files_of_dead_processes_but_not_the_other_variants()
@@ -102,45 +113,65 @@ public sealed class UpdateHandoffTests : IDisposable
         File.WriteAllText(HandoffPath + $".{DeadPid}.tmp", "{\"source\":\"s\"}");
         File.WriteAllText(HandoffPath + $".{DeadPid}.take.tmp", "{\"source\":\"s\"}");
         File.WriteAllText(HandoffPath + ".bak", "{\"source\":\"s\"}");
-        Assert.Null(Handoff(_ => false).Take());
+        Assert.Null(Handoff(_ => null).Take());
         Assert.Equal([other], Directory.GetFiles(_dir));
 
         File.WriteAllText(HandoffPath, "{\"source\":\"s\"}");
         File.WriteAllText(HandoffPath + $".{DeadPid}.tmp", "{\"source\":\"s\"}");
         File.WriteAllText(HandoffPath + ".bak", "{\"source\":\"s\"}");
-        Handoff(_ => false).Delete();
+        Handoff(_ => null).Delete();
         Assert.Equal([other], Directory.GetFiles(_dir));
     }
 
+
+
     [Fact]
-    public void A_live_other_process_temp_survives_Take_and_Delete()
+    public void A_temp_of_a_process_that_started_before_it_was_written_survives_Take_and_Delete()
     {
         // Another launch's write in flight: its temp is written, not yet put in place.
-        var inFlight = HandoffPath + $".{LiveOtherPid}.tmp";
-        File.WriteAllText(inFlight, "{\"source\":\"w\"}");
-        Assert.Null(Handoff(pid => pid == LiveOtherPid).Take());
+        var inFlight = TempOf(LiveOtherPid);
+        Func<int, DateTime?> started = pid => pid == LiveOtherPid ? WrittenAt.AddHours(-1) : null;
+        Assert.Null(Handoff(started).Take());
         Assert.True(File.Exists(inFlight));
-        Handoff(pid => pid == LiveOtherPid).Delete();
+        Handoff(started).Delete();
         Assert.True(File.Exists(inFlight));
 
         // The same file once its process is gone is a crash leftover.
-        Handoff(_ => false).Take();
+        Handoff(_ => null).Take();
         Assert.False(File.Exists(inFlight));
     }
 
     [Fact]
-    public void The_default_liveness_check_keeps_a_running_process_and_sweeps_a_missing_one()
+    public void A_temp_of_a_process_that_started_after_it_was_written_is_swept()
     {
-        // pid 4 is the System process, which always runs; the largest pid is never in use.
-        var live = HandoffPath + ".4.tmp";
-        var dead = HandoffPath + $".{int.MaxValue}.tmp";
-        File.WriteAllText(live, "x");
-        File.WriteAllText(dead, "x");
-        Assert.Null(Handoff().Take());
-        Assert.True(File.Exists(live));
-        Assert.False(File.Exists(dead));
+        // A crash left the temp; its pid now belongs to a newer process, which may run until reboot.
+        var stale = TempOf(LiveOtherPid);
+        var staleTake = TempOf(LiveOtherPid, ".take");
+        Assert.Null(Handoff(_ => WrittenAt.AddHours(1)).Take());
+        Assert.False(File.Exists(stale));
+        Assert.False(File.Exists(staleTake));
     }
 
+    [Fact]
+    public void A_temp_of_a_process_whose_start_cannot_be_read_is_swept()
+    {
+        // A protected process: running, but its start time is unreadable (the seam's null).
+        var stale = TempOf(4);
+        Handoff(_ => null).Delete();
+        Assert.False(File.Exists(stale));
+    }
+
+    [Fact]
+    public void The_default_start_time_is_real_for_this_process_and_null_for_a_missing_one()
+    {
+        using var me = Process.GetCurrentProcess();
+        Assert.Equal(me.StartTime.ToUniversalTime(), HandoffFile.ProcessStartUtc(me.Id));
+        Assert.Null(HandoffFile.ProcessStartUtc(int.MaxValue));
+        var dead = HandoffPath + $".{int.MaxValue}.tmp";
+        File.WriteAllText(dead, "x");
+        Assert.Null(Handoff().Take());
+        Assert.False(File.Exists(dead));
+    }
     [Fact]
     public void A_write_in_flight_survives_a_take_in_the_same_process()
     {
@@ -255,6 +286,18 @@ public sealed class UpdateHandoffTests : IDisposable
         Assert.Equal("b", h.Take());
     }
 
+
+    [Fact]
+    public async Task After_update_with_no_pending_record_takes_once_and_plays()
+    {
+        var h = Handoff();
+        h.Write("a");
+        var played = new List<string>();
+        void Play(string s) { played.Add(s); if (played.Count == 1) h.Write("b"); }
+        await Guard.CompletedAsync(UpdateHandoff.AfterUpdateAsync(null, _probe, h, Play, default), "after update");
+        Assert.Equal(new[] { "a" }, played);
+        Assert.Equal("b", h.Take());
+    }
     [Fact]
     public async Task After_update_when_setup_is_already_gone_still_reads_again()
     {
@@ -289,7 +332,7 @@ public sealed class UpdateHandoffTests : IDisposable
         var probe = new WindowsInstallProbe(ignoreMutex: true);
         var wait = probe.WaitForExitAsync(me.Id, me.StartTime.ToFileTimeUtc(), new CancellationToken(true));
         Assert.NotNull(wait);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait!);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait!.WaitAsync(Guard.HangGuard));
     }
 
     [Fact]

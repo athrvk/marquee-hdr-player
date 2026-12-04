@@ -19,8 +19,12 @@ public sealed partial class HandoffFile(string path, Action<string>? log = null)
     private readonly string _dir = System.IO.Path.GetDirectoryName(path) ?? "";
     private readonly string _name = System.IO.Path.GetFileName(path);
 
-    /// <summary>Whether a process runs; a seam for tests. A temp file of a live process other than this one is never swept.</summary>
-    internal Func<int, bool> IsAlive { get; init; } = ProcessIsAlive;
+    /// <summary>
+    /// When a process started (UTC), or null when it is gone or unreadable; a seam for tests. A temp of another process is a write in
+    /// flight only when that process started at or before the temp's last write: a later start is a reused pid, and a process whose
+    /// start can't be read (a protected one, running until reboot) must not keep a stream URL on disk.
+    /// </summary>
+    internal Func<int, DateTime?> ProcessStart { get; init; } = ProcessStartUtc;
 
     /// <summary>Runs after <c>Write</c>'s temp file is written and before it is put in place; a seam for tests.</summary>
     internal Action? AfterTempWritten { get; init; }
@@ -95,8 +99,10 @@ public sealed partial class HandoffFile(string path, Action<string>? log = null)
                 if (m.Success && int.TryParse(m.Groups["pid"].ValueSpan, out var pid))
                 {
                     // This process's own temp is a Write in flight, except the one Take moved aside.
-                    var alive = pid == Environment.ProcessId ? m.Groups["kind"].Value != ".take" : IsAlive(pid);
-                    if (alive) continue;
+                    var inFlight = pid == Environment.ProcessId
+                        ? m.Groups["kind"].Value != ".take"
+                        : ProcessStart(pid) is { } started && started <= File.GetLastWriteTimeUtc(f);
+                    if (inFlight) continue;
                 }
                 try { File.Delete(f); } catch (Exception) { }
             }
@@ -104,15 +110,16 @@ public sealed partial class HandoffFile(string path, Action<string>? log = null)
         catch (Exception) { }
     }
 
-    private static bool ProcessIsAlive(int pid)
+    /// <summary>When the process started (UTC); null when it isn't running or its start time can't be read (a protected process).</summary>
+    internal static DateTime? ProcessStartUtc(int pid)
     {
         System.Diagnostics.Process p;
         try { p = System.Diagnostics.Process.GetProcessById(pid); }
-        catch (Exception) { return false; }  // no such process
+        catch (Exception) { return null; }
         using (p)
         {
-            try { return !p.HasExited; }
-            catch (Exception) { return true; }  // it exists, but its state can't be read (a protected process): keep its temp
+            try { return p.HasExited ? null : p.StartTime.ToUniversalTime(); }
+            catch (Exception) { return null; }
         }
     }
 }
