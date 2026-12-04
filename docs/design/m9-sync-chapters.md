@@ -1012,16 +1012,28 @@ Core gains `ScreenModel.PlayIntentPaused` and the `SettingsStore` fixes below (t
   to the ready screen through a replace), on a worker. Later opens (Retry, replace) take the window's value. A scripted run reads
   nothing and logs `sync: audio offset 0 ms (a scripted run reads no settings)`, so the unattended check shows that line instead of
   `read:`.
+- **Check modes open at 0 (orchestrator ruling, fix round 1).** `--seek-test`, `--overlay-check` and `--volume-check` never read
+  or write the stored offset, so the owner's check runs don't depend on it. They log `sync: audio offset 0 ms (a check mode reads
+  no settings)`. Their keys are no-ops anyway.
 - **Saves (F7, audio part).** An "unsaved" marker is set by each change and cleared by each save; the settle saves it, and the
   close, a replace and a Retry flush the settle and save it if still set (`sync: audio offset change flushed at the
-  <close|replace|retry>`, then the `saved` line when the save went through; none in a scripted run). The settle's own answer can't decide: it may have fired with its UI step still queued, which a closing
+  <close|replace|retry>`, then the `saved` line when the save went through; none in a scripted run or a check mode). The settle's own answer can't decide: it may have fired with its UI step still queued, which a closing
   window drops. Saves run on the UI thread (a tiny file, as the Dolby hint's flag is read there).
 - **`SettingsStore` never throws (Task 3, deferred).** Every read failure is caught, as `ResumeStore` does. A hand-edited duplicate
   key passes `JsonNode.Parse` and throws `ArgumentException` at the first look into the object, so the read touches the object
-  inside its `try`. A failed read clears the loaded flag, so a save after a file was corrupted since the last good read refuses.
+  inside its `try`. A failed read clears the loaded flag, so a save that follows a load which found the file corrupted refuses
+  (`A_save_after_a_load_that_found_the_file_corrupted_refuses`: a good load, the file corrupted, a fresh load, then the save).
+  A file corrupted mid-session with no load in between is out of scope: that save writes from the store's last good read.
 - **The menu.** Audio ▸ gets the sync items, enabled for an item with video and audio; a pick goes through the J / K path under the
   track picks' two guards. The Subtitles ▸ sync items stay disabled until the subtitle offset is wired (Task 7), so no item does
   nothing. The stats' subtitle half reads 0 with a shown track, `off` without.
+- **A press between the settle firing and its UI step (fix round 1).** The settle's timer only queues the UI step, so a press
+  can land after the timer fired and before the step runs. That step used to clear the "changed" flag and check while the
+  settle ran again (Settling, armed), and the second settle's step then found no change and never checked: the change stayed
+  armed and unapplied while playing. Now the step leaves the change to the running settle (`AudioSyncChanges.TakeSettled`,
+  tested through `SyncSettle` on a fake clock with a queued UI step), which saves, arms and checks once.
+- **A flush disarms.** The close, a replace and a Retry call `AudioResync.Disarm()`, so a resync armed for the old item logs
+  nothing on the next one. A failed resync position set queues `AfterSeekIdle`, as the other failure paths do.
 - **The keys.** `J`, `K`, `Shift+J` and `Shift+K` are four accelerators on one handler. A plain one returns unhandled while Shift
   is down. Whether a plain accelerator fires with Shift held is still unverified (Task 9's driver can't press keys either); the
   guard makes either answer safe.

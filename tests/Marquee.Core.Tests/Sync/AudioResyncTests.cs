@@ -29,6 +29,15 @@ public class AudioResyncTests
     }
 
     [Fact]
+    public void Disarm_drops_an_armed_resync()
+    {
+        var r = Armed();
+        r.Disarm();
+        Assert.False(r.Armed);
+        Assert.Equal(ResyncOutcome.Idle, r.Check(In(inEffect: TimeSpan.FromMilliseconds(-150))).Outcome); // no "not needed"
+    }
+
+    [Fact]
     public void A_burst_gives_one_issue()
     {
         var r = Armed();

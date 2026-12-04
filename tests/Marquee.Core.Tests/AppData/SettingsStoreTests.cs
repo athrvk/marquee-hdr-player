@@ -137,8 +137,10 @@ public class SettingsStoreTests : IDisposable
     }
 
     [Fact]
-    public void A_file_corrupted_after_a_good_read_is_never_overwritten()
+    public void A_save_after_a_load_that_found_the_file_corrupted_refuses()
     {
+        // A good load, the file corrupted, a fresh load (which fails), then a save. A file corrupted mid-session with no load
+        // in between is out of scope: that save writes from the last good read.
         File.WriteAllText(PathOf, "{\"audioOffsetMs\":-150}");
         var store = new SettingsStore(PathOf);
         Assert.Equal(Ms(-150), store.LoadAudioOffset());

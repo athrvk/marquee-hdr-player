@@ -3380,8 +3380,8 @@ public sealed partial class MainWindow : Window
             _saverGuard?.Dispose();
             _awake.Close();
         });
-        // The final resume save (on the UI thread, the one store write that is), then no more timer saves; before the player
-        // goes. Nothing is saved if playback never started, or while a resumed open's start seek hadn't landed.
+        // The final resume save (on the UI thread, as the audio offset's save below is), then no more timer saves; before the
+        // player goes. Nothing is saved if playback never started, or while a resumed open's start seek hadn't landed.
         Teardown("resume save", () =>
         {
             if (_resume is null) return;

@@ -54,6 +54,9 @@ public sealed class AudioResync
     /// <summary>A settled audio change: a resync is wanted.</summary>
     public void Arm() { lock (_gate) _armed = true; }
 
+    /// <summary>Drops a resync that was wanted (the item is going: the close, a replace, a Retry). Nothing is logged by a later check.</summary>
+    public void Disarm() { lock (_gate) _armed = false; }
+
     /// <summary>
     /// One look at the state. The order decides (each line first):
     /// not armed, Idle; no video or audio, NoVideo; wanted is in effect, NotNeeded; can't seek, CantSeek; Finished; still settling,
