@@ -76,7 +76,8 @@ public sealed class MarqueeSource : IDisposable
     private int _started;
     private int _videoSamplesServed;
     private int _audioSamplesServed;
-    private long _lastAudioTimestampTicks = -1;
+    private long _lastAudioTimestampTicks; // valid once _audioServed is 1 (a served time can be negative)
+    private int _audioServed;
     private Action<ServedSample>? _sampleServed;
     private Action<TimeSpan>? _startReported;
     private readonly bool _canSeek;
@@ -204,6 +205,7 @@ public sealed class MarqueeSource : IDisposable
             health.StateChanged += OnSourceState;
         }
         _openNotes = openNotes;
+        _offsetIgnoredLogged = openNotes.Contains(PacketPump.OffsetIgnored) ? 1 : 0; // noted at open: never again
         Video = video;
         Tracks = tracks;
         _subtitleCodecs = demuxer.Streams
@@ -340,10 +342,19 @@ public sealed class MarqueeSource : IDisposable
     /// </summary>
     public bool SetAudioOffset(TimeSpan wanted)
     {
-        if (!CanSyncAudio) return false;
+        if (!CanSyncAudio)
+        {
+            // Without video, the line is written once per item: at open (a note) or at the first refused non-zero change.
+            if (Video is null && wanted != TimeSpan.Zero && Interlocked.Exchange(ref _offsetIgnoredLogged, 1) == 0)
+                RaiseLog(PacketPump.OffsetIgnored);
+            return false;
+        }
         _pump.SetAudioOffset(wanted);
         return true;
     }
+
+    // 1 once "audio offset ignored: no video lane" was written for this item (at open, or by SetAudioOffset).
+    private int _offsetIgnoredLogged;
 
     /// <summary>The audio offset wanted: the last <see cref="SetAudioOffset"/>, else the one opened with (0 when it can't sync).</summary>
     public TimeSpan AudioOffsetWanted => _pump.AudioOffsetWanted;
@@ -651,7 +662,7 @@ public sealed class MarqueeSource : IDisposable
     /// the unshifted time).
     /// </summary>
     internal TimeSpan? LastAudioTimestampServed =>
-        Interlocked.Read(ref _lastAudioTimestampTicks) is var t and >= 0 ? TimeSpan.FromTicks(t) : null;
+        Volatile.Read(ref _audioServed) != 0 ? TimeSpan.FromTicks(Interlocked.Read(ref _lastAudioTimestampTicks)) : null;
 
     /// <summary>
     /// A sample as handed to Media Foundation (for the test seam): the streams' timestamps (audio shifted by the audio offset,
@@ -802,6 +813,8 @@ public sealed class MarqueeSource : IDisposable
             if (playable.Count > 0)
                 notes.Add("audio routes: " + string.Join(", ", playable.Select(o =>
                     $"stream {o.Stream.Index} ({o.Stream.CodecName}) {(o.Pcm is null ? "compressed" : "PCM")}")));
+            // M9: a stored offset meets nothing to sync against. A note, not a pump log: nobody can subscribe before Open returns.
+            if (video is null && audioOffset != TimeSpan.Zero) notes.Add(PacketPump.OffsetIgnored);
 
             // Every listed subtitle track gets its decoder now (this thread; the pump thread owns them from then on): a picture
             // track's falls back to the video's size for a canvas its stream doesn't give. A track whose decoder can't open is
@@ -1570,6 +1583,7 @@ public sealed class MarqueeSource : IDisposable
                 {
                     Interlocked.Increment(ref _audioSamplesServed);
                     Interlocked.Exchange(ref _lastAudioTimestampTicks, sample.Timestamp.Ticks);
+                    Volatile.Write(ref _audioServed, 1); // after the time, so a reader that sees it sees a time
                     LogSyncOnFirstAudio(sample, reportedStart.Generation == sample.Generation ? reportedStart.Start : null);
                 }
             }

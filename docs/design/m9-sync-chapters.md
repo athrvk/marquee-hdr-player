@@ -866,12 +866,27 @@ frame-server player for the served samples and the log line).
   open cut. `Served_audio_carries_the_offset_and_the_log_says_so` plays E-AC-3 as PCM (no Dolby decoder) so the PCM route's open cut
   runs end to end. The AAC fixtures route **compressed** (`AudioRouter.Decide`), so they exercise the compressed open-cut drop, not
   the trim.
-- **"Ignored, logged once."** Without a video lane, the pump's wanted and in-effect offsets stay 0. One line, `audio offset ignored:
-  no video lane`, is logged per pump: by the constructor for a non-zero offset, else by the first non-zero `SetAudioOffset`.
+- **"Ignored, logged once."** Without a video lane, the pump's wanted and in-effect offsets stay 0, and `audio offset ignored: no
+  video lane` is written once per item (fix round 1). The pump's own line, written from its constructor, can't reach a subscriber:
+  the pump is built inside `MarqueeSource`'s constructor, and `Log` replays only the open notes to a later subscriber. So the source
+  carries it two ways. `Open` adds it to the open notes when a non-zero stored offset meets an item with no video. Otherwise the
+  first refused non-zero `SetAudioOffset` writes it through `RaiseLog`. The pump keeps its own once-per-pump line for a pump used
+  directly.
 - **No audio, no offset.** `MarqueeSource` gives the pump an offset only when `CanSyncAudio` (video and a playable audio track);
   otherwise 0. A video-only item's `AudioOffsetInEffect` is 0, as the model says ("ignored … for an item without audio").
-- **The open cut** reaches the gate only for a non-zero offset with a video lane, and the gate's first `Begin` clears it. A phantom
-  recovery before any seek keeps it.
+- **The audio floor (fix round 1, a ruling after review).** The brief let a seek to the very start keep a straddling compressed
+  frame whole with Δa < 0. With a `StartPosition` of 0, stream 128–160 ms shifted by −150 ms reaches Media Foundation at about
+  −22 ms. The spec says shifted audio below 0 is dropped (A3 edges, the invariants checklist), and **the spec wins**. So:
+  - The pump hands `openAudioCut` (the start position) to the gate as the **audio floor**.
+  - Each generation tells the gate whether it is shifted: the constructor for the open generation, `RunSeek`'s `Begin` with the
+    generation's snapshot for every seek. A phantom recovery keeps its generation's flag.
+  - In a shifted generation, the open generation is cut at the floor as before.
+  - After a seek, a straddling **compressed** sample that starts below the floor is **dropped**. Before this fix it was kept whole.
+    The cost is at most one frame at time 0. PCM is still trimmed to the start.
+  - The rule is applied for any non-zero offset, like the open cut. A positive offset meets it only on audio whose stream time is
+    below −Δa.
+  - A generation whose offset is 0 is unchanged, byte for byte. `With_no_offset_audio_below_the_floor_is_served_as_before` pins a
+    −10 ms frame at open and after a seek to the start.
 - **The `sync: generation` line** is written after answering a generation's first audio sample, when its offset isn't 0 or differs
   from the offset last logged. "Start" is the generation's reported start, recorded under `_serveGate` before the seek releases its
   samples. A superseded seek's report never replaces a newer generation's. Generation 0 uses `StartPosition`. If the start is

@@ -47,12 +47,33 @@ public partial class AudioOffsetSourceTests(Xunit.Abstractions.ITestOutputHelper
     {
         var env = await PlaybackEnvironment.DetectAsync();
         using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.Eac3OnlyMkv()), env, null, Minus150);
+        var logs = new ConcurrentQueue<string>();
+        source.Log += logs.Enqueue; // after Open, as the app subscribes: the stored offset's line comes as an open note
 
+        Assert.Single(logs, l => l == IgnoredLine);
         Assert.False(source.CanSyncAudio);
         Assert.False(source.SetAudioOffset(Plus100));
+        Assert.Single(logs, l => l == IgnoredLine); // once per item
         Assert.Equal((TimeSpan.Zero, TimeSpan.Zero), (source.AudioOffsetWanted, source.AudioOffsetInEffect));
         var sample = await Guard.ResultAsync(source.TakeQueuedAsync(source.Audio!.Index), "an audio sample");
         Assert.Null(sample!.StreamTimestamp);
+    }
+
+    private const string IgnoredLine = "audio offset ignored: no video lane";
+
+    [FfmpegFact]
+    public async Task An_audio_only_source_logs_its_first_refused_change_once()
+    {
+        var env = await PlaybackEnvironment.DetectAsync();
+        using var source = GuardedOpen.Open(new FileByteSource(SyntheticClips.Eac3OnlyMkv()), env, null, TimeSpan.Zero);
+        var logs = new ConcurrentQueue<string>();
+        source.Log += logs.Enqueue;
+        Assert.DoesNotContain(IgnoredLine, logs); // no stored offset: nothing to note at open
+
+        Assert.False(source.SetAudioOffset(Plus100));
+        Assert.Single(logs, l => l == IgnoredLine);
+        Assert.False(source.SetAudioOffset(Minus150));
+        Assert.Single(logs, l => l == IgnoredLine);
     }
 
     [GeneratedRegex(@"^sync: generation (\d+): audio offset ([+-]?\d+) ms in effect, first audio sample stream (\S+) served (\S+) \(start (\S+)\)$")]

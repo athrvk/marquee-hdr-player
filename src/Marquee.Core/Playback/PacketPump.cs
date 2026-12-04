@@ -197,8 +197,9 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// <see cref="PumpSample.StreamTimestamp"/>). Video and sinks are never shifted, and an offset of 0 shifts nothing. Packet
 /// times (a lane's last timestamp, the demux position, the phantom marks, the read position) are never shifted. Without a
 /// video lane there is nothing to sync against: the offset stays 0 (one log line, <c>audio offset ignored: no video lane</c>).
-/// With a non-zero offset and a video lane, the constructor's <c>openAudioCut</c> (the start position) cuts the open
-/// generation's audio as a seek's start would (see <see cref="SeekGate"/>), so shifted audio never lands before it.
+/// The constructor's <c>openAudioCut</c> (the start position) is the audio floor: in a generation whose offset isn't 0 the
+/// gate never hands on audio below it (see <see cref="SeekGate"/>: the open generation is cut there, and after a seek a
+/// straddling compressed sample below it is dropped). Each seek tells the gate whether its generation is shifted.
 /// <see cref="Snapshot"/> reports the audio lane's read-ahead in packet time (the served time minus the offset in effect).
 /// </para>
 /// </summary>
@@ -305,9 +306,9 @@ internal sealed class PacketPump : IDisposable
     /// lane (logged once when not 0).
     /// </param>
     /// <param name="openAudioCut">
-    /// Where the open generation's audio is cut (in the streams' timestamps; the source's start position), so audio shifted
-    /// by a negative offset is never queued before it. Applied only when <paramref name="audioOffset"/> is not 0 and there is
-    /// a video lane (see <see cref="SeekGate"/>).
+    /// The audio floor (in the streams' timestamps; the source's start position): shifted audio is never queued below it.
+    /// The open generation's audio is cut there, and after a seek a straddling compressed sample below it is dropped. Applied
+    /// only in a generation whose offset isn't 0, so never without a video lane (see <see cref="SeekGate"/>).
     /// </param>
     public PacketPump(
         PacketReader reader,
@@ -356,7 +357,7 @@ internal sealed class PacketPump : IDisposable
             Log(OffsetIgnored);
         }
         // Sinks are not gated. The open cut only for an offset that is in effect.
-        _seekGate = new SeekGate(lanes, Log, _audioOffsetInEffect != TimeSpan.Zero ? openAudioCut : null);
+        _seekGate = new SeekGate(lanes, Log, openAudioCut, shifted: _audioOffsetInEffect != TimeSpan.Zero);
         _thread = new Thread(Run) { IsBackground = true, Name = "Marquee packet pump" };
     }
 
@@ -376,7 +377,8 @@ internal sealed class PacketPump : IDisposable
     /// <summary>The current generation: bumped by every <see cref="SeekAsync"/>. See <see cref="PumpSample.Generation"/>.</summary>
     public int Generation => Volatile.Read(ref _generation);
 
-    private const string OffsetIgnored = "audio offset ignored: no video lane";
+    /// <summary>The log line for an audio offset on an item with nothing to sync against (M9).</summary>
+    internal const string OffsetIgnored = "audio offset ignored: no video lane";
 
     /// <summary>
     /// Sets the audio offset wanted (see the class notes): the next requested seek's generation binds it. It changes nothing
@@ -694,7 +696,7 @@ internal sealed class PacketPump : IDisposable
                     offset = _audioOffsetInEffect; // that generation's (see the class notes); stale only with it
                 }
                 if (swapped is { } swap) CompleteLaneSwap(swap.Old, swap.Lane);
-                if (seek is not null && !RunSeek(seek, generation)) continue;
+                if (seek is not null && !RunSeek(seek, generation, offset)) continue;
 
                 DemuxPacket packet;
                 try
@@ -836,7 +838,7 @@ internal sealed class PacketPump : IDisposable
     /// pending and is retried), a requested seek failed (see <see cref="StayAtOldPosition"/>), or a newer seek replaced
     /// it meanwhile. Any other exception (from a phantom re-seek or a resume seek) fails the pump.
     /// </summary>
-    private bool RunSeek(PendingSeek seek, int generation)
+    private bool RunSeek(PendingSeek seek, int generation, TimeSpan offset)
     {
         try
         {
@@ -858,7 +860,7 @@ internal sealed class PacketPump : IDisposable
             if (generation != _generation) return false;
         }
         if (seek.Phantom) _seekGate.Recover();
-        else _seekGate.Begin(seek.Target);
+        else _seekGate.Begin(seek.Target, shifted: offset != TimeSpan.Zero); // the generation's offset (its snapshot)
         return true;
     }
 

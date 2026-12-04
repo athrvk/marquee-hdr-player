@@ -1038,9 +1038,10 @@ flowchart LR
   start is dropped, straddling PCM is trimmed to the start, and straddling compressed audio is kept whole. In stream time, the cut
   moves to `start − Δa`.
 - The trim keeps `Timestamp − StreamTimestamp = Δa` (`TrimPcm` moves both).
-- **The open cut.** Before any seek the gate passes everything. So when Δa ≠ 0 (and there is video), the open generation's audio
-  is cut at `StartPosition`, 0 on the timeline. PCM straddling it is trimmed, and a compressed frame straddling it is **dropped**,
-  so no shifted audio is served below 0.
+- **The audio floor.** In a generation with Δa ≠ 0 (so with video), no audio is served below `StartPosition`, 0 on the
+  timeline. Before any seek the gate would pass everything, so the open generation's audio is cut there: PCM straddling it is
+  trimmed, and a compressed frame straddling it is **dropped**. After a seek to the very start, a straddling compressed frame that
+  starts below it is dropped too, not kept whole. With Δa = 0 nothing changes.
 - PCM drained at the end of the media gets the same shift, so its times don't go back.
 - Packet times never move: a lane's last timestamp, the demux position, the phantom skip marks and the subtitle read position.
   `Snapshot` takes Δa off the audio lane's served time, so the stats' audio "ahead" figure stays in packet time.

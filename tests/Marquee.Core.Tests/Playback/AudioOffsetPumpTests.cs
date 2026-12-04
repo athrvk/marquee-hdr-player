@@ -292,7 +292,8 @@ public class AudioOffsetPumpTests
     {
         var packets = Av(10_000);
         var reader = new TimelineReader(packets, Video);
-        using var pump = Pump(reader, [VideoLane(100), pcm ? Pcm() : Compressed()]);
+        // With the floor at 0, as the source gives it: it doesn't touch a straddler above it.
+        using var pump = Pump(reader, [VideoLane(100), pcm ? Pcm() : Compressed()], openAudioCut: TimeSpan.Zero);
         pump.Start();
         pump.SetAudioOffset(Minus150);
 
@@ -314,6 +315,51 @@ public class AudioOffsetPumpTests
         }
         Assert.Equal(AudioTimes(packets, 4160).Take(9), audio.Skip(1).Select(s => s.StreamTimestamp!.Value));
         Assert.All(audio.Skip(1), s => AssertShifted(s, Minus150));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_negative_offset_after_a_seek_to_the_start_serves_nothing_below_the_floor(bool pcm)
+    {
+        // The ruling after review (spec Build notes, Task 2): shifted audio below 0 is dropped after a seek too, so a straddling
+        // compressed frame that starts below the floor is dropped, not kept whole. PCM is trimmed to the start, as always.
+        var packets = Av(10_000);
+        var reader = new TimelineReader(packets, Video);
+        using var pump = Pump(reader, [VideoLane(100), pcm ? Pcm() : Compressed()], openAudioCut: TimeSpan.Zero);
+        pump.Start();
+        pump.SetAudioOffset(Minus150);
+
+        var start = await pump.SeekAsync(Ms(100)).WaitAsync(Wait);
+
+        Assert.Equal(TimeSpan.Zero, start); // the keyframe at the very start
+        var audio = await TakeAsync(pump, Audio, 10);
+        // 0 to 96 end by the start once shifted; 128 (-22 to 10) straddles it, below the floor.
+        if (pcm)
+            Assert.Equal((TimeSpan.Zero, Ms(150)), (audio[0].Timestamp, audio[0].StreamTimestamp!.Value)); // trimmed to the start
+        else
+            Assert.Equal((Ms(10), Ms(160)), (audio[0].Timestamp, audio[0].StreamTimestamp!.Value)); // the straddler was dropped
+        Assert.All(audio, s => Assert.True(s.Timestamp >= TimeSpan.Zero, $"audio served at {s.Timestamp}, below 0"));
+        Assert.All(audio, s => Assert.Equal(Minus150, s.Timestamp - s.StreamTimestamp!.Value));
+    }
+
+    [Fact]
+    public async Task With_no_offset_audio_below_the_floor_is_served_as_before()
+    {
+        // Δa = 0 is unchanged: the floor applies only to a shifted generation. A compressed frame at -10 ms (as MP4 priming
+        // can give) passes at open, and after a seek to the start it straddles the start and is kept whole.
+        var packets = new List<DemuxPacket> { At(Audio, -10, 32, keyframe: true, size: AudioBytes) };
+        packets.AddRange(Av(10_000));
+        var reader = new TimelineReader(packets, Video) { LandEarlyBy = 1 }; // the seek lands on the -10 ms frame
+        using var pump = Pump(reader, [VideoLane(100), Compressed()], openAudioCut: TimeSpan.Zero);
+        pump.Start();
+
+        var opening = (await TakeAsync(pump, Audio, 1))[0];
+        Assert.Equal((Ms(-10), (TimeSpan?)null), (opening.Timestamp, opening.StreamTimestamp));
+
+        Assert.Equal(TimeSpan.Zero, await pump.SeekAsync(Ms(100)).WaitAsync(Wait));
+        var first = (await TakeAsync(pump, Audio, 1))[0];
+        Assert.Equal((Ms(-10), Ms(32), (TimeSpan?)null), (first.Timestamp, first.Duration, first.StreamTimestamp));
     }
 
     [Fact]
