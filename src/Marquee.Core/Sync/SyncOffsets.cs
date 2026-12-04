@@ -18,7 +18,7 @@ public static class SyncOffsets
         SubtitleBuiltInEarliest = TimeSpan.FromSeconds(-1);
 
     /// <summary>
-    /// Rounds a stored offset's milliseconds into a TimeSpan after clamping them to ±1,000,000 ms. A store file may hold
+    /// Rounds a stored offset's milliseconds into a TimeSpan after clamping them to Â±1,000,000 ms. A store file may hold
     /// anything, and <see cref="TimeSpan.FromMilliseconds(double)"/> and the rounding below throw near the TimeSpan limits.
     /// </summary>
     public static TimeSpan FromStoredMilliseconds(double ms) => TimeSpan.FromMilliseconds(Math.Clamp(ms, -StoredLimitMs, StoredLimitMs));
