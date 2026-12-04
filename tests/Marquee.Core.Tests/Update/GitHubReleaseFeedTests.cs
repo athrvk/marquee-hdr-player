@@ -129,8 +129,10 @@ public sealed class GitHubReleaseFeedTests
     {
         var body = Body();
         body["tag_name"] = tag;
+        body["html_url"] = GitHubReleaseFeed.ReleasePageUrl(tag); // so only the tag rule can reject it
         var r = await Get(body);
         Assert.Equal(FeedOutcome.NoRelease, r.Outcome);
+        Assert.Equal("bad tag_name", r.Detail);
     }
 
     [Fact]
@@ -288,6 +290,20 @@ public sealed class GitHubReleaseFeedTests
         Assert.Equal(FeedOutcome.Failed, r.Outcome);
         Assert.Contains("timeout", r.Detail);
         Assert.Contains(_log, l => l.StartsWith("update: check failed: TaskCanceledException (timeout)"));
+    }
+
+    [Fact]
+    public async Task A_body_that_stalls_times_out_on_the_fake_clock()
+    {
+        var stream = new SignalStream(Encoding.UTF8.GetBytes("{\"tag_name\""));
+        _fake.RespondStream(GitHubReleaseFeed.LatestUrl, stream, 1000);
+        var task = _feed.GetLatestAsync(default);
+        await Guard.CompletedAsync(stream.ReadPending(1), "body read pending");
+        Assert.False(task.IsCompleted);
+        _clock.Advance(GitHubReleaseFeed.Timeout);
+        var r = await Guard.ResultAsync(task, "body timed out");
+        Assert.Equal(FeedOutcome.Failed, r.Outcome);
+        Assert.Contains("timeout", r.Detail);
     }
 
     [Fact]

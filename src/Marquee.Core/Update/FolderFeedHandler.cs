@@ -20,8 +20,8 @@ public sealed class FolderFeedHandler(string folder) : HttpMessageHandler
 
     private HttpResponseMessage Answer(HttpRequestMessage request)
     {
-        var url = request.RequestUri?.AbsoluteUri;
-        if (request.Method != HttpMethod.Get || url is null) return NotFound();
+        if (request.Method != HttpMethod.Get || request.RequestUri is not { IsAbsoluteUri: true } uri) return NotFound();
+        var url = uri.AbsoluteUri;
         if (url == GitHubReleaseFeed.LatestUrl) return File(System.IO.Path.Combine(folder, "latest.json"), "application/json");
         if (url.StartsWith(DownloadPrefix, StringComparison.Ordinal))
         {
@@ -37,15 +37,24 @@ public sealed class FolderFeedHandler(string folder) : HttpMessageHandler
            && name.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) < 0
            && name == System.IO.Path.GetFileName(name);
 
+    // Anything that isn't a plain, seekable, regular file (a device name such as NUL, a failure to open) is a 404, never a throw.
     private static HttpResponseMessage File(string path, string contentType)
     {
-        FileStream stream;
-        try { stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return NotFound(); }
-        var content = new StreamContent(stream);
-        content.Headers.ContentType = new MediaTypeHeaderValue(contentType);
-        content.Headers.ContentLength = stream.Length;
-        return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        FileStream? stream = null;
+        try
+        {
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!stream.CanSeek) { stream.Dispose(); return NotFound(); }
+            var content = new StreamContent(stream);
+            content.Headers.ContentType = new MediaTypeHeaderValue(contentType);
+            content.Headers.ContentLength = stream.Length;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        }
+        catch (Exception)
+        {
+            stream?.Dispose();
+            return NotFound();
+        }
     }
 
     private static HttpResponseMessage NotFound() => new(HttpStatusCode.NotFound);

@@ -232,15 +232,18 @@ public sealed class UpdateStoreTests : IDisposable
     [Fact]
     public void A_bad_path_never_throws_on_load_or_change()
     {
-        var store = new UpdateStore(Path.Combine(_dir, "bad name.json"), _log.Add);
+        var store = new UpdateStore(Path.Combine(_dir, "bad\0name.json"), _log.Add);
         Assert.False(store.Load().NoticeShown);
         Assert.False(store.Change(s => s with { NoticeShown = true }));
+        // The read itself failed (reached the catch-all), it was not read as "missing".
+        Assert.Contains(_log, l => l.StartsWith("update: state unreadable ("));
     }
 
     [Fact]
     public void The_temp_file_is_per_process()
     {
-        // A temp file left by another process is never touched, and never collides with this process's own.
+        // Another process's in-flight temp under the old shared name would block this one; the per-process name never collides.
+        using var theirs = new FileStream(File_ + ".tmp", FileMode.Create, FileAccess.ReadWrite, FileShare.None);
         var other = File_ + "." + (Environment.ProcessId + 1) + ".tmp";
         File.WriteAllText(other, "theirs");
         Assert.True(Store().Change(s => s with { NoticeShown = true }));

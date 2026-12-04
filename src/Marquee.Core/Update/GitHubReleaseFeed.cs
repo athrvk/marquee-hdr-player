@@ -140,10 +140,10 @@ public sealed class GitHubReleaseFeed(HttpClient http, TimeProvider clock, Actio
 
                 // Any setup or sums asset, whatever its name, must point at this repository's download URL for this tag.
                 if (!string.Equals(Str(a, "browser_download_url"), AssetUrl(tag, name), StringComparison.Ordinal))
-                    return Rejected(tag, $"{name} asset URL is not this repository's download URL");
+                    return Rejected(tag, $"{(isSums ? SumsAssetName : "setup")} asset URL is not this repository's download URL");
                 if (!isSums && name != setupName) continue; // another version's installer: ignored
 
-                if (isSums ? sumsSeen : setupSeen) return Rejected(tag, $"duplicate {name} asset");
+                if (isSums ? sumsSeen : setupSeen) return Rejected(tag, $"duplicate {(isSums ? SumsAssetName : "setup")} asset");
                 if (isSums) sumsSeen = true; else setupSeen = true;
 
                 ReleaseAsset? asset = null;

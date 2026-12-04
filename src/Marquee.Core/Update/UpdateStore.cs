@@ -106,14 +106,13 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
         try { File.Delete(backup); } catch (Exception) { }
     }
 
-    // Under the lock. False only when an existing file could not be read (I/O); an unparsable file reads as the defaults.
+    // Under the lock. False only when the file could not be read (any failure but not-found); an unparsable file reads as the defaults.
     private bool TryRead(out UpdateState state)
     {
         state = new UpdateState();
         string text;
         try
         {
-            if (!File.Exists(Path)) return true;
             // Sharing that allows another process's replace (File.Move over the file needs delete access).
             using var stream = OpenRead(Path);
             using var reader = new StreamReader(stream);
@@ -123,8 +122,9 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
         catch (DirectoryNotFoundException) { return true; }
         catch (Exception ex)
         {
-            // Any other type (a bad path: ArgumentException, NotSupportedException, PathTooLongException ...) is "could not read",
-            // never "missing": a change then refuses instead of overwriting.
+            // A missing file is caught above. Any other failure (a permission error, or a bad path: ArgumentException,
+            // NotSupportedException, PathTooLongException ...) is "could not read", never "missing": a change then refuses
+            // instead of overwriting.
             log?.Invoke($"update: state unreadable ({ex.GetType().Name})");
             return false;
         }
