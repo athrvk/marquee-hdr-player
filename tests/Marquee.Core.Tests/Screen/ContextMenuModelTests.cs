@@ -252,6 +252,34 @@ public class ContextMenuModelTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OLED_care_follows_full_screen_with_its_checked_state(bool value)
+    {
+        var menu = ContextMenuModel.Build(true, true, TwoTrackRows(), false, false, oledCare: value);
+
+        Assert.Equal(["Pause", "", "Audio", "Subtitles", "", "Open file…", "Full screen", "OLED care", "", "Copy debug info", "Stats for nerds"],
+            menu.Select(m => m.Label));
+        var item = menu.Single(m => m.Action == MenuAction.ToggleOledCare);
+        Assert.Null(item.Accelerator);
+        Assert.True(item.Enabled);
+        Assert.Equal(value, item.Checked);
+    }
+
+    [Fact]
+    public void OLED_care_is_enabled_with_no_item()
+    {
+        var menu = ContextMenuModel.Build(false, false, [], false, false, oledCare: true);
+
+        var enabled = menu.Where(m => !m.IsSeparator && m.Enabled).Select(m => m.Action);
+        Assert.Equal([MenuAction.OpenFile, MenuAction.Fullscreen, MenuAction.ToggleOledCare, MenuAction.ToggleStats], enabled);
+    }
+
+    [Fact]
+    public void Without_the_argument_there_is_no_OLED_care_item() =>
+        Assert.DoesNotContain(Menu(), m => m.Action == MenuAction.ToggleOledCare);
+
+    [Theory]
     [InlineData(Card.None, false, true)]
     [InlineData(Card.Paused, false, true)]
     [InlineData(Card.Finished, false, false)]

@@ -5,7 +5,7 @@ using Marquee.Core.Tracks;
 namespace Marquee.Core.Screen;
 
 /// <summary>What a menu entry does when picked.</summary>
-public enum MenuAction { PlayPause, Audio, Subtitle, OpenFile, Fullscreen, CopyDebugInfo, ToggleStats, AudioSync, SubtitleSync, Chapter, Update }
+public enum MenuAction { PlayPause, Audio, Subtitle, OpenFile, Fullscreen, CopyDebugInfo, ToggleStats, AudioSync, SubtitleSync, Chapter, Update, ToggleOledCare }
 
 /// <summary>
 /// One entry of the right-click menu. A parent (Audio, Subtitles) carries <see cref="Children"/>; a child's
@@ -35,10 +35,11 @@ public static class ContextMenuModel
     /// loaded Play/Pause, Audio, Subtitles and Copy debug info are disabled (Open file, Full screen and Stats for nerds stay
     /// enabled). Audio and Subtitles list the panel's rows and are disabled when none of their children is enabled. With
     /// <paramref name="sync"/> (M9), each also gets a separator and the three sync items (earlier, later, reset), disabled with no
-    /// item or when <see cref="MenuSync"/> says so; Reset is disabled at 0 and names the value otherwise.
+    /// item or when <see cref="MenuSync"/> says so; Reset is disabled at 0 and names the value otherwise. With
+    /// <paramref name="oledCare"/>, "OLED care" follows Full screen, always enabled and ticked when on; null leaves it out.
     /// </summary>
     public static IReadOnlyList<MenuItem> Build(bool hasItem, bool playing, IReadOnlyList<PanelRow> panelRows, bool statsShown, bool fullscreen,
-        MenuSync? sync = null, MenuChapters? chapters = null, string? updateVersion = null) =>
+        MenuSync? sync = null, MenuChapters? chapters = null, string? updateVersion = null, bool? oledCare = null) =>
     [
         new(playing ? "Pause" : "Play", "Space", MenuAction.PlayPause, hasItem),
         Separator(),
@@ -50,6 +51,7 @@ public static class ContextMenuModel
         Separator(),
         new("Open file…", "Ctrl+O", MenuAction.OpenFile, true),
         new(fullscreen ? "Exit full screen" : "Full screen", "F", MenuAction.Fullscreen, true),
+        .. OledCareItem(oledCare),
         Separator(),
         new("Copy debug info", null, MenuAction.CopyDebugInfo, hasItem),
         new("Stats for nerds", "I", MenuAction.ToggleStats, true, Checked: statsShown),
@@ -76,6 +78,9 @@ public static class ContextMenuModel
         }
         return new MenuItem(label, null, action, children.Any(c => c.Enabled), Children: children.ToArray());
     }
+
+    private static MenuItem[] OledCareItem(bool? oledCare) =>
+        oledCare is { } on ? [new MenuItem("OLED care", null, MenuAction.ToggleOledCare, true, Checked: on)] : [];
 
     /// <summary>
     /// "Chapters ▸": Previous chapter (PgUp), Next chapter (PgDn), a separator and one row per chapter, the current ticked and
