@@ -1316,12 +1316,7 @@ public sealed class MarqueeSource : IDisposable
     }
 
     /// <summary>Clamps a requested position (Media Foundation's timeline) to [0, Duration − 1 s].</summary>
-    internal TimeSpan ClampSeekTarget(TimeSpan requested)
-    {
-        var last = _duration - TimeSpan.FromSeconds(1);
-        if (last < TimeSpan.Zero) last = TimeSpan.Zero;
-        return requested < TimeSpan.Zero ? TimeSpan.Zero : requested > last ? last : requested;
-    }
+    internal TimeSpan ClampSeekTarget(TimeSpan requested) => SeekClamp.Target(requested, _duration);
 
     /// <summary>
     /// Waits for the pump's actual start and reports it, for the seek's latest target and generation (a retarget moves them:

@@ -894,3 +894,28 @@ frame-server player for the served samples and the log line).
 - **`SyncText.Clock` floors to the millisecond** (for a negative time too), so two times a whole number of milliseconds apart
   print exactly that far apart: the parsed served − stream is exact.
 - **The `SyncText` test** is in `AudioOffsetSourceTests`, so the task's test filter runs it.
+
+### Task 3: the Core sync model
+
+Tests: `SyncOffsetsTests`, `SyncSettleTests`, `AudioResyncTests`, `SettingsStoreTests`, `SkipCoalescerResyncTests`, and the new rows and
+items in the notice, menu, stats and path tests. No App wiring (Task 6).
+
+- **Rounding (pre-flight F26).** `SetAudio` and `SetSubtitle` round to the nearest step, a tie away from zero
+  (`Math.Round(ms / step, MidpointRounding.AwayFromZero) * step`): 24 ms gives 0, 25 ms gives 50 ms, -25 ms gives -50 ms.
+- **`Resync(target, duration)` (F29).** `duration <= 0` returns false (an unknown duration), like `Press` and `Scrub`. The target is
+  used as given; the duration is only that check. `AudioResync.Target` returns null for an unknown duration too.
+- **The late resume jump (F16).** `SkipCoalescer.LateJumpMayGo` is true when nothing is queued and the seek in flight, if any, is only
+  a resync. The jump then goes through `Scrub`, which takes the resync's seek over (`OnRetargeted` clears `InFlightIsResync`), so it is
+  not lost. Any other seek in flight, or a queued skip, means the user came first.
+- **`IsNoOp` and `Target` guards (F27).** The chapter no-op test is inclusive (at most 0.5 s) and `AudioResync.Target`'s is strict
+  (under 0.5 s). The difference is harmless, and a comment on `Target` says so.
+- **Stats states (F28).** The Sync row's `(next seek)` and `(next item)` extend the spec's `(applying)` and `(on Play)`. The App's
+  `AudioSyncPhase` (Task 6) also gets `NotApplicable`, and, per F6, `Settled` means wanted equals in effect, with a separate `Pending`
+  phase for wanted not in effect while nothing is settling, armed or busy.
+- **`SettingsStore` (F31)** follows `ResumeStore`'s `_loaded` guard: a save reads the file first when nothing has been read, and
+  refuses (false, logged) when it can't, so a corrupt, non-object, empty or locked file is never overwritten. Fields it doesn't know
+  are kept. A hand-edited audio value is rounded and clamped on read, and a non-number reads as 0.
+- **Menu.** The sync items are separate `MenuAction`s (`AudioSync`, `SubtitleSync`) with a `SyncMove` choice, after a separator that is
+  left out when the submenu has no track rows. A parent counts its sync items when it decides whether it is enabled.
+- **`SeekClamp.Target`** is the one clamp to [0, max(0, duration - 1 s)]; `MarqueeSource.ClampSeekTarget` delegates to it, unchanged
+  in behaviour.

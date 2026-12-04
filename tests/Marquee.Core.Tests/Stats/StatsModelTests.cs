@@ -29,12 +29,38 @@ public class StatsModelTests
         return m;
     }
 
+    private static TimeSpan Ms(double ms) => TimeSpan.FromMilliseconds(ms);
+
+    [Fact]
+    public void Sync_row_follows_subtitles()
+    {
+        var labels = Tick(Blank).Rows.Select(r => r.Label).ToList();
+        Assert.Equal(labels.IndexOf("Subtitles") + 1, labels.IndexOf("Sync"));
+        Assert.Equal(labels.IndexOf("Sync") + 1, labels.IndexOf("Source"));
+
+        string Sync(SyncStats? s) => Row(Tick(Blank with { Sync = s }), "Sync");
+        Assert.Equal("\u2014", Sync(null));
+        Assert.Equal("audio \u2212150 ms \u00b7 subtitles +1.3 s", Sync(new(Ms(-150), AudioSyncState.Applied, Ms(1300))));
+        Assert.Equal("audio \u2212150 ms (applying) \u00b7 subtitles off", Sync(new(Ms(-150), AudioSyncState.Applying, null)));
+        Assert.Equal("audio \u2212150 ms (on Play) \u00b7 subtitles off", Sync(new(Ms(-150), AudioSyncState.OnPlay, null)));
+        Assert.Equal("audio +50 ms (next seek) \u00b7 subtitles 0.0 s", Sync(new(Ms(50), AudioSyncState.NextSeek, Ms(0))));
+        Assert.Equal("audio 0 ms (next item) \u00b7 subtitles off", Sync(new(Ms(0), AudioSyncState.NextItem, null)));
+        Assert.Equal("audio \u2014 \u00b7 subtitles off", Sync(new(null, AudioSyncState.Applied, null)));
+    }
+
+    [Fact]
+    public void The_sync_row_is_in_the_debug_text()
+    {
+        var m = Tick(Blank with { Sync = new SyncStats(Ms(-150), AudioSyncState.Applied, null) });
+        Assert.Contains("audio \u2212150 ms \u00b7 subtitles off", m.DebugText("1.0.0", null));
+    }
+
     [Fact]
     public void Rows_come_in_the_designed_order()
     {
         var m = Tick(Blank);
         Assert.Equal(
-            ["Video", "Frames", "Dolby", "Colour", "Audio", "Volume", "Subtitles", "Source", "Speed", "Read-ahead", "Buffer", "Position"],
+            ["Video", "Frames", "Dolby", "Colour", "Audio", "Volume", "Subtitles", "Sync", "Source", "Speed", "Read-ahead", "Buffer", "Position"],
             m.Rows.Select(r => r.Label));
     }
 
@@ -424,10 +450,10 @@ public class StatsModelTests
         var m = new StatsModel(clock);
         m.Tick(Blank with { VolumePercent = 80 });
         var lines = m.DebugText("1.2.3", null).Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(14, lines.Length);
+        Assert.Equal(15, lines.Length);
         Assert.Equal("Volume     80 % · not muted", lines[5]);
-        Assert.Equal("Marquee 1.2.3", lines[12]);
-        Assert.Equal("2026-12-02 20:30:15", lines[13]);
+        Assert.Equal("Marquee 1.2.3", lines[13]);
+        Assert.Equal("2026-12-02 20:30:15", lines[14]);
     }
 
     [Fact]

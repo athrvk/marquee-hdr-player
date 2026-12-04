@@ -1,4 +1,5 @@
 using Marquee.Core.Screen;
+using Marquee.Core.Sync;
 using Marquee.Core.Tracks;
 
 namespace Marquee.Core.Tests.Screen;
@@ -21,6 +22,33 @@ public class NoticesTests
     [Fact]
     public void Subtitles_On_ShowsLabel() =>
         Assert.Equal("Subtitles · English", Notices.Subtitles(new SubtitleTrack(2, "en", "English", false, false, true)));
+
+    private static TimeSpan Ms(double ms) => TimeSpan.FromMilliseconds(ms);
+
+    [Fact]
+    public void Audio_offset_notices()
+    {
+        Assert.Equal("Audio \u2212150 ms", Notices.AudioOffset(new OffsetStep(Ms(-150), false), fromNextItem: false));
+        Assert.Equal("Audio +2000 ms (limit)", Notices.AudioOffset(new OffsetStep(Ms(2000), true), fromNextItem: false));
+        Assert.Equal("Audio 0 ms", Notices.AudioOffset(new OffsetStep(Ms(0), false), fromNextItem: false));
+        Assert.Equal("Audio \u2212150 ms \u00b7 from the next item", Notices.AudioOffset(new OffsetStep(Ms(-150), false), fromNextItem: true));
+        Assert.Equal("Audio \u22122000 ms (limit) \u00b7 from the next item", Notices.AudioOffset(new OffsetStep(Ms(-2000), true), fromNextItem: true));
+    }
+
+    [Fact]
+    public void Subtitle_offset_notices()
+    {
+        Assert.Equal("Subtitles \u22120.5 s", Notices.SubtitleOffset(new OffsetStep(Ms(-500), false), isFile: false));
+        Assert.Equal("Subtitles +1.3 s", Notices.SubtitleOffset(new OffsetStep(Ms(1300), false), isFile: true));
+        Assert.Equal("Subtitles \u22121.0 s (limit for built-in subtitles)", Notices.SubtitleOffset(new OffsetStep(Ms(-1000), true), isFile: false));
+        Assert.Equal("Subtitles +30.0 s (limit)", Notices.SubtitleOffset(new OffsetStep(Ms(30000), true), isFile: false));
+        Assert.Equal("Subtitles +30.0 s (limit)", Notices.SubtitleOffset(new OffsetStep(Ms(30000), true), isFile: true));
+        Assert.Equal("Subtitles \u221230.0 s (limit)", Notices.SubtitleOffset(new OffsetStep(Ms(-30000), true), isFile: true));
+        Assert.Equal("Subtitles 0.0 s", Notices.SubtitleOffset(new OffsetStep(Ms(0), false), isFile: false));
+    }
+
+    [Fact]
+    public void No_video_to_sync_text() => Assert.Equal("No video to sync audio to", Notices.NoVideoToSync);
 
     [Fact]
     public void Dolby_decoder_hint_text() =>

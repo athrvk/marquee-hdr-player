@@ -1,4 +1,5 @@
 using System.Globalization;
+using Marquee.Core.Sync;
 using Marquee.Core.Tracks;
 
 namespace Marquee.Core.Screen;
@@ -8,6 +9,9 @@ public static class Notices
 {
     public const string NoSubtitles = "No subtitles";
     public const string Muted = "Muted";
+
+    /// <summary>A J / K press on an item with no video lane: audio sync has nothing to move (design M9 "The model").</summary>
+    public const string NoVideoToSync = "No video to sync audio to";
 
     /// <summary>A drop (or a picked item) with no file Marquee opens: nothing changes (design M6 "Opening a file").</summary>
     public const string CantOpenThatFile = "Marquee can't open that file";
@@ -39,6 +43,23 @@ public static class Notices
 
     public static string Subtitles(SubtitleTrack? track) =>
         "Subtitles · " + (track is null ? "Off" : track.Label);
+
+    /// <summary>
+    /// "Audio −150 ms", with " (limit)" at a bound, and " · from the next item" when the offset can't be applied to this item
+    /// (it can't seek, so the resync waits for the next open).
+    /// </summary>
+    public static string AudioOffset(OffsetStep step, bool fromNextItem) =>
+        "Audio " + SyncText.AudioDisplay(step.Value) + (step.AtLimit ? " (limit)" : "") + (fromNextItem ? " · from the next item" : "");
+
+    /// <summary>
+    /// "Subtitles −0.5 s", with " (limit)" at a bound. The built-in tracks' earliest bound, −1 s, reads "(limit for built-in
+    /// subtitles)": a subtitle file can go further, so the user knows to load one.
+    /// </summary>
+    public static string SubtitleOffset(OffsetStep step, bool isFile) =>
+        "Subtitles " + SyncText.SubtitleDisplay(step.Value)
+        + (!step.AtLimit ? ""
+            : !isFile && step.Value == SyncOffsets.SubtitleBuiltInEarliest ? " (limit for built-in subtitles)"
+            : " (limit)");
 
     /// <summary>Volume 0..1 as a whole percent, halves rounding away from zero.</summary>
     public static string Volume(double volume) =>
