@@ -64,6 +64,12 @@ What to look for in the log:
 | `sync: audio offset read: <ms> ms`, `sync: audio offset <ms> ms wanted (<key J\|key K\|key Shift+J\|menu\|script>)`, `sync: audio offset <ms> ms saved` | The audio offset: the stored value at the launch's first open (a scripted run or a check mode logs `… 0 ms (a scripted run reads no settings)` or `… 0 ms (a check mode reads no settings)` instead), each change, its save when it settles (a change still unsaved at the close, a replace or a Retry first logs `… change flushed at the close\|replace\|retry`) |
 | `sync: audio resync seek to <h:mm:ss.fff> for <ms> ms`, `sync: audio resync not needed (bound by seek\|switch)`, `… after the landing`, `… held (paused)`, `… on Play`, `… skipped (<why>)` | What happened once a change settled, or at the next landing, switch end or Play: the resync seek, or why none was made |
 | `sync: generation <g>: audio offset <ms> ms in effect, first audio sample stream <t> served <t> (start <t>)` | The core's proof of the shift: served − stream = the offset |
+| `sync: subtitle offset <ms> ms wanted (<key G\|key H\|key Shift+G\|menu\|script>), track <stream:n\|file:name>`, `sync: subtitle offset at the built-in limit (-1000 ms)` | A subtitle offset change on the shown track (each track keeps its own value); a built-in track stepped to its −1 s floor |
+| `sync: subtitle offset <ms> ms (<tag>), track <stream:n\|file:name>, epoch <e>: <n> cues re-timed in <ms> ms` | A track's cues moved to its offset, by the settle (`key …`, `menu`, `script`) or at an open, a Retry or a late resume key (`stored`); ends `(superseded)` when a newer change on the track took over. The time is for reading, never a check |
+| `sync: subtitle offset <ms> ms saved, track <key>`, `sync: subtitle offsets read: <key> <ms> ms, …`, `sync: subtitle offset changes flushed at the close\|replace\|retry`, `sync: subtitle offsets kept for this session (no resume key)` | Per-title storage in `resume.json`: a change saved once its re-time is done (or at the close, a replace or a Retry), the stored values at the open, and an item with no resume key (a scripted run logs `… (a scripted run reads and writes no store)`) |
+| `sync: subtitle offsets for the late key: <n> stored, <n> changed this session (kept, saved)` | The resume key arrived after the open: the session's changes are saved under it, the other tracks take their stored values |
+| `sync: cue lead <s.f> s (sink read position − playback position)` | **Only with `--log`.** How far ahead of playback the latest subtitle packet was read, while playing: at the first bar tick, then every 10 s of playback; none until a subtitle packet is read after a seek |
+| `subtitle cue dropped: <id> (an older offset epoch)` | **Only with `--log`.** A cue a re-time removed or replaced entered or exited; the router ignores it |
 | `display: kept awake (playing)`, `display: released (<reason>)` | The display is held awake while playing (any window state, not minimised) and released on pause, the Finished or error card, no item, a minimised window and the close; transitions only, the reason is `paused`, `ended or failed`, `no item`, `minimised` or `closing` |
 | `display: screen saver blocked`, `display: keep awake failed (SetThreadExecutionState returned 0)` | A screen saver or monitor-power command swallowed while held (once per held period); a refused hold (retried at the next refresh) |
 | `activation:` | A redirected launch (the running instance logs it), or one kept for a relaunch while closing |
@@ -79,6 +85,8 @@ What to look for in the log:
 | `C` | Subtitles off, or back on (the last track shown, else the first) |
 | `J` / `K` | Audio sync 50 ms earlier / later (within ±2 s); a notice shows the value. Applied by one resync seek 500 ms after the last press (held while paused until Play), and saved to `settings.json` (never in a scripted run) |
 | Shift+`J` (or Shift+`K`) | Audio sync back to 0 |
+| `G` / `H` | The shown subtitle track 100 ms earlier / later (files ±30 s, built-in −1 s … +30 s); a notice shows the value, "No subtitles" when off. The track's cues are re-timed 500 ms after the last press, and the value is saved per title and track in `resume.json` (never in a scripted run) |
+| Shift+`G` (or Shift+`H`) | The shown subtitle track's sync back to 0 |
 | `T`, or the bar's button | Opens and closes the audio & subtitles panel; ↑ / ↓ move and Enter picks while it's open |
 | `F`, or a double-click on the picture | Full screen on and off |
 | Esc | Closes the panel, else leaves full screen |
@@ -87,7 +95,7 @@ What to look for in the log:
 | Enter | Picks in the panel; else Retry (error card), or Play next / Watch again (Finished card; Play next when it is offered) |
 | `Ctrl+O` | Windows' file picker at any time; playback keeps going until a file is picked |
 | `I`, or the panel's `[×]` | Stats for nerds on and off (top-right, dim, takes no keys; stays across items) |
-| Right-click on the picture, Shift+F10, the Menu key | The menu: Play/Pause, Audio ▸ (tracks, then Sync earlier / later / Reset sync), Subtitles ▸, Open file…, Full screen, Copy debug info, Stats for nerds. Not over the Error or Finished cards or the open track panel; while it is open the player's keys go to the menu |
+| Right-click on the picture, Shift+F10, the Menu key | The menu: Play/Pause, Audio ▸ (tracks, then Sync earlier / later / Reset sync), Subtitles ▸ (the same for the shown track), Open file…, Full screen, Copy debug info, Stats for nerds. Not over the Error or Finished cards or the open track panel; while it is open the player's keys go to the menu |
 | Home | Undoes a resume (back to 0) for a while |
 | Drop a file on the window | Opens the first video or playlist; anything else shows "Marquee can't open that file" |
 | Media keys, the Windows media flyout | Play and Pause follow the play intent (also during a held Play); Next is Play next on the Finished card |

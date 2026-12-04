@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Globalization;
 using Marquee.Core.IO;
 using Marquee.Core.Playback;
 using Marquee.Core.Subtitles;
+using Marquee.Core.Sync;
 using Marquee.Core.Tracks;
 using Marquee.Core.Video;
 using Microsoft.UI.Dispatching;
@@ -21,8 +23,13 @@ sealed record SourceHandlers(
     Action<AudioTrack> AudioSwitched,
     Action<EndReason, string?> Ended);
 
-/// <summary>A track choice carried from one pipeline to the next (Retry), matched by stream index in the new one.</summary>
-sealed record TrackCarry(AudioTrack? Audio, SubtitleTrack? Subtitle, bool SubtitleExplicit, SubtitleTrack? LastSubtitle)
+/// <summary>
+/// A track choice carried from one pipeline to the next (Retry), matched by stream index in the new one. M9:
+/// <see cref="SubtitleOffsets"/> are the item's wanted subtitle offsets that aren't 0 (by track key), re-timed on the new
+/// pipeline once it has opened.
+/// </summary>
+sealed record TrackCarry(AudioTrack? Audio, SubtitleTrack? Subtitle, bool SubtitleExplicit, SubtitleTrack? LastSubtitle,
+    IReadOnlyDictionary<string, TimeSpan>? SubtitleOffsets = null)
 {
     public static TrackCarry From(TrackSelection selection) =>
         new(selection.Audio, selection.Subtitle, selection.SubtitleExplicit, selection.LastSubtitle);
@@ -38,6 +45,11 @@ sealed record TrackCarry(AudioTrack? Audio, SubtitleTrack? Subtitle, bool Subtit
 /// (they are handed over by the await that follows the open). Cues come from the pump thread; cue enter and exit from
 /// Media Foundation threads, which only queue to the UI thread.
 /// </para>
+/// <para>
+/// M9, the subtitle offset (spec B2): every cue goes on its track through a <see cref="CueRetimer"/>, at its track's offset
+/// Δs and epoch (<see cref="TimedTrackWriter"/> makes the Media Foundation cues). <see cref="Retime"/> moves a track's cues
+/// to a new Δs on an MTA worker, in chunks; the pump's <c>AddCue</c> waits at most one chunk.
+/// </para>
 /// </summary>
 sealed class MediaPipeline : IDisposable
 {
@@ -49,27 +61,41 @@ sealed class MediaPipeline : IDisposable
     Action<ShownPicture?>? _pictureShown;
     // The store's ImagesArrived handler (pump thread), kept to unwire it.
     Action<long>? _imagesArrived;
-    int _cueCount;
     int _disposed;
+    // The timed metadata track of each subtitle stream that could be added.
+    readonly IReadOnlyDictionary<int, TimedMetadataTrack> _tracks;
+    // M9: places every cue at its track's offset and epoch, and re-times a track (Retime).
+    readonly CueRetimer _retimer;
+    int _retimesInFlight;
+    // The presented subtitle stream (NoTrack when off), copied from the router's PresentedChanged for any thread (F3).
+    const int NoTrack = int.MinValue;
+    int _presented = NoTrack;
 
     MediaPipeline(
         MarqueeSource source, TrackCatalog tracksSeen, MediaPlaybackItem item, Dictionary<int, TimedMetadataTrack> tracks,
         CueRouter router, TrackSelection selection, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent,
-        ResilientHttpSource? http, long? contentLength, IReadOnlyDictionary<int, string> fileCodecs)
+        ResilientHttpSource? http, long? contentLength, IReadOnlyDictionary<int, string> fileCodecs,
+        IReadOnlyDictionary<int, string> fileNames)
     {
         Source = source;
         Tracks = tracksSeen;
         _http = http;
         _fileCodecs = fileCodecs;
+        _fileNames = fileNames;
         ContentLength = contentLength;
         Item = item;
         Router = router;
         Selection = selection;
         _ui = ui;
         _isCurrent = isCurrent;
-        _cueHandler = cue => AddCue(tracks, cue);
+        _tracks = tracks;
+        // Its log runs on the pump thread inside the source's cue lock too: queued, never written there (Task 1: removal is
+        // safe, so a re-time removes the old cues).
+        _retimer = new CueRetimer(new TimedTrackWriter(tracks), LogLater) { RemoveOld = true };
+        _cueHandler = cue => AddCue(cue);
         // The store's eviction follows the presented track (thread-safe): wired before the window's first Router.Show.
         router.PresentedChanged += source.Pictures.SetPresented;
+        router.PresentedChanged += OnPresentedChanged;
     }
 
     public MarqueeSource Source { get; }
@@ -97,6 +123,8 @@ sealed class MediaPipeline : IDisposable
 
     // The codec of each subtitle file track (by stream index), from the file's extension.
     readonly IReadOnlyDictionary<int, string> _fileCodecs;
+    // The bare file name of each subtitle file track (by stream index): its subtitle offset's key (M9).
+    readonly IReadOnlyDictionary<int, string> _fileNames;
 
     /// <summary>
     /// A subtitle track's codec name, for the stats panel: a file track's from its extension (<c>subrip</c>, <c>ass</c>,
@@ -108,6 +136,32 @@ sealed class MediaPipeline : IDisposable
         { IsFile: true } => _fileCodecs.TryGetValue(track.StreamIndex, out var codec) ? codec : null,
         _ => Source.SubtitleCodec(track.StreamIndex),
     };
+
+    /// <summary>
+    /// The key a subtitle track's offset is kept under (M9, spec B1: <c>stream:&lt;n&gt;</c>, or <c>file:&lt;name&gt;</c> with
+    /// the bare file name), or null for a file track whose name isn't known: never a crash, and never a <c>stream:</c> key
+    /// for a file (it would take the built-in −1 s floor). Such a track is not syncable. Any thread.
+    /// </summary>
+    public string? OffsetKeyOf(SubtitleTrack track)
+    {
+        try { return SubtitleOffsetKey.For(track, track.IsFile ? _fileNames.GetValueOrDefault(track.StreamIndex) : null); }
+        catch (ArgumentException) { return null; }
+    }
+
+    /// <summary>The stream of this pipeline's subtitle track whose offset key is <paramref name="key"/>, or null when none is.</summary>
+    public int? StreamOfOffsetKey(string key) => Tracks.Subtitles.FirstOrDefault(t => OffsetKeyOf(t) == key)?.StreamIndex;
+
+    /// <summary>Re-time workers still running (<see cref="Retime"/>): 0 when none. Any thread.</summary>
+    public int RetimesInFlight => Volatile.Read(ref _retimesInFlight);
+
+    /// <summary>
+    /// The presented subtitle track's offset Δs (zero with subtitles off). Any thread, never waits (pre-flight F3: read from
+    /// the retimer, never the router): the picture store's playhead is in content time, so a landing is converted with it.
+    /// </summary>
+    public TimeSpan PresentedOffset =>
+        Volatile.Read(ref _presented) is var stream && stream != NoTrack ? _retimer.OffsetOf(stream) : TimeSpan.Zero;
+
+    void OnPresentedChanged(int? stream) => Volatile.Write(ref _presented, stream ?? NoTrack);
 
     /// <summary>
     /// The media's size in bytes: the first response's length when known (&gt; 0) for http, the file's length for a file;
@@ -234,11 +288,13 @@ sealed class MediaPipeline : IDisposable
                     catalog, env.PreferredLanguage, source.SelectedAudio, carry.Subtitle, carry.SubtitleExplicit, carry.LastSubtitle);
             pipeline = new MediaPipeline(
                 source, catalog, item, tracks, new CueRouter(catalog.Subtitles), selection, ui, isCurrent, http, contentLength,
-                withFiles.ToDictionary(f => f.Track.StreamIndex, f => f.Codec));
-            // A file track's cues are all added up front, through the path the embedded cues take (no per-cue lines).
+                withFiles.ToDictionary(f => f.Track.StreamIndex, f => f.Codec),
+                withFiles.ToDictionary(f => f.Track.StreamIndex, f => f.Name));
+            // A file track's cues are all added up front, through the path the embedded cues take (no per-cue lines). The
+            // retimer keeps them (content time) for a later re-time.
             foreach (var f in withFiles)
             {
-                foreach (var cue in f.Cues) pipeline.AddCue(tracks, cue, detail: false);
+                foreach (var cue in f.Cues) pipeline.AddCue(cue, detail: false);
                 AppLog.Info($"subtitles: file track {f.Track.Label} (stream {f.Track.StreamIndex}): {f.Cues.Count} cues");
             }
             source.SubtitleCueReady += pipeline._cueHandler;
@@ -339,15 +395,19 @@ sealed class MediaPipeline : IDisposable
             _imagesArrived = null;
         }
         Router.PresentedChanged -= Source.Pictures.SetPresented;
+        Router.PresentedChanged -= OnPresentedChanged;
     }
 
     /// <summary>
-    /// Unsubscribes (<see cref="Unsubscribe"/>), then disposes the source, which stops the pump and ends any pending sample
-    /// request. Take the item off the player first (<c>Source = null</c>), so Media Foundation stops asking for samples.
+    /// Closes the retimer (once it returns, no cue is added to or removed from a track again, and a re-time in progress
+    /// stops after its chunk), unsubscribes (<see cref="Unsubscribe"/>), then disposes the source, which stops the pump and
+    /// ends any pending sample request. Take the item off the player first (<c>Source = null</c>), so Media Foundation stops
+    /// asking for samples.
     /// </summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _retimer.Close();
         Unsubscribe();
         Source.Dispose();
         if (_handlers is { } h) Source.Log -= h.Log;
@@ -375,39 +435,73 @@ sealed class MediaPipeline : IDisposable
     }
 
     /// <summary>
-    /// A cue from the source, on the pump thread (or the subscribing worker, for the replay), under the source's cue lock: it
-    /// must be quick and do no file I/O (its log lines are queued to the UI thread). A cue that began before the 0-based origin
-    /// is shown from 0, or dropped when it ended by then.
+    /// A cue from the source, on the pump thread (or the subscribing worker, for the replay; or <see cref="Open"/>'s worker
+    /// for a file's cues), under the source's cue lock: it must be quick and do no file I/O (its log lines are queued to the
+    /// UI thread). The retimer records it (content time) and places it at its track's offset Δs and epoch; one that begins
+    /// before the 0-based origin after the shift is shown from 0, or left off the track when it ended by then (kept for a
+    /// later re-time). It may wait for one chunk of a re-time in progress (pre-flight F14).
     /// </summary>
-    void AddCue(IReadOnlyDictionary<int, TimedMetadataTrack> tracks, SubtitleCue raw, bool detail = true)
+    void AddCue(SubtitleCue raw, bool detail = true)
     {
-        if (SubtitleCue.ClampToOrigin(raw) is not { } cue)
+        if (!_tracks.ContainsKey(raw.StreamIndex)) return;
+        if (_retimer.Add(raw) is not { } placed)
         {
-            if (detail) DetailLater($"subtitle cue dropped: stream {raw.StreamIndex} ended before the start ({raw.Start.TotalSeconds:0.###} s +{raw.Duration.TotalSeconds:0.###} s)");
+            // Not placed: dropped by the clamp (logged here), or the writer failed (the retimer logged it), or closed.
+            if (detail && SubtitleCue.ClampToOrigin(raw with { Start = raw.Start + _retimer.OffsetOf(raw.StreamIndex) }) is null)
+                DetailLater($"subtitle cue dropped: stream {raw.StreamIndex} ended before the start ({raw.Start.TotalSeconds:0.###} s +{raw.Duration.TotalSeconds:0.###} s)");
             return;
         }
-        if (!tracks.TryGetValue(cue.StreamIndex, out var track)) return;
-        var id = CueId.Format(cue, Interlocked.Increment(ref _cueCount));
-        try
+        // The router learns of every added picture cue (for its suspects; UI thread only), at its content start. This
+        // pipeline owns the router, so the note is queued whether or not the pipeline is current yet (the replay runs before).
+        if (raw.IsPicture)
         {
-            var timed = new TimedTextCue { Id = id, StartTime = cue.Start, Duration = cue.Duration };
-            // A picture cue has no lines: its id names its event in Source.Pictures.
-            if (!cue.IsPicture)
-                foreach (var line in cue.Text.Split('\n')) timed.Lines.Add(new TimedTextLine { Text = line });
-            track.AddCue(timed);
-            // The router learns of every added picture cue (for its suspects; UI thread only). This pipeline owns the router, so
-            // the note is queued whether or not the pipeline is current yet (the replay runs before it is).
-            if (cue.IsPicture)
+            var (stream, start) = (raw.StreamIndex, raw.Start);
+            _ui.TryEnqueue(() => Router.NotePictureAdded(stream, start));
+        }
+        if (detail) DetailLater($"subtitle cue added: {placed.Id} ({placed.Start.TotalSeconds:0.###} s +{placed.Duration.TotalSeconds:0.###} s)");
+    }
+
+    /// <summary>
+    /// Re-times a subtitle track to <paramref name="offset"/> (UI thread; M9, spec B2). The UI step: the retimer's
+    /// <see cref="CueRetimer.Begin"/> (new epoch, new Δs for every cue added from now on, a snapshot of the track's cues), then
+    /// <see cref="CueRouter.SetTrackTiming"/> with that epoch (the track's active cues go; stale-epoch events are dropped),
+    /// both here, Begin first. Then an MTA worker moves the snapshot in chunks (remove the old cue, add it at
+    /// <c>content start + Δs</c>), logs <c>sync: subtitle offset …: n cues re-timed in … ms</c> (<paramref name="tag"/> is
+    /// <c>key G</c>, <c>menu</c>, <c>script</c>, <c>stored</c> …) and calls <paramref name="done"/> with the run, on that
+    /// worker. A newer re-time of the same track supersedes this one; the pipeline's disposal stops it. Nothing on a
+    /// disposed pipeline, or for a stream that isn't one of its tracks.
+    /// </summary>
+    public void Retime(int streamIndex, TimeSpan offset, string tag, Action<RetimeRun>? done = null)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || !_tracks.ContainsKey(streamIndex)) return;
+        var run = _retimer.Begin(streamIndex, offset);
+        Router.SetTrackTiming(streamIndex, run.Epoch, offset);
+        var track = Tracks.Subtitles.FirstOrDefault(t => t.StreamIndex == streamIndex);
+        var key = (track is null ? null : OffsetKeyOf(track)) ?? $"stream:{streamIndex.ToString(CultureInfo.InvariantCulture)}";
+        // Counted here, before the worker starts, so a reader on the UI thread never sees 0 in between.
+        Interlocked.Increment(ref _retimesInFlight);
+        _ = Task.Run(() =>
+        {
+            try
             {
-                var (stream, start) = (cue.StreamIndex, cue.Start);
-                _ui.TryEnqueue(() => Router.NotePictureAdded(stream, start));
+                var clock = Stopwatch.StartNew();
+                while (Volatile.Read(ref _disposed) == 0 && _retimer.Step(run)) { }
+                clock.Stop();
+                var how = run.Done ? "" : run.Superseded ? " (superseded)" : " (stopped: the pipeline closed)";
+                // The time is a log value only, never asserted.
+                AppLog.Info($"sync: subtitle offset {SyncText.SignedMs(offset)} ms ({tag}), track {key}, epoch {run.Epoch}: " +
+                    $"{run.Added} cues re-timed in {clock.ElapsedMilliseconds} ms{how}");
+                done?.Invoke(run);
             }
-            if (detail) DetailLater($"subtitle cue added: {id} ({cue.Start.TotalSeconds:0.###} s +{cue.Duration.TotalSeconds:0.###} s)");
-        }
-        catch (Exception ex)
-        {
-            LogLater($"subtitle cue {id} not added: {ex.GetType().Name}: {ex.Message}");
-        }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"sync: the re-time of track {key} failed: {ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _retimesInFlight);
+            }
+        });
     }
 
     /// <summary>
@@ -421,7 +515,7 @@ sealed class MediaPipeline : IDisposable
         var info = CueId.Parse(id);
         if (info is { PictureId: { } pictureId } picture)
         {
-            Source.Pictures.SetPlayhead(picture.Start);
+            Source.Pictures.SetPlayhead(picture.Start); // the id's start: content time, as the store's
             _ui.TryEnqueue(() =>
             {
                 if (!_isCurrent(this)) return;
@@ -433,6 +527,9 @@ sealed class MediaPipeline : IDisposable
                     case PictureEntry.SkippedEndUnread:
                         AppLog.Detail($"picture: skipped event {pictureId} (its end was never read)");
                         return;
+                    case PictureEntry.StaleEpoch: // pre-flight F25
+                        AppLog.Detail($"subtitle cue dropped: {id} (an older offset epoch)");
+                        return;
                 }
                 AppLog.Detail($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
             });
@@ -442,8 +539,10 @@ sealed class MediaPipeline : IDisposable
         _ui.TryEnqueue(() =>
         {
             if (!_isCurrent(this)) return;
-            Router.Enter(stream, id, text, replacedByNext: info?.OpenEnded ?? false);
-            AppLog.Detail($"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
+            Router.Enter(stream, id, text, replacedByNext: info?.OpenEnded ?? false); // drops an older epoch's itself
+            AppLog.Detail(IsStale(stream, info)
+                ? $"subtitle cue dropped: {id} (an older offset epoch)"
+                : $"subtitle cue entered: {id}{(Router.IsPresented(stream) ? " (shown)" : "")}");
         });
     }
 
@@ -453,10 +552,13 @@ sealed class MediaPipeline : IDisposable
         _ui.TryEnqueue(() =>
         {
             if (!_isCurrent(this)) return;
-            Router.Exit(stream, id);
-            AppLog.Detail($"subtitle cue exited: {id}");
+            Router.Exit(stream, id); // a removal's exit (a re-time), or an older epoch's, is ignored there
+            AppLog.Detail($"subtitle cue exited: {id}{(IsStale(stream, CueId.Parse(id)) ? " (an older offset epoch)" : "")}");
         });
     }
+
+    /// <summary>Whether a cue's id is of an older offset epoch than its track's now (UI thread: the router's view).</summary>
+    bool IsStale(int stream, CueIdInfo? info) => (info?.Epoch ?? 0) < _retimer.EpochOf(stream);
 
     /// <summary>Logs from a thread that must not do file I/O (it holds a lock): queued to the UI thread, stamped now.</summary>
     void LogLater(string message)
@@ -489,7 +591,7 @@ sealed class MediaPipeline : IDisposable
     /// <see cref="ReadSubtitleFiles"/>, which never fails the open: anything it throws is logged by type (a message may carry a
     /// path) and gives no file tracks.
     /// </summary>
-    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues, string Codec)> ReadSubtitleFilesGuarded(string videoPath)
+    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues, string Codec, string Name)> ReadSubtitleFilesGuarded(string videoPath)
     {
         try { return ReadSubtitleFiles(videoPath); }
         catch (Exception ex)
@@ -510,9 +612,9 @@ sealed class MediaPipeline : IDisposable
     /// five seconds in, where the position reads 0:05.
     /// </para>
     /// </summary>
-    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues, string Codec)> ReadSubtitleFiles(string videoPath)
+    static List<(SubtitleTrack Track, IReadOnlyList<SubtitleCue> Cues, string Codec, string Name)> ReadSubtitleFiles(string videoPath)
     {
-        var result = new List<(SubtitleTrack, IReadOnlyList<SubtitleCue>, string)>();
+        var result = new List<(SubtitleTrack, IReadOnlyList<SubtitleCue>, string, string)>();
         var found = SidecarFiles.FindOnDisk(videoPath, m => AppLog.Info($"subtitles: {m}"));
         for (int i = 0; i < found.Count; i++)
         {
@@ -526,7 +628,7 @@ sealed class MediaPipeline : IDisposable
                     AppLog.Info($"subtitles: file {Path.GetFileName(file.Path)} dropped: no cues");
                     continue;
                 }
-                result.Add((track, cues, FileCodec(file.Path)));
+                result.Add((track, cues, FileCodec(file.Path), Path.GetFileName(file.Path)));
             }
             catch (Exception ex)
             {
@@ -578,4 +680,33 @@ sealed class MediaPipeline : IDisposable
         SourceState.Streaming => "streaming again",
         _ => state.ToString(),
     };
+}
+
+/// <summary>
+/// The retimer's Media Foundation side (M9): makes a <see cref="TimedTextCue"/> for each placement (a text cue's lines; a
+/// picture cue has none, its id names its event) and adds it to its stream's track, and keeps <c>id → cue</c> per track,
+/// because <see cref="TimedMetadataTrack.RemoveCue"/> takes the cue object (pre-flight F32). Called only under the retimer's
+/// lock, so it needs none of its own; it may throw (the retimer logs it).
+/// </summary>
+sealed class TimedTrackWriter(IReadOnlyDictionary<int, TimedMetadataTrack> tracks) : ICueTrackWriter
+{
+    readonly Dictionary<int, Dictionary<string, TimedTextCue>> _cues = [];
+
+    public void Add(CuePlacement cue)
+    {
+        var track = tracks[cue.StreamIndex];
+        var timed = new TimedTextCue { Id = cue.Id, StartTime = cue.Start, Duration = cue.Duration };
+        if (!cue.Raw.IsPicture)
+            foreach (var line in cue.Raw.Text.Split('\n')) timed.Lines.Add(new TimedTextLine { Text = line });
+        track.AddCue(timed);
+        if (!_cues.TryGetValue(cue.StreamIndex, out var byId)) _cues[cue.StreamIndex] = byId = new(StringComparer.Ordinal);
+        byId[cue.Id] = timed;
+    }
+
+    public void Remove(int streamIndex, string id)
+    {
+        if (!_cues.TryGetValue(streamIndex, out var byId) || !byId.TryGetValue(id, out var timed)) return;
+        tracks[streamIndex].RemoveCue(timed); // raises the cue's exit (Task 1), which the router ignores by its epoch
+        byId.Remove(id);
+    }
 }

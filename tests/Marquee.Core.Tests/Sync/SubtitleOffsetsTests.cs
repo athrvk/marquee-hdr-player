@@ -35,6 +35,15 @@ public class SubtitleOffsetsTests
     }
 
     [Fact]
+    public void A_file_tracks_key_keeps_only_the_bare_file_name()
+    {
+        // A full local path must never reach resume.json: the key keeps the name after the last separator.
+        Assert.Equal("file:Northbound.S01E03.en.srt", SubtitleOffsetKey.For(File(9), @"Media\Northbound\Northbound.S01E03.en.srt"));
+        Assert.Equal("file:Northbound.S01E03.en.srt", SubtitleOffsetKey.For(File(9), "/media/Northbound/Northbound.S01E03.en.srt"));
+        Assert.ThrowsAny<ArgumentException>(() => SubtitleOffsetKey.For(File(9), @"Media\Northbound\")); // no name left
+    }
+
+    [Fact]
     public void Steps_are_bounded_by_the_keys_kind()
     {
         var book = new SubtitleOffsetBook();
@@ -164,5 +173,29 @@ public class SubtitleOffsetsTests
         book.Load(new Dictionary<string, TimeSpan> { ["file:a.srt"] = Ms(-3000) });
 
         Assert.Equal(new[] { ("file:a.srt", Ms(-3000)), ("stream:3", Ms(500)) }, Sorted(book.NonZero()));
+    }
+
+    [Fact]
+    public void Reopened_makes_every_wanted_value_unapplied_and_keeps_the_session_changes()
+    {
+        // A Retry's new pipeline has nothing re-timed: the window's book is carried, and its applied values go back to 0.
+        var book = new SubtitleOffsetBook();
+        book.Set("stream:3", Ms(500));
+        book.MarkApplied("stream:3", Ms(500));
+        book.Load(new Dictionary<string, TimeSpan> { ["file:a.srt"] = Ms(-3000) });
+        book.MarkApplied("file:a.srt", Ms(-3000));
+        book.Set("stream:4", Ms(200));
+        book.MarkApplied("stream:4", Ms(200));
+        book.Step("stream:4", SyncMove.Reset);
+        book.MarkApplied("stream:4", TimeSpan.Zero);
+        Assert.Empty(book.Unapplied);
+
+        book.Reopened();
+
+        Assert.Equal(new[] { "file:a.srt", "stream:3" }, book.Unapplied); // stream:4 is at 0: nothing to re-time
+        Assert.Equal(Ms(500), book.Wanted("stream:3"));
+        // Still the session's changes: a late key's stored value doesn't replace them, and they are saved under it.
+        var save = book.MergeLate(new Dictionary<string, TimeSpan> { ["stream:3"] = Ms(-800), ["stream:4"] = Ms(300) });
+        Assert.Equal(new[] { ("stream:3", Ms(500)), ("stream:4", TimeSpan.Zero) }, Sorted(save));
     }
 }

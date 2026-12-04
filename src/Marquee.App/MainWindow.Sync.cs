@@ -1,9 +1,13 @@
+using System.Globalization;
 using Marquee.Core.Playback;
+using Marquee.Core.Resume;
 using Marquee.Core.Screen;
 using Marquee.Core.Stats;
+using Marquee.Core.Subtitles;
 using Marquee.Core.Sync;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml.Input;
+using Windows.Media.Playback;
 using Windows.System;
 using Windows.UI.Core;
 
@@ -30,7 +34,13 @@ enum AudioSyncPhase
 /// The audio sync offset (design M9, A): J / K (and Shift for the reset), the menu's Audio ▸ sync items and the dev driver
 /// change the window's value <see cref="_audioWanted"/>, which is staged on the source at once; the change settles 500 ms after
 /// the last press (<see cref="SyncSettle"/>), is then saved (<c>settings.json</c>) and applied by one resync seek
-/// (<see cref="AudioResync"/>), unless another seek or switch has bound it meanwhile. Everything here runs on the UI thread.
+/// (<see cref="AudioResync"/>), unless another seek or switch has bound it meanwhile.
+/// <para>
+/// The subtitle offset (design M9, B): G / H (and Shift for the reset), the menu's Subtitles ▸ sync items and the driver
+/// change the shown track's value in the item's <see cref="_subtitleOffsets"/>; the same settle then re-times every
+/// unapplied track of the pipeline (<see cref="MediaPipeline.Retime"/>) and saves each change in the resume entry, on the
+/// re-time's worker once it is done. Everything else here runs on the UI thread.
+/// </para>
 /// </summary>
 public sealed partial class MainWindow
 {
@@ -44,6 +54,21 @@ public sealed partial class MainWindow
     readonly AudioSyncChanges _audioChanges = new();
     readonly SyncSettle _settle = new(TimeProvider.System);
     readonly AudioResync _audioResync = new();
+
+    // The item's subtitle offsets per track key (wanted and applied): new for a new item (a replace), the same across a
+    // Retry (its session changes still win over a late key's stored values).
+    SubtitleOffsetBook _subtitleOffsets = new();
+    // The subtitle changes of this item not saved yet (track key -> value): set by each press, cleared once a save has
+    // run (the re-time's worker, a late key) or at a flush (the close, a replace, a Retry: pre-flight F7). A new instance per item.
+    Dictionary<string, TimeSpan> _subtitleUnsaved = new(StringComparer.Ordinal);
+    // The last press's tag per track key, for the re-time line.
+    readonly Dictionary<string, string> _subtitleTags = new(StringComparer.Ordinal);
+    // A subtitle change waits for its settle's UI step (its own flag: a subtitle-only settle never arms the audio resync).
+    bool _subtitleChangedSinceSettle;
+    // "kept for this session (no resume key)" is logged once per item.
+    bool _subtitleNoKeyLogged;
+    // The cue lead line (--log): the pipeline and playback position of the last one.
+    (MediaPipeline Pipeline, TimeSpan Position)? _cueLeadAt;
 
     /// <summary>
     /// A scripted run (Debug, <c>MARQUEE_DEV_SCRIPT</c>) reads and writes no settings: its offset starts at 0 and lives in
@@ -64,8 +89,15 @@ public sealed partial class MainWindow
     string? SettingsUntouchedWhy =>
         ScriptedRun ? "a scripted run" : _launch is { IsCheckMode: true } ? "a check mode" : null;
 
-    /// <summary>The constructor's part: the settle's callback (on the timer's thread) is marshalled to the UI thread.</summary>
-    void InitSync() => _settle.Settled += OnSettleFired;
+    /// <summary>
+    /// The constructor's part: the settle's callback (on the timer's thread) is marshalled to the UI thread, and the cue lead
+    /// rides the bar's timeline tick.
+    /// </summary>
+    void InitSync()
+    {
+        _settle.Settled += OnSettleFired;
+        _view.TimelineTick += LogCueLead;
+    }
 
     void OnSettleFired() => _ui.TryEnqueue(OnSyncSettled);
 
@@ -163,19 +195,42 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// The keys went quiet (UI thread, queued from the settle's timer): the audio change is saved (never in a scripted run or
-    /// a check mode), the resync is armed (every settle that carried an audio change: F15, so a change another seek already
-    /// bound is logged as not needed) and checked at once. A press that came after the timer fired and before this step ran
-    /// has started the settle again: this step leaves the change to that settle (<see cref="AudioSyncChanges.TakeSettled"/>),
-    /// which then arms and checks, so a change is never left armed with nothing to check it (fix round 1).
+    /// The keys went quiet (UI thread, queued from the settle's timer). Each kind of change has its own flag:
+    /// <list type="bullet">
+    /// <item>Subtitles: every unapplied track of the pipeline is re-timed (<see cref="ApplySubtitleChanges"/>).</item>
+    /// <item>Audio: the change is saved (never in a scripted run or a check mode), the resync is armed (every settle that
+    /// carried an audio change: F15, so a change another seek already bound is logged as not needed) and checked at once.
+    /// A subtitle-only settle never arms it, but checks a resync already armed.</item>
+    /// </list>
+    /// A press that came after the timer fired and before this step ran has started the settle again: this step leaves
+    /// that kind's change to the running settle (<see cref="AudioSyncChanges.TakeSettled"/>, and the same rule for
+    /// subtitles), which then handles it once (fix round 1).
     /// </summary>
     void OnSyncSettled()
     {
-        if (_closed || !_audioChanges.TakeSettled(_settle.Running)) return;
-        SaveAudioOffset();
-        _audioResync.Arm();
-        CheckResync("settle");
+        if (_closed) return;
+        bool audio = _audioChanges.TakeSettled(_settle.Running);
+        if (_subtitleChangedSinceSettle && !_settle.Running)
+        {
+            _subtitleChangedSinceSettle = false;
+            ApplySubtitleChanges();
+        }
+        if (audio)
+        {
+            SaveAudioOffset();
+            _audioResync.Arm();
+        }
+        // A subtitle-only settle never arms, but it checks a resync already armed: a landing during that settle found it
+        // "settling" (silent) and left the check to this step.
+        if (audio || _audioResync.Armed) CheckResync("settle");
     }
+
+    /// <summary>
+    /// A subtitle offset change is not yet in effect on the pipeline: a change waits for its settle's UI step (while the
+    /// settle runs, and in the F6 gap after it fired, when the settle reads not running and nothing is re-timing yet), or a
+    /// re-time worker runs. For the driver (Task 9).
+    /// </summary>
+    internal bool SubtitleSyncBusy => _subtitleChangedSinceSettle || _pipeline?.RetimesInFlight > 0;
 
     /// <summary>
     /// Saves an unsaved change (the store logs a failure); a scripted run or a check mode only forgets it. A flush (the close,
@@ -314,7 +369,7 @@ public sealed partial class MainWindow
 
     /// <summary>
     /// The stats' Sync row: the wanted audio offset (null with no video or no audio) and its state, and the shown subtitle
-    /// track's offset (0 for now; null with subtitles off). Null with no item.
+    /// track's wanted offset (null with subtitles off). Null with no item.
     /// </summary>
     SyncStats? SyncStatsNow(MediaPipeline? p)
     {
@@ -331,14 +386,261 @@ public sealed partial class MainWindow
                 !source.Mss.CanSeek ? AudioSyncState.NextItem : AudioSyncState.NextSeek, // can't seek, else Finished
             _ => AudioSyncState.Applied,
         };
-        return new SyncStats(audio, state, p.Selection.Subtitle is null ? null : TimeSpan.Zero);
+        return new SyncStats(audio, state, p.Selection.Subtitle is null ? null : ShownSubtitleOffset(p));
     }
 
     /// <summary>
-    /// The menu's sync items: audio for an item with video and audio. The subtitle items stay disabled until the subtitle
-    /// offset is wired (they would do nothing yet).
+    /// The menu's sync items: audio for an item with video and audio; subtitles for a shown track (one with an offset key),
+    /// with its wanted offset.
     /// </summary>
-    MenuSync MenuSyncNow() =>
-        new(AudioEnabled: _pipeline?.Source.CanSyncAudio == true, AudioOffset: _audioWanted, SubtitleEnabled: false,
-            SubtitleOffset: TimeSpan.Zero);
+    MenuSync MenuSyncNow()
+    {
+        var p = _pipeline;
+        bool subtitles = p?.Selection.Subtitle is { } shown && p.OffsetKeyOf(shown) is not null;
+        return new(AudioEnabled: p?.Source.CanSyncAudio == true, AudioOffset: _audioWanted, SubtitleEnabled: subtitles,
+            SubtitleOffset: p is null ? TimeSpan.Zero : ShownSubtitleOffset(p));
+    }
+
+    // ---- The subtitle offset (design M9, B): G earlier, H later, Shift+G or Shift+H reset ----
+
+    /// <summary>
+    /// G, H, Shift+G and Shift+H, with the J / K rules: no-ops before an item has opened, in check modes and while the menu
+    /// owns the keys (unhandled), and while the track panel is open. A plain G or H with Shift down returns unhandled.
+    /// </summary>
+    void OnSubtitleSyncKey(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs e)
+    {
+        bool reset = sender.Modifiers.HasFlag(VirtualKeyModifiers.Shift);
+        if (!reset && ShiftDown()) return;
+        if (!PlaybackReady || _launch is { IsCheckMode: true } || MenuOwnsKeys) return;
+        e.Handled = true;
+        if (_panel.IsOpen) return;
+        var key = sender.Key == VirtualKey.G ? "G" : "H";
+        SubtitleSyncPress(reset ? SyncMove.Reset : key == "G" ? SyncMove.Earlier : SyncMove.Later, reset ? $"key Shift+{key}" : $"key {key}");
+    }
+
+    /// <summary>
+    /// One step of the shown subtitle track's offset (keys, menu, driver; <paramref name="tag"/> is <c>key G</c>,
+    /// <c>key H</c>, <c>key Shift+G</c>, <c>menu</c> or <c>script</c>). With subtitles off the notice reads "No subtitles" and
+    /// nothing changes.
+    /// </summary>
+    internal void SubtitleSyncPress(SyncMove move, string tag)
+    {
+        if (_closed || _pipeline is not { } p || ShownSubtitleKey(p) is not { } key) return;
+        ApplySubtitleOffset(key, _subtitleOffsets.Step(key, move), tag);
+    }
+
+    /// <summary>The driver's set: <paramref name="wanted"/> rounded to 100 ms and clamped to the track's bounds, then as a press.</summary>
+    internal void SubtitleSyncSet(TimeSpan wanted, string tag)
+    {
+        if (_closed || _pipeline is not { } p || ShownSubtitleKey(p) is not { } key) return;
+        ApplySubtitleOffset(key, _subtitleOffsets.Set(key, wanted), tag);
+    }
+
+    /// <summary>The shown track's offset key; null (with the notice and a line) when subtitles are off or it has none.</summary>
+    string? ShownSubtitleKey(MediaPipeline p)
+    {
+        if (p.Selection.Subtitle is not { } shown)
+        {
+            _screen.ShowNotice(Notices.NoSubtitles);
+            AppLog.Info("sync: subtitle keys ignored (subtitles off)");
+            return null;
+        }
+        if (p.OffsetKeyOf(shown) is { } key) return key;
+        AppLog.Warn($"sync: subtitle keys ignored (the track {shown.Label} has no offset key)");
+        return null;
+    }
+
+    /// <summary>The shown track's wanted offset (0 with none, or with no offset key).</summary>
+    TimeSpan ShownSubtitleOffset(MediaPipeline p) =>
+        p.Selection.Subtitle is { } shown && p.OffsetKeyOf(shown) is { } key ? _subtitleOffsets.Wanted(key) : TimeSpan.Zero;
+
+    /// <summary>The new wanted value (the book has it), the notice, the lines, then the settle.</summary>
+    void ApplySubtitleOffset(string key, OffsetStep step, string tag)
+    {
+        bool isFile = SubtitleOffsetKey.IsFile(key);
+        _subtitleUnsaved[key] = step.Value;
+        _subtitleTags[key] = tag;
+        _subtitleChangedSinceSettle = true;
+        _screen.ShowNotice(Notices.SubtitleOffset(step, isFile));
+        AppLog.Info($"sync: subtitle offset {SyncText.SignedMs(step.Value)} ms wanted ({tag}), track {key}");
+        if (step.AtLimit && !isFile && step.Value == SyncOffsets.SubtitleBuiltInEarliest)
+            AppLog.Info("sync: subtitle offset at the built-in limit (-1000 ms)");
+        _settle.Changed();
+    }
+
+    /// <summary>
+    /// The settle's subtitle step: every unapplied track of the pipeline is re-timed to its wanted value (whichever track is
+    /// shown by now), then marked applied. Each change of this session is saved in the resume entry by the re-time's worker
+    /// once the run is done; with no resume key (yet) it is kept for the session, logged once per item. With no pipeline
+    /// (the error card) the values stay unapplied, and the next open re-times them.
+    /// </summary>
+    void ApplySubtitleChanges()
+    {
+        if (_pipeline is not { } p) return;
+        var tracker = _resume;
+        var unsaved = _subtitleUnsaved;
+        bool changes = false;
+        foreach (var trackKey in _subtitleOffsets.Unapplied)
+        {
+            if (p.StreamOfOffsetKey(trackKey) is not { } stream) continue;
+            var value = _subtitleOffsets.Wanted(trackKey);
+            bool changed = unsaved.TryGetValue(trackKey, out var pending) && pending == value;
+            changes |= changed;
+            Action<RetimeRun>? save = changed && tracker is not null
+                ? run =>
+                {
+                    // On the worker, once the run is done (a superseded run's newer one saves; a closed one's is saved at
+                    // the flush). The key is read now: one that arrived during the run is used.
+                    if (run.Done && tracker.Key is { } key) SaveSubtitleOffsets(key, unsaved, [new(trackKey, value)]);
+                }
+                : null;
+            p.Retime(stream, value, _subtitleTags.GetValueOrDefault(trackKey, "stored"), save);
+            _subtitleOffsets.MarkApplied(trackKey, value);
+        }
+        if (changes && tracker?.Key is null && !_subtitleNoKeyLogged)
+        {
+            _subtitleNoKeyLogged = true;
+            AppLog.Info(ScriptedRun
+                ? "sync: subtitle offsets kept for this session (a scripted run reads and writes no store)"
+                : "sync: subtitle offsets kept for this session (no resume key)");
+        }
+    }
+
+    /// <summary>
+    /// Saves subtitle offsets under <paramref name="key"/> (any thread; the store is thread-safe and never throws), each
+    /// logged, then clears them from <paramref name="unsaved"/> on the UI thread (the item's map, unless a newer press changed
+    /// a value meanwhile).
+    /// </summary>
+    void SaveSubtitleOffsets(ResumeKey key, Dictionary<string, TimeSpan> unsaved, IReadOnlyList<KeyValuePair<string, TimeSpan>> values)
+    {
+        foreach (var (track, value) in values) SaveSubtitleOffset(key, track, value);
+        _ui.TryEnqueue(() =>
+        {
+            foreach (var (track, value) in values)
+                if (unsaved.TryGetValue(track, out var now) && now == value) unsaved.Remove(track);
+        });
+    }
+
+    /// <summary>
+    /// The close, a replace or a Retry (pre-flight F7): a subtitle change still settling, or settled with its save not yet
+    /// run, is not lost. A queued settle step does nothing for it any more, and every unsaved change is saved now under
+    /// <paramref name="tracker"/>'s key (the item's; read before a replace swaps the tracker). With no key: a scripted run or
+    /// a check mode saves nothing; a Retry keeps them for a late key; the close and a replace drop them. Call it after the
+    /// settle is flushed (<see cref="FlushAudioSync"/>).
+    /// </summary>
+    void FlushSubtitleSync(string why, ResumeTracker? tracker)
+    {
+        bool settling = _subtitleChangedSinceSettle;
+        _subtitleChangedSinceSettle = false;
+        if (_subtitleUnsaved.Count == 0) return;
+        if (tracker?.Key is not { } key)
+        {
+            if (why != "retry") _subtitleUnsaved.Clear();
+            return;
+        }
+        AppLog.Info($"sync: subtitle offset changes flushed at the {why}{(settling ? " (they were still settling)" : "")}");
+        foreach (var (track, value) in _subtitleUnsaved) SaveSubtitleOffset(key, track, value);
+        _subtitleUnsaved.Clear();
+    }
+
+    /// <summary>One track's offset into the resume entry, logged (any thread). Never throws.</summary>
+    void SaveSubtitleOffset(ResumeKey key, string track, TimeSpan value)
+    {
+        try
+        {
+            _services.Resume.SetSubtitleOffset(key, track, value);
+            AppLog.Info($"sync: subtitle offset {SyncText.SignedMs(value)} ms saved, track {track}");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"sync: subtitle offset save failed, track {track}: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>A replace: the new item starts with no subtitle offsets of its own (its first open loads them).</summary>
+    void ResetSubtitleSync()
+    {
+        _subtitleOffsets = new SubtitleOffsetBook();
+        _subtitleUnsaved = new Dictionary<string, TimeSpan>(StringComparer.Ordinal);
+        _subtitleTags.Clear();
+        _subtitleChangedSinceSettle = false;
+        _subtitleNoKeyLogged = false;
+        _cueLeadAt = null;
+    }
+
+    /// <summary>
+    /// A new pipeline has attached (UI thread, before the player gets its item: pre-flight F23). Nothing on it is re-timed
+    /// yet (<see cref="SubtitleOffsetBook.Reopened"/>). A first open with its key known loads the entry's
+    /// <paramref name="stored"/> offsets; a Retry keeps the window's book (carried). Then every unapplied track of the
+    /// pipeline is re-timed once (<c>stored</c>), and nothing is saved.
+    /// </summary>
+    void ApplySubtitleOffsetsAtOpen(MediaPipeline p, IReadOnlyDictionary<string, TimeSpan>? stored)
+    {
+        _subtitleOffsets.Reopened();
+        if (stored is { Count: > 0 })
+        {
+            _subtitleOffsets.Load(stored);
+            AppLog.Info($"sync: subtitle offsets read: {string.Join(", ", stored.Select(e => $"{e.Key} {SyncText.SignedMs(e.Value)} ms"))}");
+        }
+        RetimeUnapplied(p, except: null);
+    }
+
+    /// <summary>Re-times each unapplied track of <paramref name="p"/> (but <paramref name="except"/>'s keys) to its wanted value, as <c>stored</c>.</summary>
+    void RetimeUnapplied(MediaPipeline p, IReadOnlyDictionary<string, TimeSpan>? except)
+    {
+        foreach (var trackKey in _subtitleOffsets.Unapplied)
+        {
+            if (except?.ContainsKey(trackKey) == true || p.StreamOfOffsetKey(trackKey) is not { } stream) continue;
+            var value = _subtitleOffsets.Wanted(trackKey);
+            p.Retime(stream, value, "stored");
+            _subtitleOffsets.MarkApplied(trackKey, value);
+        }
+    }
+
+    /// <summary>
+    /// The resume key arrived late (UI thread; <paramref name="stored"/> was read on the worker, whether or not a jump
+    /// follows): the tracks changed this session keep their values, which are saved under the key now; every other track
+    /// takes its stored value and is re-timed (<c>stored</c>). Nothing once a replace has made the item another one's.
+    /// </summary>
+    void MergeLateSubtitleOffsets(ResumeTracker tracker, ResumeKey key, IReadOnlyDictionary<string, TimeSpan> stored)
+    {
+        if (_closed || !ReferenceEquals(_resume, tracker)) return;
+        var changed = _subtitleOffsets.MergeLate(stored);
+        if (stored.Count > 0 || changed.Count > 0)
+            AppLog.Info($"sync: subtitle offsets for the late key: {stored.Count} stored, {changed.Count} changed this session (kept, saved)");
+        if (changed.Count > 0)
+        {
+            var unsaved = _subtitleUnsaved;
+            var values = changed.ToList();
+            _ = Task.Run(() => SaveSubtitleOffsets(key, unsaved, values));
+        }
+        if (_pipeline is { } p) RetimeUnapplied(p, except: changed);
+    }
+
+    /// <summary>
+    /// The cue lead (<c>--log</c>, a detail line; spec F): on the bar's timeline tick while playing, at the first tick and
+    /// then every 10 s of playback, how far the latest subtitle packet read is ahead of playback. None while nothing was
+    /// read since the last seek (or the item has no subtitle stream).
+    /// </summary>
+    void LogCueLead()
+    {
+        if (!AppLog.Detailed || _closed || _pipeline is not { } p || p.Source.SinkReadPosition is not { } read) return;
+        TimeSpan position;
+        try
+        {
+            var session = _player.PlaybackSession;
+            if (session.PlaybackState != MediaPlaybackState.Playing) return;
+            position = session.Position;
+        }
+        catch (Exception)
+        {
+            return; // the bar logs a failing position read
+        }
+        if (_cueLeadAt is { } last && ReferenceEquals(last.Pipeline, p) && position >= last.Position
+            && position - last.Position < TimeSpan.FromSeconds(10))
+            return;
+        _cueLeadAt = (p, position);
+        AppLog.Detail(string.Create(CultureInfo.InvariantCulture,
+            $"sync: cue lead {(read - position).TotalSeconds:0.0} s (sink read position \u2212 playback position)"));
+    }
 }

@@ -1037,3 +1037,46 @@ Core gains `ScreenModel.PlayIntentPaused` and the `SettingsStore` fixes below (t
 - **The keys.** `J`, `K`, `Shift+J` and `Shift+K` are four accelerators on one handler. A plain one returns unhandled while Shift
   is down. Whether a plain accelerator fires with Shift held is still unverified (Task 9's driver can't press keys either); the
   guard makes either answer safe.
+
+### Task 7: the subtitle offset in the App
+
+`MediaPipeline` puts every cue through a `CueRetimer` (`TimedTrackWriter` makes the Media Foundation cues and keeps `id → cue`
+per track for `RemoveCue`); `MainWindow.Sync.cs` holds the keys, the book, the settle step, the saves and the cue lead. Core gains
+`MarqueeSource.SinkReadPosition` (over `PacketPump.SinkReadTo`, under the pump's lock) and `SubtitleOffsetBook.Reopened`.
+
+- **The landing's playhead (pre-flight F3).** `OnSeekLanded` runs on the source's thread, so it reads Δs from the retimer
+  (`MediaPipeline.PresentedOffset`: the presented stream is a volatile copy kept from `PresentedChanged`, and `CueRetimer.OffsetOf`
+  never waits), never the router: `Pictures.SetPlayhead(actual − Δs)`.
+- **The key method (F22)** is `MediaPipeline.OffsetKeyOf(SubtitleTrack)`. It returns `string?`: null for a file track whose name
+  isn't known (`SubtitleOffsetKey.For` throws there), so the App never crashes on it; such a track is not syncable (the keys log
+  it, the menu's items are disabled). `SubtitleOffsetKey.For` now keeps only `Path.GetFileName` of the name, so a path given by
+  mistake never reaches `resume.json` (Task 4 minor 6, `A_file_tracks_key_keeps_only_the_bare_file_name`).
+- **At open (F23).** `DecideResume` (the open worker) puts the entry's `SubtitleOffsets` in the `ResumeDecision`; the UI thread
+  loads and re-times them right after `Attach`, before `_player.Source` (so every branch: resume, Retry, from 0). Every open first
+  calls `Reopened()`: the new pipeline has nothing re-timed, so the book's non-zero wanted values are unapplied again.
+- **Retry keeps the book.** The book is the item's and is carried by Retry as the same object (with `Reopened`), not rebuilt
+  from `TrackCarry.SubtitleOffsets` with `Load`: `Load` doesn't mark changes, so a late key after a Retry would otherwise replace
+  the user's change with the stored value. `TrackCarry.SubtitleOffsets` records the carried values (the Retry line names them);
+  the new pipeline re-times the book's unapplied tracks, which also covers a late key merged while no pipeline was attached.
+- **Saves (F7).** An "unsaved" map (track key → value, per item) is set by each press and cleared once a save has actually run.
+  The settle's save runs on the re-time's worker when the run is **done** (a superseded run's newer one saves; a run stopped by
+  the pipeline's disposal is saved by the flush). The close, a replace and a Retry flush: the settle is flushed once (by the audio
+  flush), a queued settle step then does nothing, and every unsaved value is saved now under the item's key (read before a replace
+  swaps the tracker). With no key, a Retry keeps them for a late key; the close and a replace drop them. Scripted runs and check
+  modes have no tracker, so they never save; their settle logs `… kept for this session (a scripted run reads and writes no store)`.
+- **The settle (Task 6's restructure).** Subtitles have their own "changed" flag, with the fix-round-1 rule (a step that runs while
+  a newer settle is running leaves the change to it). A subtitle-only settle runs the re-time and never arms the audio resync, but it checks one already armed: a landing during
+  that settle found the check "settling" (silent) and left it to the settle's step, which would otherwise strand it. The driver
+  (Task 9) reads `SubtitleSyncBusy` (a change waiting for its settle step, the F6 gap included, or a re-time running).
+- **The late key.** `WatchLateIdentity` reads `store.Get(key)` for the offsets before either of its returns (a Retry replaced the
+  pipeline, or no jump), then the UI thread merges into the book only while the tracker is still the window's, saves the session's
+  changes under the key, and re-times every other unapplied track of the window's current pipeline (`stored`).
+- **Stale epochs (F25).** `OnCueEntered`'s picture switch has a `StaleEpoch` arm (a detail line, return). Text entries and exits of
+  an older epoch are dropped by the router itself; their detail lines say so.
+- **Lines.** The re-time line is logged by the worker (`… (superseded)` or `… (stopped: the pipeline closed)` when it didn't run
+  to the end). `subtitle cue added` lines come from the pump's and the replay's cues only, never from a re-time's re-adds (one line
+  per change, not 1–2 k). The cue lead rides the bar's 5 s timeline tick: the first tick while playing, then every 10 s of
+  playback; nothing while `SinkReadPosition` is null (after each seek until a subtitle packet, or with no subtitle stream).
+- **`SinkReadPosition_follows_the_latest_subtitle_packet` (F9)** asserts against the seam: once the pump idles, the position equals
+  the latest raised cue's start (an SRT cue starts at its packet's time) and is at least the 1 s "Line one". The raised cues are
+  replayed to a late subscriber, so none read before the test subscribed is missed. Here the pump idled having read only "Line one".

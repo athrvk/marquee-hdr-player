@@ -431,6 +431,18 @@ internal sealed class PacketPump : IDisposable
         }
     }
 
+    /// <summary>
+    /// The latest packet timestamp handed to a sink (a subtitle lane) in the current generation, in the streams' timestamps:
+    /// null after each seek until a sink packet is handed on (M9, the cue lead). Any thread.
+    /// </summary>
+    internal TimeSpan? SinkReadTo
+    {
+        get
+        {
+            lock (_gate) return _sinkReadTo;
+        }
+    }
+
     /// <summary>Test hook: the samples queued for a lane (regular and overflow), by the key it was created with.</summary>
     internal int QueuedCount(int streamIndex)
     {

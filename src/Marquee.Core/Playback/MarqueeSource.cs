@@ -651,6 +651,13 @@ public sealed class MarqueeSource : IDisposable
     /// <summary>Completes when the pump thread has stopped and freed the demuxer and decoder.</summary>
     internal Task PumpExited => _pump.Exited;
 
+    /// <summary>
+    /// The latest subtitle packet time the pump has handed to a subtitle sink in the current generation, on Media
+    /// Foundation's 0-based timeline (clamped at 0 like the cues); null after each seek until a subtitle packet is read, and
+    /// for an item with no subtitle stream. Any thread. With the playback position it gives the cue lead (M9, spec B3).
+    /// </summary>
+    public TimeSpan? SinkReadPosition => OnTimeline(_pump.SinkReadTo);
+
     /// <summary>Test hook: see <see cref="PacketPump.IsIdle"/>.</summary>
     internal bool IsPumpIdle => _pump.IsIdle;
 

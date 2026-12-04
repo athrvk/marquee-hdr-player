@@ -150,6 +150,8 @@ lines) for when a developer asks.
 | C | Subtitles on / off |
 | J / K | Audio sync: 50 ms earlier / later (within ±2 s). Remembered across titles and launches |
 | Shift+J | Audio sync back to 0 |
+| G / H | Subtitle sync, on the subtitles shown: 0.1 s earlier / later (subtitle files ±30 s; built-in subtitles −1 s to +30 s). Remembered per title and per subtitle track |
+| Shift+G | Subtitle sync back to 0 |
 | M | Mute |
 | ↑ / ↓ | Volume (or move in the panel) |
 | Enter | Pick in the panel; Retry on the error card; Play next (when offered) or Watch again on the Finished card |

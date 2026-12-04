@@ -12,15 +12,17 @@ public static class SubtitleOffsetKey
     private const string FilePrefix = "file:", StreamPrefix = "stream:";
 
     /// <summary>
-    /// The track's key. <paramref name="fileName"/> is the subtitle file's bare name, required for a file track (never a
-    /// <c>stream:</c> key, which would give a file the built-in −1 s floor) and ignored for an embedded one.
+    /// The track's key. <paramref name="fileName"/> is the subtitle file's name, required for a file track (never a
+    /// <c>stream:</c> key, which would give a file the built-in −1 s floor) and ignored for an embedded one. Only its bare
+    /// name is kept: a path given by mistake never reaches the resume store.
     /// </summary>
     public static string For(SubtitleTrack track, string? fileName)
     {
         ArgumentNullException.ThrowIfNull(track);
         if (!track.IsFile) return StreamPrefix + track.StreamIndex.ToString(CultureInfo.InvariantCulture);
-        ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
-        return FilePrefix + fileName;
+        var name = Path.GetFileName(fileName);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name, nameof(fileName));
+        return FilePrefix + name;
     }
 
     /// <summary>Whether the key names a subtitle file (its bounds are ±30 s), not an embedded track (−1 s … +30 s).</summary>
@@ -65,6 +67,12 @@ public sealed class SubtitleOffsetBook
 
     /// <summary>The track was re-timed to <paramref name="value"/>.</summary>
     public void MarkApplied(string key, TimeSpan value) => _applied[key] = value;
+
+    /// <summary>
+    /// A new pipeline for the same item (a Retry): nothing on it is re-timed yet, so every applied value goes back to 0 and
+    /// each non-zero wanted value is unapplied again. The wanted values, and which of them are this session's changes, stay.
+    /// </summary>
+    public void Reopened() => _applied.Clear();
 
     /// <summary>
     /// Takes the stored values (the resume entry's, at open) as wanted: each rounded and clamped for its kind, as a

@@ -31,6 +31,11 @@
             <KeyboardAccelerator Key="K" Invoked="OnAudioSyncKey" />
             <KeyboardAccelerator Key="J" Modifiers="Shift" Invoked="OnAudioSyncKey" />
             <KeyboardAccelerator Key="K" Modifiers="Shift" Invoked="OnAudioSyncKey" />
+            <!-- M9 subtitle sync, on the shown track: G earlier, H later; with Shift, the reset (as J / K). -->
+            <KeyboardAccelerator Key="G" Invoked="OnSubtitleSyncKey" />
+            <KeyboardAccelerator Key="H" Invoked="OnSubtitleSyncKey" />
+            <KeyboardAccelerator Key="G" Modifiers="Shift" Invoked="OnSubtitleSyncKey" />
+            <KeyboardAccelerator Key="H" Modifiers="Shift" Invoked="OnSubtitleSyncKey" />
             <KeyboardAccelerator Key="O" Modifiers="Control" Invoked="OnOpenKey" />
             <KeyboardAccelerator Key="F10" Modifiers="Shift" Invoked="OnMenuKey" />
             <KeyboardAccelerator Key="Application" Invoked="OnMenuKey" />

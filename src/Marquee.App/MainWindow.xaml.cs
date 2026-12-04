@@ -404,6 +404,8 @@ public sealed partial class MainWindow : Window
                 tracker.Dispose();
             }
             FlushAudioSync("replace"); // a change still settling is saved; the new item opens with the window's value
+            FlushSubtitleSync("replace", _resume); // under the old item's key; then the new item's offsets start empty
+            ResetSubtitleSync();
 
             // 2. The old pipeline stops being current (its callbacks, and Media Foundation's failures for its item, are
             // ignored from here on), as in Retry.
@@ -1435,7 +1437,9 @@ public sealed partial class MainWindow : Window
         _retryPoint.StartLanded(); // the player's position shows where playback is again (a Retry's start seek, say)
         ResumeLanded(); // a resumed open's start (or the scrub that moved it) is where playback is: saves may begin
         // The picture store's eviction measures from here (thread-safe), before the router forgets the cues on the UI thread.
-        pipeline.Source.Pictures.SetPlayhead(actual);
+        // Its playhead is in content time: the landing less the presented track's subtitle offset (M9), read from the
+        // retimer, never the router, on this (the source's) thread (pre-flight F3).
+        pipeline.Source.Pictures.SetPlayhead(actual - pipeline.PresentedOffset);
         _ui.TryEnqueue(() =>
         {
             if (!IsCurrent(pipeline)) return;
@@ -1703,18 +1707,20 @@ public sealed partial class MainWindow : Window
     /// queued A press follow the panel's rules. A track pick for an item that is no longer current (a Retry or a new item
     /// since the menu opened) is dropped: track records match by value, and Off matches any item. Play/Pause and the track
     /// picks are dropped too if the screen no longer lets the menu open (a card came up as it was picked). The audio sync
-    /// items (M9) take the J / K path (<see cref="AudioSyncPress"/>) under the same two guards.
+    /// items (M9) take the J / K path (<see cref="AudioSyncPress"/>), and the subtitle sync items the G / H path
+    /// (<see cref="SubtitleSyncPress"/>), under the same two guards.
     /// </summary>
     void OnMenuInvoked(MenuAction action, object? choice)
     {
         if (_closed) return;
         if (action is MenuAction.PlayPause or MenuAction.Audio or MenuAction.Subtitle or MenuAction.AudioSync
+                or MenuAction.SubtitleSync
             && !MenuMayOpen(out var why))
         {
             AppLog.Info($"menu: {action} ignored, {why}");
             return;
         }
-        if (action is MenuAction.Audio or MenuAction.Subtitle or MenuAction.AudioSync
+        if (action is MenuAction.Audio or MenuAction.Subtitle or MenuAction.AudioSync or MenuAction.SubtitleSync
             && (_menuPipeline is not { } built || !IsCurrent(built)))
         {
             AppLog.Info($"menu: {action} ignored, the item changed since the menu opened");
@@ -1739,6 +1745,10 @@ public sealed partial class MainWindow : Window
             case MenuAction.AudioSync when choice is SyncMove move:
                 AppLog.Info($"menu: audio sync {move.ToString().ToLowerInvariant()}");
                 AudioSyncPress(move, "menu");
+                break;
+            case MenuAction.SubtitleSync when choice is SyncMove move:
+                AppLog.Info($"menu: subtitle sync {move.ToString().ToLowerInvariant()}");
+                SubtitleSyncPress(move, "menu");
                 break;
             case MenuAction.OpenFile:
                 AppLog.Info("menu: open file");
@@ -2364,6 +2374,9 @@ public sealed partial class MainWindow : Window
             pipeline.RetryEpoch = epoch;
             Attach(pipeline, launch.OverlayCheck);
             IdentifyTitle(pipeline, launch, localName);
+            // M9: the item's subtitle offsets on the new pipeline, here on the UI thread and before the player gets the item
+            // (pre-flight F23): the entry's at a first open whose key was known, the window's book (carried) at a Retry.
+            ApplySubtitleOffsetsAtOpen(pipeline, firstOpen ? resume.SubtitleOffsets : null);
 
             if (!firstOpen)
             {
@@ -2484,11 +2497,19 @@ public sealed partial class MainWindow : Window
             // line (it is for real starvation). After the old pipeline stopped being current, so none of its errors ends it.
             _screen.Retrying(true);
             FlushAudioSync("retry"); // a change still settling is saved; the new item opens with the window's value
+            FlushSubtitleSync("retry", _resume); // saved when the key is known; the book is carried either way
             var start = _retryPoint.Take() ?? TimeSpan.Zero;
-            // The choice carries over; after a Retry whose open failed (no pipeline), the one carried into it.
+            // The choice carries over; after a Retry whose open failed (no pipeline), the one carried into it. With it, the
+            // subtitle offsets wanted (M9, F7), re-timed on the new pipeline once it has attached.
             if (old is not null) _carry = TrackCarry.From(old.Selection);
+            if (_carry is not null)
+            {
+                var offsets = _subtitleOffsets.NonZero();
+                _carry = _carry with { SubtitleOffsets = offsets.Count > 0 ? offsets : null };
+            }
             AppLog.Info($"retry ({why}): from {Fmt(start)}, audio {_carry?.Audio?.Label ?? "ranked"}, subtitles " +
-                $"{(_carry is null ? "by the rule" : $"{_carry.Subtitle?.Label ?? "off"}{(_carry.SubtitleExplicit ? " (picked)" : " (the rule)")}")}");
+                $"{(_carry is null ? "by the rule" : $"{_carry.Subtitle?.Label ?? "off"}{(_carry.SubtitleExplicit ? " (picked)" : " (the rule)")}")}" +
+                $"{(_carry?.SubtitleOffsets is { } carried ? $", subtitle offsets {string.Join(", ", carried.Select(e => $"{e.Key} {SyncText.SignedMs(e.Value)} ms"))}" : "")}");
 
             ClosePanel("retry");
             _ = _audioCycle.TakePending(null); // a queued A press belonged to the old pipeline
@@ -2583,8 +2604,11 @@ public sealed partial class MainWindow : Window
 
     // ---- Resume (design M5 "Resume") ----
 
-    /// <summary>On the first open: whether the identity was known in time (<see cref="Decided"/>) and where to start.</summary>
-    readonly record struct ResumeDecision(bool Decided, TimeSpan? Start);
+    /// <summary>
+    /// On the first open: whether the identity was known in time (<see cref="Decided"/>), where to start, and (M9) the
+    /// entry's subtitle offsets, which the UI thread loads and re-times after the pipeline attaches (pre-flight F23).
+    /// </summary>
+    readonly record struct ResumeDecision(bool Decided, TimeSpan? Start, IReadOnlyDictionary<string, TimeSpan>? SubtitleOffsets = null);
 
     /// <summary>
     /// On the worker that opened the item's first pipeline: if the local name has already arrived, the key (that name and the
@@ -2604,7 +2628,7 @@ public sealed partial class MainWindow : Window
             }
             var start = tracker.StartFor(key);
             AppLog.Info(start is { } s ? $"resume: opening at {Clock(s)}" : "resume: identity known, no saved point to resume");
-            return new(true, start);
+            return new(true, start, _services.Resume.Get(key)?.SubtitleOffsets);
         }
         catch (Exception ex)
         {
@@ -2639,6 +2663,10 @@ public sealed partial class MainWindow : Window
                     AppLog.Info("resume: no identity arrived (file name or length unknown); nothing is resumed or saved");
                     return;
                 }
+                // M9: the subtitle offsets need their own read, jump or not (spec B1); merged on the UI thread, into the item's
+                // book and the window's pipeline (a Retry may have replaced this one).
+                var storedOffsets = _services.Resume.Get(key)?.SubtitleOffsets ?? new Dictionary<string, TimeSpan>();
+                _ui.TryEnqueue(() => MergeLateSubtitleOffsets(tracker, key, storedOffsets));
                 if (!IsCurrent(pipeline))
                 {
                     tracker.StartFor(key); // a Retry replaced the item: the same media, so its saves use this key; no jump
@@ -3390,9 +3418,12 @@ public sealed partial class MainWindow : Window
         });
         // An audio offset change still settling (or settled with its UI step still queued) is saved now; no resync.
         Teardown("audio sync save", () => FlushAudioSync("close"));
+        // A subtitle offset change still settling, or settled with its save not run yet, is saved now under the item's key.
+        Teardown("subtitle sync save", () => FlushSubtitleSync("close", _resume));
         Teardown("sync settle dispose", () =>
         {
             _settle.Settled -= OnSettleFired;
+            _view.TimelineTick -= LogCueLead;
             _settle.Dispose();
         });
         Teardown("title lookup cancel", _titleLookup.Cancel);
