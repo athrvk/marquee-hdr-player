@@ -147,12 +147,25 @@ public static class UpdateHandoff
     public static LaunchRoute AtLaunch(PendingInstall? pending, bool afterUpdate, IInstallProbe probe) =>
         afterUpdate ? LaunchRoute.Normal : InstallInProgress(pending, probe) ? LaunchRoute.HandOffAndExit : LaunchRoute.Normal;
 
+    /// <summary>
+    /// A launch routed <see cref="LaunchRoute.HandOffAndExit"/>: writes its source (if any) for the reopened copy. True when the launch
+    /// may exit (written, or nothing to write). False when the write failed: that is treated as no install in progress, and the
+    /// launch carries on normally (the design's failure row), so its source is never lost to a hand-off that didn't happen.
+    /// </summary>
+    public static bool HandOffAtLaunch(string? source, HandoffFile handoff) => source is null || handoff.Write(source);
+
     /// <summary>The installer could not be started: forget the record, and return the newest source that arrived meanwhile (null if none).</summary>
     public static string? OnStartFailed(UpdateStore store, HandoffFile handoff)
     {
-        store.Change(s => s with { Pending = null });
+        ForgetPending(store);
         return handoff.Take();
     }
+
+    /// <summary>
+    /// The installer won't run: clears only the pending record (the ready installer and any handed-off source stay). False when it
+    /// could not be saved. Never throws.
+    /// </summary>
+    public static bool ForgetPending(UpdateStore store) => store.Change(s => s with { Pending = null });
 
     /// <summary>
     /// The reopened copy plays the newest handed-off source, waits for Setup to exit (an event wait; cancelled with

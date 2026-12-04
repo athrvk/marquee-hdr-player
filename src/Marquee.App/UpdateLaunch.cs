@@ -19,7 +19,7 @@ static class UpdateLaunch
     {
         if (update.InstallRequested is not { } ready) return;
 
-        var decision = SingleInstance.TryCommitUpdate(s => update.Handoff.Write(s));
+        var decision = SingleInstance.TryCommitUpdate(update.Handoff.Write);
         if (decision == CommitDecision.Cancelled)
         {
             AppLog.Info("update: cancelled, a launch arrived while closing (installer kept for later)");
@@ -45,7 +45,7 @@ static class UpdateLaunch
             if (!update.Store.Change(s => s with { Pending = pending }))
             {
                 // Without a record the next launch can't tell an install from a crash, so nothing starts (ruling R-H).
-                SingleInstance.AbandonUpdate(update.Handoff.Take);
+                SingleInstance.AbandonUpdate(forgetPending: null, update.Handoff.Take);
                 AppLog.Warn("update: not started, the pending install could not be recorded (installer kept for later)");
                 return;
             }
@@ -99,7 +99,8 @@ static class UpdateLaunch
 
     static void Abandon(UpdateServices update, Exception ex)
     {
-        SingleInstance.AbandonUpdate(() => UpdateHandoff.OnStartFailed(update.Store, update.Handoff));
+        // The record is cleared whether or not the key can be released; the hand-off file is taken only once it is.
+        SingleInstance.AbandonUpdate(() => UpdateHandoff.ForgetPending(update.Store), update.Handoff.Take);
         AppLog.Error($"update: the installer could not be started: {ex.GetType().Name}: {ex.Message} (installer kept for later)");
     }
 }

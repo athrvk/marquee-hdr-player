@@ -102,10 +102,12 @@ static class Program
         {
             // An install is running (this isn't the copy it reopens): the source goes to the reopened Marquee, before the key is
             // taken and before the registration is checked (ruling R-E: never a registry write from a half-copied install).
-            if (update is not null && UpdateHandoff.AtLaunch(update.Store.Load().Pending, flags.AfterUpdate, update.Probe)
-                    == LaunchRoute.HandOffAndExit)
-                return HandOffDuringInstall(update, launch, paths, flags);
-            if (AutoRegister) EnsureRegistered(services.Registration, exePath);
+            var installing = update is not null
+                && UpdateHandoff.AtLaunch(update.Store.Load().Pending, flags.AfterUpdate, update.Probe) == LaunchRoute.HandOffAndExit;
+            if (installing && HandOffDuringInstall(update!, launch, paths, flags) is { } handedOff) return handedOff;
+            // A failed hand-off write carries on as no install in progress (the design's failure row), but never writes the
+            // registration while an install may be copying files (R-E).
+            if (AutoRegister && !installing) EnsureRegistered(services.Registration, exePath);
             if (TryRedirect(paths, flags) is { } exitCode)
             {
                 AppLog.Close();
@@ -175,23 +177,26 @@ static class Program
     }
 
     /// <summary>
-    /// A launch during an install: its source (if any) is written for the reopened Marquee, and this process exits without a
-    /// window and without the instance key. Logged as a redirect is: a file only with <c>--log</c>.
+    /// A launch during an install: its source (if any) is written for the reopened Marquee, and this process exits (0) without a
+    /// window and without the instance key, logged as a redirect is (a file only with <c>--log</c>). Null when the write failed:
+    /// the launch then carries on as if no install were in progress (it redirects, or opens), and its log is decided as usual.
     /// </summary>
-    static int HandOffDuringInstall(UpdateServices update, LaunchArgs? launch, AppPaths paths, Flags flags)
+    static int? HandOffDuringInstall(UpdateServices update, LaunchArgs? launch, AppPaths paths, Flags flags)
     {
+        var source = launch?.Source;
+        if (!UpdateHandoff.HandOffAtLaunch(source, update.Handoff))
+        {
+            // HandoffFile has logged why; the line stays in memory until this process knows whether it plays.
+            AppLog.Warn("update: a launch arrived during the install, the hand-off failed, carrying on without the registration check");
+            return null;
+        }
         if (flags.Log) AppLog.Init(paths.Logs, detailed: true, Dev);
         else AppLog.Discard();
-        try
-        {
-            if (launch?.Source is not { } source)
-                AppLog.Info("update: a launch arrived during the install, no source to hand off");
-            else if (update.Handoff.Write(source))
-                AppLog.Info("update: a launch arrived during the install, handed to the reopened Marquee");
-            // A failed write has logged its own line; the source can't be played by this copy mid-install either.
-            return 0;
-        }
-        finally { AppLog.Close(); }
+        AppLog.Info(source is null
+            ? "update: a launch arrived during the install, no source to hand off"
+            : "update: a launch arrived during the install, handed to the reopened Marquee");
+        AppLog.Close();
+        return 0;
     }
 
     /// <summary>Release builds, every normal launch: registers only when missing or dead. Never stops the launch.</summary>

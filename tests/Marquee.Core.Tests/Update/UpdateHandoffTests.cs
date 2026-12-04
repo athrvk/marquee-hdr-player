@@ -238,6 +238,29 @@ public sealed class UpdateHandoffTests : IDisposable
     }
 
     [Fact]
+    public void A_launch_that_hands_off_exits_once_its_source_is_written()
+    {
+        Assert.True(UpdateHandoff.HandOffAtLaunch("https://example.test/a.mkv", Handoff()));
+        Assert.Equal("https://example.test/a.mkv", Handoff().Take());
+    }
+
+    [Fact]
+    public void A_launch_with_no_source_exits_and_writes_nothing()
+    {
+        Assert.True(UpdateHandoff.HandOffAtLaunch(null, Handoff()));
+        Assert.False(File.Exists(HandoffPath));
+    }
+
+    [Fact]
+    public void A_failed_hand_off_write_launches_normally()
+    {
+        // The design's failure row: a hand-off that can't be written is treated as no install in progress.
+        Directory.CreateDirectory(HandoffPath); // the target is a directory, so the write fails
+        Assert.False(UpdateHandoff.HandOffAtLaunch("https://example.test/a.mkv", Handoff()));
+        Assert.Contains(_log, l => l.StartsWith("update: hand-off not written (", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void The_mutex_still_routes_a_launch_when_the_store_reads_no_record()
     {
         // update.json unreadable: Load() gives Pending null, and the mutex alone decides.
@@ -372,6 +395,22 @@ public sealed class UpdateHandoffTests : IDisposable
         store.Change(s => s with { Pending = Pending() });
         Assert.Null(UpdateHandoff.OnStartFailed(store, Handoff()));
         Assert.Null(store.Load().Pending);
+    }
+
+    [Fact]
+    public void Forgetting_the_record_keeps_the_ready_installer_and_the_hand_off()
+    {
+        // An abandon that can't release the key clears the record but never takes: the source waits on disk for the next launch.
+        var store = Store();
+        var ready = new ReadyInstaller("0.10.1", "Marquee-0.10.1-setup.exe", new string('a', 64), 5);
+        Assert.True(store.Change(s => s with { Pending = Pending(setupPid: 200), Ready = ready }));
+        var h = Handoff();
+        Assert.True(h.Write("s"));
+        Assert.True(UpdateHandoff.ForgetPending(store));
+        var after = store.Load();
+        Assert.Null(after.Pending);
+        Assert.Equal(ready, after.Ready);
+        Assert.Equal("s", h.Take());
     }
 
     // The real probe, limited to facts that touch no mutex and no other process: this one.
