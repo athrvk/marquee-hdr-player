@@ -830,3 +830,24 @@ None of these blocks building.
 1. **The resync jump** (approach A3), on files and over the network (ruling 15), versus investing in a seamless splice (A2, PCM route
    first). **This needs the owner**: whether the cost is acceptable is a judgement from real use. It is owner checks 1, 2 and 8.
 2. **The keys:** VLC's J/K and G/H, or mpv's (Ctrl + "+" / "−" for audio, Z/X for subtitles). The orchestrator has ruled for VLC's.
+
+## Build notes (M9)
+
+### Task 1: Media Foundation characterization (cue removal and the resync seek)
+
+Tests: `MfBehaviourSpikeTests` (cue removal, in the spike's rig) and `ResyncSeekTests` (the half-second seek, through a real
+`MarqueeSource`). Every cue is placed relative to a frozen position (paused after a seek to 5 s, which lands on the 4 s keyframe).
+
+| Question | Observed |
+|---|---|
+| Removing an active cue (`RemoveCue`) raises `CueExited` for it? | **Yes**, right after the removal, on an MTA thread, playing or paused. The cue never enters again. No errors |
+| A cue removed before it enters | **May still enter.** Added over the position, its entry is already queued, so after Play it usually enters and exits at once (9 runs in 10; once, in a full-class run, it never entered). The tests pin only "if it entered, it also exited". **Epochs must cover it**: a handler ignores a cue of an old epoch |
+| A cue removed, then a new one added over the same window (the re-time) | **Enters, and the removed one does not enter again.** Playing: the new cue enters at once. Paused: it enters once played, by its own end. The gate holds, so B2's approach stands |
+| `RemoveCue` takes the cue object, not an id | The rig keeps an id to cue map (F32) |
+| A seek half a second back (playing), half a second back (paused), half a second forward from the start (paused, never played) | **All land**: `SeekLanded` comes with `target == ClampSeekTarget(requested)`, and the requested value is not moved by the clamp inside `[0, duration - 1 s]`. A paused seek is an ordinary Starting with a position |
+
+- `CueRetimer.RemoveOld` = **true**: removal throws nothing and raises the exit, so the retimer removes the old cues instead of
+  leaving them on the track. Task 4's `CueExited` handler must tolerate that exit (the cue it names is one it removed) and, with
+  epochs, a late `CueEntered` of a removed cue.
+- 0.5 s is **confirmed** as the resync back-off: it is far enough from the position for Media Foundation to send a Starting with a
+  position, and it lands in each state tested.
