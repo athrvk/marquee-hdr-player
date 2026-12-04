@@ -21,7 +21,7 @@ public sealed class SettingsStore(string path, Action<string>? log = null)
     private readonly object _gate = new();
 
     /// <summary>
-    /// The saved audio offset: 0 when the file is missing or unreadable, else the value rounded to 50 ms and clamped to ±2 s
+    /// The saved audio offset: 0 when the file is missing or unreadable, else the value rounded to 50 ms and clamped to Â±2 s
     /// (a hand-edited file can hold anything).
     /// </summary>
     public TimeSpan LoadAudioOffset()

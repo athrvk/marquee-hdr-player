@@ -185,8 +185,10 @@ public class SettingsStoreTests : IDisposable
         Assert.False(new SettingsStore(PathOf).LoadUpdateCheck());
         Assert.True(store.SaveUpdateCheck(true));
         Assert.True(store.LoadUpdateCheck());
-        Assert.Equal(SettingsStore.UpdateCheckKey, "updateCheck");
     }
+
+    [Fact]
+    public void The_update_check_key_is_update_check() => Assert.Equal("updateCheck", SettingsStore.UpdateCheckKey);
 
     [Fact]
     public void Update_check_reads_null_for_a_corrupt_file_and_a_save_refuses_and_never_overwrites()
