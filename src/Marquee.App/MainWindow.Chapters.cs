@@ -8,19 +8,6 @@ using Windows.System;
 
 namespace Marquee.App;
 
-/// <summary>What a chapter jump did (<see cref="MainWindow.JumpChapter"/>).</summary>
-enum ChapterJumpResult
-{
-    /// <summary>The chapter's start was sought (set now, retargeted or queued, as a scrub).</summary>
-    Seeked,
-    /// <summary>The start is within 0.5 s of the playback position with nothing in flight: the hint and the notice only.</summary>
-    NoOp,
-    /// <summary>Nothing happened: no chapters, no seeking, no known duration, a card, before the first chapter (logged once per reason).</summary>
-    Ignored,
-    /// <summary>Next on the last chapter: the notice "Last chapter", nothing sought.</summary>
-    LastChapter,
-}
-
 /// <summary>
 /// Chapters (design M9, D): PgUp / PgDn, the menu's Chapters ▸, the bar's ticks and the hovered chapter's title, the stats'
 /// Chapter row. A jump is a user seek to the chapter's start through <see cref="SeekTo"/> (not <see cref="ScrubTo"/>, whose
@@ -72,6 +59,7 @@ public sealed partial class MainWindow
         catch (Exception ex)
         {
             AppLog.Warn($"chapters: reading the duration failed: {ex.Message}");
+            _view.SetChapters([]); // as with an unknown duration: no ticks
             return;
         }
         if (duration <= TimeSpan.Zero)
@@ -109,7 +97,11 @@ public sealed partial class MainWindow
     {
         if (!PlaybackReady || _launch is { IsCheckMode: true } || MenuOwnsKeys) return;
         e.Handled = true;
-        if (_panel.IsOpen) return;
+        if (_panel.IsOpen)
+        {
+            IgnoreChapterKeys("the panel is open"); // the panel keeps its keys
+            return;
+        }
         bool next = sender.Key == VirtualKey.PageDown;
         JumpChapter(next ? ChapterMove.Next : ChapterMove.Previous, null, next ? "next" : "prev");
     }
@@ -118,13 +110,13 @@ public sealed partial class MainWindow
     /// A chapter jump (UI thread): <paramref name="move"/> (Previous / Next, from the position and the hint), or the 0-based
     /// <paramref name="index"/> (a menu row, the driver). <paramref name="tag"/> names it in the log: <c>next</c>, <c>prev</c>,
     /// <c>menu</c> or <c>script</c>.
+    /// The decision is Core's (<see cref="ChapterJump.Decide"/>); this carries it out:
     /// <list type="number">
-    /// <item>Ignored (logged once per reason per item): no item, no chapters, the source can't seek, the duration is unknown,
-    /// the Finished or Error card shows, or Previous before the first chapter.</item>
+    /// <item>Ignored (logged once per reason per item): no item, or the decision's reason.</item>
     /// <item>Next on the last chapter: "Last chapter".</item>
-    /// <item>A start within 0.5 s of the session's position with nothing in flight or queued (pre-flight F4) seeks nothing: the
+    /// <item>NoOp (the start within 0.5 s of the session's position with nothing in flight or queued, pre-flight F4): the
     /// hint counts as landed (F35) and the notice shows. No <see cref="UserSeek"/> then (F18): nothing seeks.</item>
-    /// <item>Otherwise <see cref="UserSeek"/> (which clears any hint), the hint for the exact clamped target the source will
+    /// <item>Seeked: <see cref="UserSeek"/> (which clears any hint), the hint for the exact clamped target the source will
     /// report back, then <see cref="SeekTo"/>.</item>
     /// </list>
     /// </summary>
@@ -132,12 +124,6 @@ public sealed partial class MainWindow
     {
         if (!PlaybackReady || _pipeline is not { } pipeline) return IgnoreChapterKeys("no item");
         var source = pipeline.Source;
-        var chapters = source.Chapters;
-        if (chapters.Count == 0) return IgnoreChapterKeys("no chapters");
-        if (!source.Mss.CanSeek) return IgnoreChapterKeys("the source can't seek");
-        var card = _screen.State.Card;
-        if (card is Card.Finished or Card.Error) return IgnoreChapterKeys($"the {card} card shows");
-        if (ShownTimes() is not { } times || times.Duration <= TimeSpan.Zero) return IgnoreChapterKeys("the duration is unknown");
         TimeSpan sessionPosition;
         try { sessionPosition = _player.PlaybackSession.Position; }
         catch (Exception ex)
@@ -145,50 +131,39 @@ public sealed partial class MainWindow
             AppLog.Warn($"chapter: reading the position failed: {ex.Message}");
             return ChapterJumpResult.Ignored;
         }
-
-        var (position, duration) = times;
-        var tolerance = ChapterTolerance(pipeline);
-        var hint = _chapterHint.Index;
-        int i;
-        if (index is { } wanted)
+        var times = ShownTimes();
+        var chapters = source.Chapters;
+        var decision = ChapterJump.Decide(new ChapterJumpInput(chapters, source.Mss.CanSeek, _screen.State.Card,
+                times?.Position ?? sessionPosition, times?.Duration ?? TimeSpan.Zero, sessionPosition, _chapterHint.Index,
+                ChapterTolerance(pipeline), _skips.IsIdle, StartPending: _pendingStart is not null),
+            move, index);
+        switch (decision.Result)
         {
-            if (wanted < 0 || wanted >= chapters.Count) return IgnoreChapterKeys($"no chapter {wanted + 1}");
-            i = wanted;
-        }
-        else if (move == ChapterMove.Next)
-        {
-            if (chapters.Next(position, hint, tolerance) is not { } n)
-            {
+            case ChapterJumpResult.Ignored:
+                return IgnoreChapterKeys(decision.IgnoredWhy ?? "no move");
+            case ChapterJumpResult.LastChapter:
                 _screen.ShowNotice(Notices.LastChapter);
                 AppLog.Info("chapter: last chapter");
                 return ChapterJumpResult.LastChapter;
-            }
-            i = n;
         }
-        else if (move == ChapterMove.Previous)
-        {
-            if (chapters.Previous(position, hint, tolerance) is not { } p) return IgnoreChapterKeys("before the first chapter");
-            i = p;
-        }
-        else return ChapterJumpResult.Ignored;
 
-        var chapter = chapters.Items[i];
-        var start = chapter.Start;
-        // The source reports ClampSeekTarget(start) back at the landing: the hint matches it exactly, with SeekTo's duration.
-        var clamped = SeekClamp.Target(start, duration);
-        var line = $"chapter: {tag} -> {chapter.Number} / {chapters.Count} \"{chapter.Title}\" at {SyncText.Clock(start)} (from {SyncText.Clock(position)})";
-        if (ChapterJump.MayShortCircuit(clamped, sessionPosition, _skips.IsIdle, startPending: _pendingStart is not null))
+        var chapter = chapters.Items[decision.Index];
+        var from = times?.Position ?? sessionPosition;
+        var line = $"chapter: {tag} -> {chapter.Number} / {chapters.Count} \"{chapter.Title}\" at {SyncText.Clock(chapter.Start)} (from {SyncText.Clock(from)})";
+        if (decision.Result == ChapterJumpResult.NoOp)
         {
-            _chapterHint.Jumped(i, start, clamped, landed: true);
+            // Nothing seeks, so no UserSeek (F18), and no landing will come: the hint counts as landed (F35).
+            _chapterHint.Jumped(decision.Index, decision.Start, decision.Clamped, landed: true);
             _screen.ShowNotice(Notices.Chapter(chapter, chapters.Count));
             AppLog.Info(line + " (no seek: within 0.5 s)");
             return ChapterJumpResult.NoOp;
         }
         UserSeek(); // ends the Home window and any late jump, and clears the hint: set again just below
-        _chapterHint.Jumped(i, start, clamped);
+        // The exact clamped target the source reports back at the landing (SeekTo clamps with the same duration).
+        _chapterHint.Jumped(decision.Index, decision.Start, decision.Clamped);
         _screen.ShowNotice(Notices.Chapter(chapter, chapters.Count));
         AppLog.Info(line);
-        SeekTo(start, "chapter");
+        SeekTo(decision.Start, "chapter");
         return ChapterJumpResult.Seeked;
     }
 

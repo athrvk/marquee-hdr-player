@@ -1,5 +1,7 @@
 using System.Globalization;
 using Marquee.Core.Demux;
+using Marquee.Core.Playback;
+using Marquee.Core.Screen;
 
 namespace Marquee.Core.Chapters;
 
@@ -135,4 +137,88 @@ public static class ChapterJump
     /// </summary>
     public static bool MayShortCircuit(TimeSpan target, TimeSpan sessionPosition, bool coalescerIdle, bool startPending) =>
         coalescerIdle && !startPending && IsNoOp(target, sessionPosition);
+
+    /// <summary>
+    /// What a chapter jump does (design M9 D; the App's <c>JumpChapter</c> carries it out): <paramref name="move"/> (Previous /
+    /// Next, from the shown position and the hint) or the 0-based <paramref name="index"/> (a menu row, the driver).
+    /// <list type="number">
+    /// <item>Ignored, with the reason, in this order: no chapters, the source can't seek, the Finished or Error card shows, the
+    /// duration is unknown, an index out of range (<c>no chapter n</c>), Previous before the first chapter.</item>
+    /// <item>Next on the last chapter: <see cref="ChapterJumpResult.LastChapter"/>.</item>
+    /// <item>The start, clamped by <see cref="SeekClamp.Target"/> (the target the source reports back), within 0.5 s of the
+    /// session position with nothing in flight or queued (<see cref="MayShortCircuit"/>): <see cref="ChapterJumpResult.NoOp"/>.
+    /// Otherwise <see cref="ChapterJumpResult.Seeked"/>.</item>
+    /// </list>
+    /// </summary>
+    public static ChapterJumpDecision Decide(ChapterJumpInput input, ChapterMove? move, int? index)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        var chapters = input.Chapters;
+        if (chapters.Count == 0) return ChapterJumpDecision.Ignore("no chapters");
+        if (!input.CanSeek) return ChapterJumpDecision.Ignore("the source can't seek");
+        if (input.Card is Card.Finished or Card.Error) return ChapterJumpDecision.Ignore($"the {input.Card} card shows");
+        if (input.Duration <= TimeSpan.Zero) return ChapterJumpDecision.Ignore("the duration is unknown");
+
+        int i;
+        if (index is { } wanted)
+        {
+            if (wanted < 0 || wanted >= chapters.Count)
+                return ChapterJumpDecision.Ignore(string.Create(CultureInfo.InvariantCulture, $"no chapter {wanted + 1}"));
+            i = wanted;
+        }
+        else if (move == ChapterMove.Next)
+        {
+            if (chapters.Next(input.Position, input.Hint, input.Tolerance) is not { } n)
+                return new ChapterJumpDecision(ChapterJumpResult.LastChapter);
+            i = n;
+        }
+        else if (move == ChapterMove.Previous)
+        {
+            if (chapters.Previous(input.Position, input.Hint, input.Tolerance) is not { } p)
+                return ChapterJumpDecision.Ignore("before the first chapter");
+            i = p;
+        }
+        else return ChapterJumpDecision.Ignore("no move");
+
+        var start = chapters.Items[i].Start;
+        var clamped = SeekClamp.Target(start, input.Duration);
+        var result = MayShortCircuit(clamped, input.SessionPosition, input.CoalescerIdle, input.StartPending)
+            ? ChapterJumpResult.NoOp
+            : ChapterJumpResult.Seeked;
+        return new ChapterJumpDecision(result, i, start, clamped);
+    }
+}
+
+/// <summary>What a chapter jump did (or will do).</summary>
+public enum ChapterJumpResult
+{
+    /// <summary>The chapter's start is sought (set now, retargeted or queued, as a scrub).</summary>
+    Seeked,
+    /// <summary>The start is within 0.5 s of the playback position with nothing in flight: the hint and the notice only.</summary>
+    NoOp,
+    /// <summary>Nothing happens (see <see cref="ChapterJumpDecision.IgnoredWhy"/>).</summary>
+    Ignored,
+    /// <summary>Next on the last chapter: the notice "Last chapter", nothing sought.</summary>
+    LastChapter,
+}
+
+/// <summary>
+/// The window's state for one chapter jump: the item's <see cref="Chapters"/>, whether it can seek, the card showing, the shown
+/// <see cref="Position"/> (a pending seek's target, else the playback position) and the <see cref="Duration"/> (0: unknown),
+/// the session's own playback position, the hint's index, the tolerance (about one frame), and whether the skip coalescer is
+/// idle and a start is pending.
+/// </summary>
+public sealed record ChapterJumpInput(
+    ChapterList Chapters, bool CanSeek, Card Card, TimeSpan Position, TimeSpan Duration, TimeSpan SessionPosition, int? Hint,
+    TimeSpan Tolerance, bool CoalescerIdle, bool StartPending);
+
+/// <summary>
+/// <see cref="ChapterJump.Decide"/>'s answer: the result, and for <see cref="ChapterJumpResult.Seeked"/> and
+/// <see cref="ChapterJumpResult.NoOp"/> the 0-based chapter, its start and the clamped target the hint must match; for
+/// <see cref="ChapterJumpResult.Ignored"/> the reason (<c>chapter: keys ignored (&lt;why&gt;)</c>).
+/// </summary>
+public sealed record ChapterJumpDecision(
+    ChapterJumpResult Result, int Index = -1, TimeSpan Start = default, TimeSpan Clamped = default, string? IgnoredWhy = null)
+{
+    internal static ChapterJumpDecision Ignore(string why) => new(ChapterJumpResult.Ignored, IgnoredWhy: why);
 }

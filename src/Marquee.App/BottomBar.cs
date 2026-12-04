@@ -37,6 +37,7 @@ sealed class BottomBar
     const double ThumbHalo = 26; // the soft dark ring under the thumb: it lifts it off a bright frame by darkening only
     const double LabelWidth = 96;
     const double TitleMaxWidth = 320; // the hovered chapter's title (M9), trimmed with an ellipsis past this
+    const double TitleGap = 2; // between the title line and the time under it
     const double TickWidth = 2; // a chapter tick (M9): 2 px, taller than the line in both states so it shows on the fill too
     const double TickHeight = 10;
     const double LineHitHeight = 24;
@@ -441,7 +442,7 @@ sealed class BottomBar
         _title.Measure(new Windows.Foundation.Size(TitleMaxWidth, double.PositiveInfinity));
         double titleWidth = Math.Min(_title.DesiredSize.Width, TitleMaxWidth);
         Canvas.SetLeft(_title, Math.Clamp(x - titleWidth / 2, 0, Math.Max(0, width - titleWidth)));
-        Canvas.SetTop(_title, labelTop - _title.DesiredSize.Height);
+        Canvas.SetTop(_title, labelTop - TitleGap - _title.DesiredSize.Height);
     }
 
     /// <summary>The chapter ticks at their fractions of the line's width, centred on it; hidden with no length (or none).</summary>

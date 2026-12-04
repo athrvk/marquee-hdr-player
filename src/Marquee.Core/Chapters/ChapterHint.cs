@@ -49,6 +49,16 @@ public sealed class ChapterHint
         if (sessionPosition > _start) Clear();
     }
 
+    /// <summary>
+    /// A seek failed (its start was never reported; or setting the position threw). A failure of the jump's own clamped
+    /// <paramref name="target"/> clears the hint: no landing will come, and the chapter was never reached. Any other failure
+    /// (a resync's, an older seek's) leaves it.
+    /// </summary>
+    public void OnSeekFailed(TimeSpan target)
+    {
+        if (Index is not null && target == _clampedTarget) Clear();
+    }
+
     /// <summary>Another user seek, Home, a late resume jump, a new item or a retry.</summary>
     public void Clear()
     {

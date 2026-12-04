@@ -14,6 +14,34 @@ public class ChapterHintTests
     }
 
     [Fact]
+    public void A_failed_seek_to_its_own_target_clears_the_hint()
+    {
+        var hint = Hinted(clamped: 20);
+        hint.OnSeekFailed(S(20)); // the jump's own seek failed: the chapter was never reached
+        Assert.Null(hint.Index);
+    }
+
+    [Fact]
+    public void A_failed_seek_to_another_target_leaves_the_hint()
+    {
+        var hint = Hinted(clamped: 20);
+        hint.OnSeekFailed(S(35)); // a resync's or an older seek's failure
+        Assert.Equal(2, hint.Index);
+
+        hint.OnLanded(S(20), S(18.5)); // the jump still lands and clears as before
+        hint.OnPosition(S(20.5));
+        Assert.Null(hint.Index);
+    }
+
+    [Fact]
+    public void A_failed_seek_with_no_hint_does_nothing()
+    {
+        var hint = new ChapterHint();
+        hint.OnSeekFailed(S(0));
+        Assert.Null(hint.Index);
+    }
+
+    [Fact]
     public void A_jump_sets_the_hint()
     {
         var hint = new ChapterHint();

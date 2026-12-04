@@ -1376,6 +1376,7 @@ public sealed partial class MainWindow : Window
         {
             AppLog.Warn($"{why}: seek to {Fmt(target)} failed: {ex.Message}");
             _skips.Release("setting the position failed");
+            _chapterHint.OnSeekFailed(target); // a chapter jump whose seek never started was never reached (UI thread)
             _ui.TryEnqueue(AfterSeekIdle); // idle again: a queued A press goes now
         }
     }
@@ -2201,7 +2202,11 @@ public sealed partial class MainWindow : Window
         _skips.Release($"the start request for {Fmt(requested)} failed");
         _ui.TryEnqueue(() =>
         {
-            if (IsCurrent(pipeline)) pipeline.Router.DisarmSkip();
+            if (IsCurrent(pipeline))
+            {
+                pipeline.Router.DisarmSkip();
+                _chapterHint.OnSeekFailed(requested); // a chapter jump's own seek failed: the chapter was never reached
+            }
             AfterSeekIdle();
         });
     }

@@ -1126,3 +1126,14 @@ stats' chapter input; `BottomBar` draws the ticks and the title line; `ScreenVie
 - **Unattended check** (`chapters-sync.mkv`, `dev-run.ps1`): `chapters: 4 (first "Opening" at 0:00:00.000)` at open, the `stats`
   step's `Chapter=1 / 4 · Opening` at 0 s and `Chapter=2 / 4 · Chapter 2` at 5 s, the snap showing three ticks at 25, 50 and 75 %.
   Key presses, the menu and the hover title are owner checks; the driver's `chapter` steps come with Task 9.
+- **Fix round 1 (the review).**
+  - **A failed seek clears its jump's hint.** `ChapterHint.OnSeekFailed(target)` clears the hint when the failure is for the
+    jump's own clamped target, and leaves it for any other. The window calls it from `SeekFailed` (on the UI thread, current
+    pipeline only) and from `SeekTo`'s catch. Without it, a jump whose seek failed kept naming a chapter that was never reached,
+    in the stats, the menu tick and the next PgUp/PgDn.
+  - **The decision is in Core.** `ChapterJump.Decide(ChapterJumpInput, move, index)` returns a `ChapterJumpDecision`: the
+    result, the index, the start, the clamped target and the ignored reason. `ChapterJumpResult` moved to Core with it. The
+    window keeps only the side effects: the notice, the log, the hint, `UserSeek` and `SeekTo`. `ChapterJumpDecideTests` covers
+    the reasons and their order, the hint, LastChapter, the clamp, F4's busy input and the paused card.
+  - PgUp/PgDn with the track panel open log `chapter: keys ignored (the panel is open)`, once per item. The hover title sits 2 px
+    above the time.
