@@ -990,3 +990,38 @@ App wiring (Task 8).
   cannot seek or the duration is unknown, and passes null `MenuChapters` / `ChapterStats` then. The open note counts the list as read.
 - **Menu.** `Chapters ▸` sits after Subtitles ▸ as `MenuAction.Chapter`: Previous / Next carry a `ChapterMove`, each chapter row its
   index and its start text in the accelerator column; the parent is enabled with an item.
+
+### Task 6: the audio offset in the App
+
+`MainWindow.Sync.cs` holds the keys, the settle, the resync, the save and the phase; `MainWindow.xaml.cs` only calls into it.
+Core gains `ScreenModel.PlayIntentPaused` and the `SettingsStore` fixes below (tests in `ScreenModelTests`, `SettingsStoreTests`).
+
+- **`AudioSyncPhase` (pre-flight F6, F28).** Settled means wanted equals in effect. `Pending` is wanted not in effect with nothing
+  settling, armed or busy (the check found no target): the driver logs it as not applied. `NotApplicable` covers no item, no video
+  or no audio, a source that can't seek, and the Finished card. **Settling also covers a settle that has fired but whose UI step is
+  still queued** (the "changed since the settle" flag), so the gap F6 names never reads as Settled or Pending. The same flag
+  counts as "the settle is running" in `ResyncInput`, so a landing in that gap leaves the resync to the settle's own check.
+- **Arm on every settle with an audio change (F15).** A burst that ends where it started, or a change another seek already bound,
+  logs `sync: audio resync not needed (bound by seek)` (by `switch` when the check came from a switch's end).
+- **A refused `Resync` (F19)** re-arms and logs `sync: audio resync after the landing`. A position that can't be set releases the
+  coalescer and runs `AfterSeekIdle`, whose check finds the resync disarmed: no loop.
+- **Paused** is `ScreenModel.PlayIntentPaused`: the player reports Paused and no Play is pending. The card's Paused also needs the
+  opening rule, which the resync must not wait for. Every Play through the intent (`TogglePlay`'s Play, `RequestPlay`, so the media
+  key, Watch again, a pending start and the driver too) checks with `why = "play"`.
+- **The stored offset is read once per launch,** at the first open of any kind (a source given at launch, or the first one handed
+  to the ready screen through a replace), on a worker. Later opens (Retry, replace) take the window's value. A scripted run reads
+  nothing and logs `sync: audio offset 0 ms (a scripted run reads no settings)`, so the unattended check shows that line instead of
+  `read:`.
+- **Saves (F7, audio part).** An "unsaved" marker is set by each change and cleared by each save; the settle saves it, and the
+  close, a replace and a Retry flush the settle and save it if still set (`sync: audio offset change flushed at the
+  <close|replace|retry>`, then the `saved` line when the save went through; none in a scripted run). The settle's own answer can't decide: it may have fired with its UI step still queued, which a closing
+  window drops. Saves run on the UI thread (a tiny file, as the Dolby hint's flag is read there).
+- **`SettingsStore` never throws (Task 3, deferred).** Every read failure is caught, as `ResumeStore` does. A hand-edited duplicate
+  key passes `JsonNode.Parse` and throws `ArgumentException` at the first look into the object, so the read touches the object
+  inside its `try`. A failed read clears the loaded flag, so a save after a file was corrupted since the last good read refuses.
+- **The menu.** Audio ▸ gets the sync items, enabled for an item with video and audio; a pick goes through the J / K path under the
+  track picks' two guards. The Subtitles ▸ sync items stay disabled until the subtitle offset is wired (Task 7), so no item does
+  nothing. The stats' subtitle half reads 0 with a shown track, `off` without.
+- **The keys.** `J`, `K`, `Shift+J` and `Shift+K` are four accelerators on one handler. A plain one returns unhandled while Shift
+  is down. Whether a plain accelerator fires with Shift held is still unverified (Task 9's driver can't press keys either); the
+  guard makes either answer safe.

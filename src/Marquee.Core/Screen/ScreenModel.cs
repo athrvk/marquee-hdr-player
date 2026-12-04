@@ -77,6 +77,12 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
 
     public ScreenState State { get { lock (_gate) return Compute(); } }
 
+    /// <summary>
+    /// The play intent's paused state (<see cref="PlayIntent.Paused"/>): the player reports Paused and no Play is pending. Unlike
+    /// <see cref="Card.Paused"/> it ignores the opening rule, the cards and errors: whether a Play asked for is still on its way.
+    /// </summary>
+    public bool PlayIntentPaused { get { lock (_gate) return _intent.Paused; } }
+
     public event Action? Changed;
 
     /// <summary>

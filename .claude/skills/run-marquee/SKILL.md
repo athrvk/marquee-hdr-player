@@ -61,6 +61,9 @@ What to look for in the log:
 | `picture: shown event …`, `picture: re-placed event …`, `picture: held event …`, `picture: images arrived …`, `picture: cleared (stream n)` | **Only with `--log`.** The picture on screen: the images' host rectangles (`[x,y,w,h; …]`), the host size and the bar's height (`bar 0` hidden); `re-placed … for the bar (shown\|hidden[, unmoved])` is the lift; `held` means no video size yet; `no images in the store` means the store dropped the event |
 | `dev pictures: <step>` | The `MARQUEE_DEV_PICTURES=1` script's steps (Debug only, see below) |
 | `dev script: …` | The `MARQUEE_DEV_SCRIPT` driver's steps, completions, `state` and `stats` lines (Debug only, see "Scripted runs") |
+| `sync: audio offset read: <ms> ms`, `sync: audio offset <ms> ms wanted (<key J\|key K\|key Shift+J\|menu\|script>)`, `sync: audio offset <ms> ms saved` | The audio offset: the stored value at the launch's first open (a scripted run logs `… 0 ms (a scripted run reads no settings)` instead), each change, its save when it settles (a change still unsaved at the close, a replace or a Retry first logs `… change flushed at the close\|replace\|retry`) |
+| `sync: audio resync seek to <h:mm:ss.fff> for <ms> ms`, `sync: audio resync not needed (bound by seek\|switch)`, `… after the landing`, `… held (paused)`, `… on Play`, `… skipped (<why>)` | What happened once a change settled, or at the next landing, switch end or Play: the resync seek, or why none was made |
+| `sync: generation <g>: audio offset <ms> ms in effect, first audio sample stream <t> served <t> (start <t>)` | The core's proof of the shift: served − stream = the offset |
 | `display: kept awake (playing)`, `display: released (<reason>)` | The display is held awake while playing (any window state, not minimised) and released on pause, the Finished or error card, no item, a minimised window and the close; transitions only, the reason is `paused`, `ended or failed`, `no item`, `minimised` or `closing` |
 | `display: screen saver blocked`, `display: keep awake failed (SetThreadExecutionState returned 0)` | A screen saver or monitor-power command swallowed while held (once per held period); a refused hold (retried at the next refresh) |
 | `activation:` | A redirected launch (the running instance logs it), or one kept for a relaunch while closing |
@@ -74,6 +77,8 @@ What to look for in the log:
 | `A` | Next audio track (wraps); queued while an audio switch or a skip is in flight |
 | `S` | Next subtitle track, then Off, then wraps |
 | `C` | Subtitles off, or back on (the last track shown, else the first) |
+| `J` / `K` | Audio sync 50 ms earlier / later (within ±2 s); a notice shows the value. Applied by one resync seek 500 ms after the last press (held while paused until Play), and saved to `settings.json` (never in a scripted run) |
+| Shift+`J` (or Shift+`K`) | Audio sync back to 0 |
 | `T`, or the bar's button | Opens and closes the audio & subtitles panel; ↑ / ↓ move and Enter picks while it's open |
 | `F`, or a double-click on the picture | Full screen on and off |
 | Esc | Closes the panel, else leaves full screen |
@@ -82,7 +87,7 @@ What to look for in the log:
 | Enter | Picks in the panel; else Retry (error card), or Play next / Watch again (Finished card; Play next when it is offered) |
 | `Ctrl+O` | Windows' file picker at any time; playback keeps going until a file is picked |
 | `I`, or the panel's `[×]` | Stats for nerds on and off (top-right, dim, takes no keys; stays across items) |
-| Right-click on the picture, Shift+F10, the Menu key | The menu: Play/Pause, Audio ▸, Subtitles ▸, Open file…, Full screen, Copy debug info, Stats for nerds. Not over the Error or Finished cards or the open track panel; while it is open the player's keys go to the menu |
+| Right-click on the picture, Shift+F10, the Menu key | The menu: Play/Pause, Audio ▸ (tracks, then Sync earlier / later / Reset sync), Subtitles ▸, Open file…, Full screen, Copy debug info, Stats for nerds. Not over the Error or Finished cards or the open track panel; while it is open the player's keys go to the menu |
 | Home | Undoes a resume (back to 0) for a while |
 | Drop a file on the window | Opens the first video or playlist; anything else shows "Marquee can't open that file" |
 | Media keys, the Windows media flyout | Play and Pause follow the play intent (also during a held Play); Next is Play next on the Finished card |

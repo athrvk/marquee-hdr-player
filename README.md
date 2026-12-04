@@ -148,12 +148,14 @@ lines) for when a developer asks.
 | A | Next audio track |
 | S | Next subtitle track (then Off) |
 | C | Subtitles on / off |
+| J / K | Audio sync: 50 ms earlier / later (within ±2 s). Remembered across titles and launches |
+| Shift+J | Audio sync back to 0 |
 | M | Mute |
 | ↑ / ↓ | Volume (or move in the panel) |
 | Enter | Pick in the panel; Retry on the error card; Play next (when offered) or Watch again on the Finished card |
 | Ctrl+O | Open a file |
 | I | Stats for nerds on / off |
-| Right-click, Shift+F10 or the Menu key | The menu: Play/Pause, Audio, Subtitles, Open file, Full screen, Copy debug info, Stats for nerds |
+| Right-click, Shift+F10 or the Menu key | The menu: Play/Pause, Audio and Subtitles (tracks and sync), Open file, Full screen, Copy debug info, Stats for nerds |
 | Home | Undo a resume (start over) |
 | Media keys | Play / pause, and Next for Play next. The Windows media flyout shows the title |
 

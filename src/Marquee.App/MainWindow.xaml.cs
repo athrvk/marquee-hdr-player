@@ -12,6 +12,7 @@ using Marquee.Core.Resume;
 using Marquee.Core.Screen;
 using Marquee.Core.Stats;
 using Marquee.Core.Subtitles;
+using Marquee.Core.Sync;
 using Marquee.Core.Tracks;
 using Microsoft.Graphics.Display;
 using Microsoft.UI.Windowing;
@@ -209,6 +210,7 @@ public sealed partial class MainWindow : Window
         _statsTimer.IsRepeating = true;
         _statsTimer.Tick += (_, _) => RenderStats();
         _skips.AudioSwitchEnded += OnAudioSwitchHoldEnded;
+        InitSync();
         _volume = new VolumeKeys(new PlayerVolume(_player));
         _view.PanelButtonClicked += () => TogglePanel("the bar's button");
         _view.FullscreenButtonClicked += () =>
@@ -401,6 +403,7 @@ public sealed partial class MainWindow : Window
                 AppLog.Info(tracker.TrySaveNow() is { } saved ? $"resume: saved at {Clock(saved)} (replace)" : "resume: nothing to save (replace)");
                 tracker.Dispose();
             }
+            FlushAudioSync("replace"); // a change still settling is saved; the new item opens with the window's value
 
             // 2. The old pipeline stops being current (its callbacks, and Media Foundation's failures for its item, are
             // ignored from here on), as in Retry.
@@ -984,6 +987,7 @@ public sealed partial class MainWindow : Window
                     _status.OnPlayRequested();
                     AppLog.Info($"{why} -> play");
                     _player.Play();
+                    CheckResync("play"); // an audio offset change held while paused goes now
                     break;
             }
         }
@@ -1003,6 +1007,7 @@ public sealed partial class MainWindow : Window
         _screen.PlayRequested();
         _status.OnPlayRequested();
         _player.Play();
+        CheckResync("play"); // an audio offset change held while paused goes now
     }
 
     /// <summary>A pause asked for outside the toggle (Windows' media keys): recorded first, as the toggle's Pause is.</summary>
@@ -1307,9 +1312,10 @@ public sealed partial class MainWindow : Window
     /// its index), the target stays queued and is set when the seek in flight lands.</item>
     /// <item>An audio switch: queued, and set once the switch is in effect.</item>
     /// </list>
-    /// The target is clamped to [0, duration − 1 s] first, the source's own clamp, so the target the source reports at the
-    /// landing is exactly the coalescer's (its "already landed" match). With an unknown duration the coalescer takes no
-    /// scrub; Watch again then sets the position as before, untracked, when nothing is in flight or held.
+    /// The target is clamped to [0, duration − 1 s] first (<see cref="SeekClamp.Target"/>, the source's own clamp), so the
+    /// target the source reports at the landing is exactly the coalescer's (its "already landed" match). With an unknown
+    /// duration the coalescer takes no scrub; Watch again then sets the position as before, untracked, when nothing is in
+    /// flight or held.
     /// </summary>
     internal void SeekTo(TimeSpan target, string why)
     {
@@ -1332,9 +1338,7 @@ public sealed partial class MainWindow : Window
                 else AppLog.Info($"{why}: seek to {Fmt(target)} ignored, unknown duration and a seek or an audio switch in flight");
                 return;
             }
-            var last = duration - TimeSpan.FromSeconds(1);
-            if (last < TimeSpan.Zero) last = TimeSpan.Zero;
-            target = target < TimeSpan.Zero ? TimeSpan.Zero : target > last ? last : target;
+            target = SeekClamp.Target(target, duration);
             switch (_skips.Scrub(target, duration))
             {
                 case ScrubAction.SetNow:
@@ -1451,13 +1455,15 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// No skip or scrub seek is in flight any more (it landed, or it was released: its start failed, setting the position
     /// failed). UI thread: a queued <c>A</c> press goes now, and an open panel's audio rows (disabled while the seek was in
-    /// flight) are refreshed.
+    /// flight) are refreshed. Then an armed audio resync is checked: after the A press, whose switch would bind the offset
+    /// itself (one jump, not two).
     /// </summary>
     void AfterSeekIdle()
     {
         if (_closed) return;
         ApplyPendingAudio();
         RefreshPanel();
+        CheckResync("seek");
     }
 
     /// <summary>Sets a skip the coalescer queued (from any thread; the position is set on the UI thread).</summary>
@@ -1490,7 +1496,7 @@ public sealed partial class MainWindow : Window
         var next = _skips.EndAudioSwitch();
         LogLater($"audio switched to stream {track.StreamIndex} ({track.Label})");
         if (next is { } target) SetQueuedSkip(target, "queued during the audio switch");
-        _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); });
+        _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); CheckResync("switch"); });
     }
 
     /// <summary>
@@ -1498,7 +1504,7 @@ public sealed partial class MainWindow : Window
     /// read of <see cref="SkipCoalescer.AudioSwitchInFlight"/>): an open panel's audio rows are refreshed, queued so it never
     /// re-enters a refresh in progress.
     /// </summary>
-    void OnAudioSwitchHoldEnded() => _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); });
+    void OnAudioSwitchHoldEnded() => _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); CheckResync("switch"); });
 
     // ---- Stats for nerds (design M7 "The panel"): I, the panel's [×], and the menu (Task 5) ----
 
@@ -1675,7 +1681,7 @@ public sealed partial class MainWindow : Window
         bool hasItem = PlaybackReady;
         _menuPipeline = _pipeline;
         var items = ContextMenuModel.Build(hasItem, playing: hasItem && card != Card.Paused, PanelRows() ?? [], _stats.IsShown,
-            fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen);
+            fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen, sync: MenuSyncNow());
         try
         {
             _menu.Show(items, Root, at);
@@ -1696,17 +1702,20 @@ public sealed partial class MainWindow : Window
     /// row as of now, so they act exactly as a pick in the panel: the current choice does nothing, the switch gate and a
     /// queued A press follow the panel's rules. A track pick for an item that is no longer current (a Retry or a new item
     /// since the menu opened) is dropped: track records match by value, and Off matches any item. Play/Pause and the track
-    /// picks are dropped too if the screen no longer lets the menu open (a card came up as it was picked).
+    /// picks are dropped too if the screen no longer lets the menu open (a card came up as it was picked). The audio sync
+    /// items (M9) take the J / K path (<see cref="AudioSyncPress"/>) under the same two guards.
     /// </summary>
     void OnMenuInvoked(MenuAction action, object? choice)
     {
         if (_closed) return;
-        if (action is MenuAction.PlayPause or MenuAction.Audio or MenuAction.Subtitle && !MenuMayOpen(out var why))
+        if (action is MenuAction.PlayPause or MenuAction.Audio or MenuAction.Subtitle or MenuAction.AudioSync
+            && !MenuMayOpen(out var why))
         {
             AppLog.Info($"menu: {action} ignored, {why}");
             return;
         }
-        if (action is MenuAction.Audio or MenuAction.Subtitle && (_menuPipeline is not { } built || !IsCurrent(built)))
+        if (action is MenuAction.Audio or MenuAction.Subtitle or MenuAction.AudioSync
+            && (_menuPipeline is not { } built || !IsCurrent(built)))
         {
             AppLog.Info($"menu: {action} ignored, the item changed since the menu opened");
             return;
@@ -1726,6 +1735,10 @@ public sealed partial class MainWindow : Window
                 }
                 AppLog.Info($"menu: {action} -> {row.Label}");
                 OnPanelPicked(row);
+                break;
+            case MenuAction.AudioSync when choice is SyncMove move:
+                AppLog.Info($"menu: audio sync {move.ToString().ToLowerInvariant()}");
+                AudioSyncPress(move, "menu");
                 break;
             case MenuAction.OpenFile:
                 AppLog.Info("menu: open file");
@@ -1808,7 +1821,8 @@ public sealed partial class MainWindow : Window
             VideoAhead: snapshot?.VideoAhead,
             Position: times?.Position ?? TimeSpan.Zero,
             Duration: times is { Duration: var d } && d > TimeSpan.Zero ? d : null,
-            Seeks: Volatile.Read(ref _seeksLanded));
+            Seeks: Volatile.Read(ref _seeksLanded),
+            Sync: SyncStatsNow(p));
     }
 
     /// <summary>
@@ -2326,10 +2340,14 @@ public sealed partial class MainWindow : Window
             // Opening reads the container synchronously (a network source can block for a long time): keep it off the UI thread.
             // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see MediaPipeline.Open). There too,
             // on the first open, the resume store is read when the item's identity is already known.
+            // The audio sync offset (M9): the stored one at the launch's first open, else the window's (Retry, replace).
+            if (!await ReadAudioOffsetOnce(ticket)) return;
+            var audioOffset = _audioWanted;
             ResumeDecision resume = default;
             var pipeline = await Task.Run(() =>
             {
-                var opened = MediaPipeline.Open(launch.Source!, env, carry, _ui, IsCurrent, state => OnOpenSourceState(state, ticket));
+                var opened = MediaPipeline.Open(launch.Source!, env, carry, audioOffset, _ui, IsCurrent,
+                    state => OnOpenSourceState(state, ticket));
                 if (firstOpen) resume = DecideResume(tracker, opened, localName);
                 return opened;
             });
@@ -2465,6 +2483,7 @@ public sealed partial class MainWindow : Window
             // fails: opening a network source can take until the give-up while the server is still down. Never the buffering
             // line (it is for real starvation). After the old pipeline stopped being current, so none of its errors ends it.
             _screen.Retrying(true);
+            FlushAudioSync("retry"); // a change still settling is saved; the new item opens with the window's value
             var start = _retryPoint.Take() ?? TimeSpan.Zero;
             // The choice carries over; after a Retry whose open failed (no pipeline), the one carried into it.
             if (old is not null) _carry = TrackCarry.From(old.Selection);
@@ -2667,7 +2686,8 @@ public sealed partial class MainWindow : Window
             AppLog.Info("resume: the late jump is dropped (the item changed or can't seek)");
             return;
         }
-        if (_skips.InFlight is not null || _skips.Queued is not null)
+        // A resync in flight (M9) is no user seek: the jump retargets it, or queues behind it once its start is taken.
+        if (!_skips.LateJumpMayGo)
         {
             AppLog.Info("resume: the late jump is dropped (a seek is in flight)");
             return;
@@ -3367,6 +3387,13 @@ public sealed partial class MainWindow : Window
             if (_resume is null) return;
             _resume.SaveNow();
             _resume.Dispose();
+        });
+        // An audio offset change still settling (or settled with its UI step still queued) is saved now; no resync.
+        Teardown("audio sync save", () => FlushAudioSync("close"));
+        Teardown("sync settle dispose", () =>
+        {
+            _settle.Settled -= OnSettleFired;
+            _settle.Dispose();
         });
         Teardown("title lookup cancel", _titleLookup.Cancel);
         Teardown("overlay check stop", () => _overlayCheck?.Stop());

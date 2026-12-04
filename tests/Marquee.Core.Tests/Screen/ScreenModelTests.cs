@@ -133,6 +133,21 @@ public class ScreenModelTests
         Assert.True(m.State.Dim);
     }
 
+    [Fact]
+    public void PlayIntentPaused_is_paused_with_no_Play_pending()
+    {
+        var (m, _, _) = Create();
+        Assert.False(m.PlayIntentPaused);
+        m.SetPaused(true);
+        Assert.True(m.PlayIntentPaused);
+        m.PlayRequested(); // the player still reports Paused while it holds the Play
+        Assert.False(m.PlayIntentPaused);
+        m.UserPaused(); // the pending Play is dropped
+        Assert.True(m.PlayIntentPaused);
+        m.OnPlaying();
+        Assert.False(m.PlayIntentPaused);
+    }
+
     // ---- the opening's own Paused ----
 
     [Fact]

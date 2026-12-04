@@ -27,7 +27,8 @@ public sealed class SettingsStore(string path, Action<string>? log = null)
         lock (_gate)
         {
             if (!TryRead()) return TimeSpan.Zero;
-            return ReadOffset(_root);
+            try { return ReadOffset(_root); }
+            catch (Exception) { return TimeSpan.Zero; } // never throws, whatever the value holds
         }
     }
 
@@ -45,17 +46,17 @@ public sealed class SettingsStore(string path, Action<string>? log = null)
                 return false;
             }
             var value = SyncOffsets.SetAudio(v).Value;
-            _root[AudioOffsetKey] = (long)Math.Round(value.TotalMilliseconds);
             var temp = path + ".tmp";
             try
             {
+                _root[AudioOffsetKey] = (long)Math.Round(value.TotalMilliseconds);
                 var dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 File.WriteAllText(temp, _root.ToJsonString());
                 File.Move(temp, path, overwrite: true);
                 return true;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+            catch (Exception ex)
             {
                 log?.Invoke($"settings: could not save ({ex.GetType().Name})");
                 try { File.Delete(temp); } catch (Exception) { }
@@ -64,9 +65,11 @@ public sealed class SettingsStore(string path, Action<string>? log = null)
         }
     }
 
-    // Under the lock. True when the file was read (or does not exist), and _root holds its object.
+    // Under the lock. True when the file was read (or does not exist), and _root holds its object. A failed read clears
+    // _loaded, so a later save reads again and refuses rather than overwrite a file that has become unreadable since.
     private bool TryRead()
     {
+        _loaded = false;
         try
         {
             if (!File.Exists(path))
@@ -77,6 +80,9 @@ public sealed class SettingsStore(string path, Action<string>? log = null)
             }
             if (JsonNode.Parse(File.ReadAllText(path)) is JsonObject root)
             {
+                // The object is built lazily: a hand-edited duplicate key throws (ArgumentException) at the first look, so
+                // look here, inside the try.
+                _ = root.Count;
                 _root = root;
                 _loaded = true;
                 return true;
@@ -84,8 +90,9 @@ public sealed class SettingsStore(string path, Action<string>? log = null)
             log?.Invoke("settings: unreadable (not an object), using defaults");
             return false;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
+        catch (Exception ex)
         {
+            // Never throws (the class's contract), whatever the file holds, as ResumeStore does.
             log?.Invoke($"settings: unreadable, using defaults ({ex.GetType().Name})");
             return false;
         }

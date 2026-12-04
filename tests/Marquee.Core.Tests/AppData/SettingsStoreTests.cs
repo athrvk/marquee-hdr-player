@@ -119,6 +119,38 @@ public class SettingsStoreTests : IDisposable
     }
 
     [Fact]
+    public void A_hand_edited_duplicate_key_reads_zero_never_throws_and_is_never_overwritten()
+    {
+        // JsonNode.Parse accepts it; the object throws ArgumentException once something reads it.
+        File.WriteAllText(PathOf, "{\"audioOffsetMs\":-150,\"audioOffsetMs\":50}");
+        var before = File.ReadAllBytes(PathOf);
+        var log = new List<string>();
+        var store = new SettingsStore(PathOf, log.Add);
+
+        Assert.Equal(TimeSpan.Zero, store.LoadAudioOffset());
+        Assert.False(store.SaveAudioOffset(Ms(200)));
+        Assert.Equal(before, File.ReadAllBytes(PathOf));
+        Assert.NotEmpty(log);
+
+        Assert.False(new SettingsStore(PathOf).SaveAudioOffset(Ms(200))); // a store that never loaded reads first
+        Assert.Equal(before, File.ReadAllBytes(PathOf));
+    }
+
+    [Fact]
+    public void A_file_corrupted_after_a_good_read_is_never_overwritten()
+    {
+        File.WriteAllText(PathOf, "{\"audioOffsetMs\":-150}");
+        var store = new SettingsStore(PathOf);
+        Assert.Equal(Ms(-150), store.LoadAudioOffset());
+
+        File.WriteAllText(PathOf, "{ broken since");
+        var before = File.ReadAllBytes(PathOf);
+        Assert.Equal(TimeSpan.Zero, store.LoadAudioOffset());
+        Assert.False(store.SaveAudioOffset(Ms(200)));
+        Assert.Equal(before, File.ReadAllBytes(PathOf));
+    }
+
+    [Fact]
     public void An_empty_file_is_unreadable_not_zero_settings()
     {
         File.WriteAllText(PathOf, "");

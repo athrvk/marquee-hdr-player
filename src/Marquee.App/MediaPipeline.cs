@@ -140,8 +140,9 @@ sealed class MediaPipeline : IDisposable
     /// </para>
     /// <para>
     /// <paramref name="carry"/> (Retry) puts the carried audio stream first and restores the subtitle choice; without it the
-    /// audio is the ranked pick and the subtitles follow the rule. <paramref name="isCurrent"/> tells a cue that reaches the
-    /// UI thread whether this pipeline is still the window's.
+    /// audio is the ranked pick and the subtitles follow the rule. <paramref name="audioOffset"/> (M9) is the window's audio
+    /// sync offset, wanted and in effect from the first sample (ignored by an item it can't apply to). <paramref name="isCurrent"/>
+    /// tells a cue that reaches the UI thread whether this pipeline is still the window's.
     /// </para>
     /// <para>
     /// HLS and DASH (<see cref="AdaptiveStreams"/>) throw <see cref="UnsupportedMediaException"/> with
@@ -155,8 +156,8 @@ sealed class MediaPipeline : IDisposable
     /// </para>
     /// </summary>
     public static MediaPipeline Open(
-        string location, PlaybackEnvironment env, TrackCarry? carry, DispatcherQueue ui, Func<MediaPipeline, bool> isCurrent,
-        Action<SourceState>? sourceState = null)
+        string location, PlaybackEnvironment env, TrackCarry? carry, TimeSpan audioOffset, DispatcherQueue ui,
+        Func<MediaPipeline, bool> isCurrent, Action<SourceState>? sourceState = null)
     {
         if (AdaptiveStreams.IsAdaptive(location, null))
         {
@@ -171,9 +172,8 @@ sealed class MediaPipeline : IDisposable
         try
         {
             // Takes ownership of the byte source: it is disposed before Open throws (its first response stays readable).
-            source = carry?.Audio is { } audio
-                ? MarqueeSource.Open(bytes, env, audio.StreamIndex)
-                : MarqueeSource.Open(bytes, env);
+            // The audio offset (M9) is in effect from the first sample, with no seek.
+            source = MarqueeSource.Open(bytes, env, carry?.Audio?.StreamIndex, audioOffset);
         }
         catch (Exception ex) when (AdaptiveStreams.IsAdaptive(location, http?.FirstResponse?.MediaType))
         {
