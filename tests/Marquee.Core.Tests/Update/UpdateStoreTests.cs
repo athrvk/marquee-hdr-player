@@ -1,0 +1,224 @@
+using System.Security.Cryptography;
+using Marquee.Core.Tests.IO;
+using Marquee.Core.Update;
+
+namespace Marquee.Core.Tests.Update;
+
+public sealed class UpdateStoreTests : IDisposable
+{
+    private static readonly DateTimeOffset T0 = new(2026, 12, 5, 10, 30, 0, TimeSpan.Zero);
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "marquee-update-store-" + Guid.NewGuid().ToString("N")[..8]);
+    private string File_ => Path.Combine(_dir, "update.json");
+    private readonly List<string> _log = [];
+
+    public UpdateStoreTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, true); } catch (IOException) { }
+    }
+
+    private UpdateStore Store() => new(File_, _log.Add);
+
+    private static string Hex(string seed) => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(seed))).ToLowerInvariant();
+
+    [Fact]
+    public void Round_trips_every_field()
+    {
+        var full = new UpdateState(
+            NoticeShown: true,
+            LastCheckUtc: T0,
+            SkippedVersion: "0.10.1",
+            Latest: new CachedRelease("0.10.2", "v0.10.2", "https://example.test/rel",
+                new ReleaseAsset("Marquee-0.10.2-setup.exe", "https://example.test/a", 1234, Hex("a")),
+                new ReleaseAsset("SHA256SUMS", "https://example.test/b", 99, null)),
+            Ready: new ReadyInstaller("0.10.2", "Marquee-0.10.2-setup.exe", Hex("b"), 1234),
+            Pending: new PendingInstall("0.10.2", "0.10.1", 4242, 133000000000000000L, 77, 133000000000000001L),
+            FailedInstalls: new Dictionary<string, int> { ["0.10.0"] = 2 });
+        var store = Store();
+        Assert.True(store.Change(_ => full));
+        var back = store.Load();
+        Assert.Equal(full with { FailedInstalls = null }, back with { FailedInstalls = null });
+        Assert.Equal(full.FailedInstalls, back.FailedInstalls);
+        Assert.Equal(2, back.FailedCount("0.10.0"));
+        Assert.Equal(0, back.FailedCount("0.10.9"));
+    }
+
+    [Fact]
+    public void Missing_reads_defaults()
+        => Assert.Equal(new UpdateState(), new UpdateStore(Path.Combine(_dir, "missing.json")).Load() with { FailedInstalls = null });
+
+    [Fact]
+    public void Corrupt_reads_defaults_never_throws_and_a_change_replaces_it()
+    {
+        File.WriteAllText(File_, "{bad");
+        var store = Store();
+        Assert.False(store.Load().NoticeShown);
+        Assert.True(store.Change(s => s with { NoticeShown = true }));
+        Assert.True(store.Load().NoticeShown);
+    }
+
+    [Fact]
+    public void A_non_object_root_reads_defaults_and_a_change_replaces_it()
+    {
+        File.WriteAllText(File_, "[1,2]");
+        var store = Store();
+        Assert.False(store.Load().NoticeShown);
+        Assert.True(store.Change(s => s with { NoticeShown = true }));
+        Assert.True(store.Load().NoticeShown);
+    }
+
+    [Fact]
+    public void A_locked_file_reads_defaults_and_a_change_refuses()
+    {
+        // An I/O failure (a sharing violation) is not corruption: never overwrite.
+        var store = Store();
+        Assert.True(store.Change(s => s with { NoticeShown = true }));
+        var before = File.ReadAllBytes(File_);
+        using (new FileStream(File_, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.False(store.Load().NoticeShown);
+            Assert.False(store.Change(s => s with { SkippedVersion = "0.10.1" }));
+        }
+        Assert.Equal(before, File.ReadAllBytes(File_));
+        Assert.True(store.Load().NoticeShown);
+    }
+
+    [Fact]
+    public void A_reader_that_allows_the_replace_never_blocks_a_change()
+    {
+        var store = Store();
+        Assert.True(store.Change(s => s with { NoticeShown = true }));
+        using (new FileStream(File_, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            Assert.True(store.Change(s => s with { SkippedVersion = "0.10.1" }));
+        Assert.Equal("0.10.1", store.Load().SkippedVersion);
+    }
+
+    [Fact]
+    public void The_save_is_atomic_via_tmp()
+    {
+        var store = Store();
+        Assert.True(store.Change(s => s with { NoticeShown = true }));
+        Assert.True(File.Exists(File_));
+        Assert.False(File.Exists(File_ + ".tmp"));
+        Assert.True(store.Change(s => s with { SkippedVersion = "0.10.1" }));
+        Assert.False(File.Exists(File_ + ".tmp"));
+        Assert.False(File.Exists(File_ + ".bak"));
+    }
+
+    [Fact]
+    public async Task Concurrent_writers_both_land()
+    {
+        var store = Store();
+        using var barrier = new Barrier(2);
+        var a = Task.Run(() =>
+        {
+            Assert.True(barrier.SignalAndWait(Guard.HangGuard));
+            return store.Change(s => s with { SkippedVersion = "0.10.1" });
+        });
+        var b = Task.Run(() =>
+        {
+            Assert.True(barrier.SignalAndWait(Guard.HangGuard));
+            return store.Change(s => s with { LastCheckUtc = T0 });
+        });
+        Assert.True(await Guard.ResultAsync(a, "skip"));
+        Assert.True(await Guard.ResultAsync(b, "lastCheck"));
+        var s = store.Load();
+        Assert.Equal("0.10.1", s.SkippedVersion);
+        Assert.Equal(T0, s.LastCheckUtc);
+    }
+
+    [Theory]
+    [InlineData("..\\\\evil.exe")]
+    [InlineData("ABSOLUTE")]
+    [InlineData("Marquee-0.10.1-setup.exe:ads")]
+    [InlineData("other.exe")]
+    [InlineData("Marquee-0.10.1-setup.exe\\n")]
+    public void A_hostile_ready_file_is_dropped_on_load(string file)
+    {
+        if (file == "ABSOLUTE") file = Path.Combine(Path.GetTempPath(), "Marquee-0.10.1-setup.exe").Replace("\\", "\\\\");
+        File.WriteAllText(File_,
+            "{\"updateNoticeShown\":true,\"readyInstaller\":{\"version\":\"0.10.1\",\"file\":\"" + file + "\",\"sha256\":\"" + Hex("x") + "\",\"size\":5}}");
+        var s = Store().Load();
+        Assert.Null(s.Ready);
+        Assert.True(s.NoticeShown);
+    }
+
+    [Fact]
+    public void A_good_ready_record_loads_and_the_hash_is_lowercased()
+    {
+        File.WriteAllText(File_,
+            "{\"readyInstaller\":{\"version\":\"0.10.1\",\"file\":\"Marquee-0.10.1-setup.exe\",\"sha256\":\"" + Hex("x").ToUpperInvariant() + "\",\"size\":5}}");
+        var r = Store().Load().Ready;
+        Assert.NotNull(r);
+        Assert.Equal(Hex("x"), r!.Sha256);
+    }
+
+    [Fact]
+    public void A_bad_hash_or_version_drops_only_that_record()
+    {
+        File.WriteAllText(File_,
+            "{\"updateNoticeShown\":true,"
+            + "\"readyInstaller\":{\"version\":\"0.10.1\",\"file\":\"Marquee-0.10.1-setup.exe\",\"sha256\":\"" + new string('a', 63) + "\",\"size\":5},"
+            + "\"pendingInstall\":{\"version\":\"0.10.1\",\"fromVersion\":\"0.10.0\",\"marqueePid\":0,\"marqueeStart\":5}}");
+        var s = Store().Load();
+        Assert.Null(s.Ready);
+        Assert.Null(s.Pending);
+        Assert.True(s.NoticeShown);
+    }
+
+    [Fact]
+    public void A_pending_record_with_a_bad_version_is_dropped()
+    {
+        File.WriteAllText(File_,
+            "{\"pendingInstall\":{\"version\":\"x\",\"fromVersion\":\"0.10.0\",\"marqueePid\":3,\"marqueeStart\":5}}");
+        Assert.Null(Store().Load().Pending);
+    }
+
+    [Fact]
+    public void An_unparsable_date_reads_as_no_last_check()
+    {
+        File.WriteAllText(File_, "{\"lastCheckUtc\":\"yesterday\",\"updateNoticeShown\":true,\"skippedVersion\":\"0.10.1\"}");
+        var s = Store().Load();
+        Assert.Null(s.LastCheckUtc);
+        Assert.True(s.NoticeShown);
+        Assert.Equal("0.10.1", s.SkippedVersion);
+    }
+
+    [Fact]
+    public void A_bad_skipped_version_and_bad_failed_entries_are_dropped()
+    {
+        File.WriteAllText(File_, "{\"skippedVersion\":\"soon\",\"failedInstalls\":{\"0.10.0\":2,\"junk\":3,\"0.9.0\":\"x\"}}");
+        var s = Store().Load();
+        Assert.Null(s.SkippedVersion);
+        Assert.Equal(2, s.FailedCount("0.10.0"));
+        Assert.Equal(0, s.FailedCount("junk"));
+        Assert.Equal(0, s.FailedCount("0.9.0"));
+    }
+
+    [Fact]
+    public void A_bad_cached_release_is_dropped_and_a_bad_asset_only_itself()
+    {
+        File.WriteAllText(File_,
+            "{\"latestRelease\":{\"version\":\"nope\",\"tag\":\"v0.10.2\",\"htmlUrl\":\"https://example.test/r\"}}");
+        Assert.Null(Store().Load().Latest);
+        File.WriteAllText(File_,
+            "{\"latestRelease\":{\"version\":\"0.10.2\",\"tag\":\"v0.10.2\",\"htmlUrl\":\"https://example.test/r\","
+            + "\"setup\":{\"name\":\"Marquee-0.10.2-setup.exe\",\"url\":\"https://example.test/a\",\"size\":-4},"
+            + "\"sums\":{\"name\":\"SHA256SUMS\",\"url\":\"https://example.test/b\",\"size\":9}}}");
+        var l = Store().Load().Latest;
+        Assert.NotNull(l);
+        Assert.Null(l!.Setup);
+        Assert.NotNull(l.Sums);
+    }
+
+    [Fact]
+    public void A_failed_save_returns_false_and_logs_the_type_only()
+    {
+        // The target path is a directory, so the replace fails.
+        Directory.CreateDirectory(File_);
+        var store = Store();
+        Assert.False(store.Change(s => s with { NoticeShown = true }));
+        Assert.Contains(_log, l => l.StartsWith("update: state not saved ("));
+    }
+}
