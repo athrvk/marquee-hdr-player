@@ -1,3 +1,4 @@
+using Marquee.Core.Chapters;
 using Marquee.Core.Screen;
 using Marquee.Core.Sync;
 using Marquee.Core.Tracks;
@@ -81,6 +82,13 @@ public class NoticesTests
         Assert.Equal("Resumed from 0:42:10 · Home to start over", Notices.Resumed(new(0, 42, 10), new(1, 50, 41)));
         Assert.Equal("Resumed from 12:05 · Home to start over", Notices.Resumed(new(0, 12, 5), new(0, 45, 0)));
         Assert.Equal(TimeSpan.FromSeconds(3), Notices.ResumedLife);
+    }
+
+    [Fact]
+    public void Chapter_names_the_place_and_the_title()
+    {
+        Assert.Equal("Chapter 4 / 12 \u00b7 The Harbour", Notices.Chapter(new Chapter(4, TimeSpan.FromSeconds(760), TimeSpan.FromSeconds(900), "The Harbour"), 12));
+        Assert.Equal("Last chapter", Notices.LastChapter);
     }
 
     [Theory]

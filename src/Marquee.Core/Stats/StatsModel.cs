@@ -91,6 +91,7 @@ public sealed class StatsModel(TimeProvider clock)
             new("Read-ahead", kind == "File" ? Dash : ReadAheadRow(input)),
             new("Buffer", videoAhead is TimeSpan b ? string.Create(Inv, $"{b.TotalSeconds:0.0} s") : Dash),
             new("Position", PositionRow(input)),
+            new("Chapter", input.Chapter is { } c ? string.Create(Inv, $"{c.Number} / {c.Count} · {c.Title}") : Dash),
         ];
     }
 

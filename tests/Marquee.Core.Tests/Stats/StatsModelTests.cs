@@ -32,6 +32,16 @@ public class StatsModelTests
     private static TimeSpan Ms(double ms) => TimeSpan.FromMilliseconds(ms);
 
     [Fact]
+    public void Chapter_row_after_position()
+    {
+        var labels = Tick(Blank).Rows.Select(r => r.Label).ToList();
+        Assert.Equal(labels.IndexOf("Position") + 1, labels.IndexOf("Chapter"));
+
+        Assert.Equal("\u2014", Row(Tick(Blank), "Chapter"));
+        Assert.Equal("3 / 12 \u00b7 The Harbour", Row(Tick(Blank with { Chapter = new ChapterStats(3, 12, "The Harbour") }), "Chapter"));
+    }
+
+    [Fact]
     public void Sync_row_follows_subtitles()
     {
         var labels = Tick(Blank).Rows.Select(r => r.Label).ToList();
@@ -60,7 +70,7 @@ public class StatsModelTests
     {
         var m = Tick(Blank);
         Assert.Equal(
-            ["Video", "Frames", "Dolby", "Colour", "Audio", "Volume", "Subtitles", "Sync", "Source", "Speed", "Read-ahead", "Buffer", "Position"],
+            ["Video", "Frames", "Dolby", "Colour", "Audio", "Volume", "Subtitles", "Sync", "Source", "Speed", "Read-ahead", "Buffer", "Position", "Chapter"],
             m.Rows.Select(r => r.Label));
     }
 
@@ -450,10 +460,10 @@ public class StatsModelTests
         var m = new StatsModel(clock);
         m.Tick(Blank with { VolumePercent = 80 });
         var lines = m.DebugText("1.2.3", null).Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(15, lines.Length);
+        Assert.Equal(16, lines.Length);
         Assert.Equal("Volume     80 % · not muted", lines[5]);
-        Assert.Equal("Marquee 1.2.3", lines[13]);
-        Assert.Equal("2026-12-02 20:30:15", lines[14]);
+        Assert.Equal("Marquee 1.2.3", lines[14]);
+        Assert.Equal("2026-12-02 20:30:15", lines[15]);
     }
 
     [Fact]

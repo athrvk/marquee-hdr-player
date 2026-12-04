@@ -56,6 +56,7 @@ public sealed record TrackCatalog(
 
         foreach (var s in streams.OrderBy(x => x.Index))
         {
+            if (s.DiscardedAtOpen) continue; // FFmpeg's own chapter track (MP4): chapters, not a subtitle track
             var title = s.Title ?? "";
             if (s.Kind == StreamKind.Audio)
             {

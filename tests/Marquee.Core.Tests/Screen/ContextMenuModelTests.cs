@@ -1,3 +1,4 @@
+using Marquee.Core.Chapters;
 using Marquee.Core.Screen;
 using Marquee.Core.Sync;
 using Marquee.Core.Tests.Tracks;
@@ -138,6 +139,57 @@ public class ContextMenuModelTests
         Assert.True(menu.Single(m => m.Action == MenuAction.Audio).Enabled);
         Assert.False(menu.Single(m => m.Action == MenuAction.Subtitle).Enabled);
         Assert.False(menu.Single(m => m.Action == MenuAction.Audio).Children![0].IsSeparator); // no separator before nothing
+    }
+
+    private static MenuChapters FourChapters(int? current) => new(
+    [
+        new Chapter(1, TimeSpan.Zero, TimeSpan.FromSeconds(4), "Opening"),
+        new Chapter(2, TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8), "Chapter 2"),
+        new Chapter(3, TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(12), "The Harbour"),
+        new Chapter(4, TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(16), "Night Crossing"),
+    ], current);
+
+    [Fact]
+    public void Chapters_submenu_lists_previous_next_and_each_chapter_with_the_current_ticked()
+    {
+        var menu = ContextMenuModel.Build(true, true, TwoTrackRows(), false, false, chapters: FourChapters(2));
+
+        Assert.Equal(["Pause", "", "Audio", "Subtitles", "Chapters", "", "Open file…", "Full screen", "", "Copy debug info", "Stats for nerds"],
+            menu.Select(m => m.Label));
+        var parent = menu.Single(m => m.Label == "Chapters");
+        Assert.True(parent.Enabled);
+        var kids = parent.Children!;
+        Assert.Equal(["Previous chapter", "Next chapter", "", "Opening", "Chapter 2", "The Harbour", "Night Crossing"], kids.Select(k => k.Label));
+        Assert.Equal(["PgUp", "PgDn", null, "0:00:00", "0:00:04", "0:00:08", "0:00:12"], kids.Select(k => k.Accelerator));
+        Assert.Equal([ChapterMove.Previous, ChapterMove.Next, null, 0, 1, 2, 3], kids.Select(k => k.Choice));
+        Assert.All(kids.Where(k => !k.IsSeparator), k => Assert.Equal(MenuAction.Chapter, k.Action));
+        Assert.Equal([false, false, false, false, false, true, false], kids.Select(k => k.Checked));
+        Assert.All(kids.Where(k => !k.IsSeparator), k => Assert.True(k.Enabled));
+    }
+
+    [Fact]
+    public void No_chapter_is_ticked_before_the_first()
+    {
+        var kids = ContextMenuModel.Build(true, true, TwoTrackRows(), false, false, chapters: FourChapters(null))
+            .Single(m => m.Label == "Chapters").Children!;
+        Assert.DoesNotContain(kids, k => k.Checked);
+    }
+
+    [Fact]
+    public void No_chapters_means_no_submenu()
+    {
+        var plain = Menu().Select(m => m.Label).ToList();
+        Assert.DoesNotContain("Chapters", plain);
+        Assert.Equal(plain, ContextMenuModel.Build(true, true, TwoTrackRows(), false, false, chapters: null).Select(m => m.Label));
+        Assert.Equal(plain, ContextMenuModel.Build(true, true, TwoTrackRows(), false, false, chapters: new MenuChapters([], null)).Select(m => m.Label));
+    }
+
+    [Fact]
+    public void The_chapters_submenu_is_disabled_with_no_item()
+    {
+        var parent = ContextMenuModel.Build(false, false, [], false, false, chapters: FourChapters(0)).Single(m => m.Label == "Chapters");
+        Assert.False(parent.Enabled);
+        Assert.All(parent.Children!, k => Assert.False(k.Enabled));
     }
 
     [Fact]

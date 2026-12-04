@@ -1,10 +1,11 @@
+using Marquee.Core.Chapters;
 using Marquee.Core.Sync;
 using Marquee.Core.Tracks;
 
 namespace Marquee.Core.Screen;
 
 /// <summary>What a menu entry does when picked.</summary>
-public enum MenuAction { PlayPause, Audio, Subtitle, OpenFile, Fullscreen, CopyDebugInfo, ToggleStats, AudioSync, SubtitleSync }
+public enum MenuAction { PlayPause, Audio, Subtitle, OpenFile, Fullscreen, CopyDebugInfo, ToggleStats, AudioSync, SubtitleSync, Chapter }
 
 /// <summary>
 /// One entry of the right-click menu. A parent (Audio, Subtitles) carries <see cref="Children"/>; a child's
@@ -19,6 +20,11 @@ public sealed record MenuItem(string Label, string? Accelerator, MenuAction? Act
 /// </summary>
 public sealed record MenuSync(bool AudioEnabled, TimeSpan AudioOffset, bool SubtitleEnabled, TimeSpan SubtitleOffset);
 
+/// <summary>
+/// The chapters submenu's input (M9): the item's chapters and the current one (the hint's, else by position), null before the first.
+/// </summary>
+public sealed record MenuChapters(IReadOnlyList<Chapter> Items, int? Current);
+
 /// <summary>The right-click menu as data. Pure: the app draws the flyout and does the picks.</summary>
 public static class ContextMenuModel
 {
@@ -32,7 +38,7 @@ public static class ContextMenuModel
     /// item or when <see cref="MenuSync"/> says so; Reset is disabled at 0 and names the value otherwise.
     /// </summary>
     public static IReadOnlyList<MenuItem> Build(bool hasItem, bool playing, IReadOnlyList<PanelRow> panelRows, bool statsShown, bool fullscreen,
-        MenuSync? sync = null) =>
+        MenuSync? sync = null, MenuChapters? chapters = null) =>
     [
         new(playing ? "Pause" : "Play", "Space", MenuAction.PlayPause, hasItem),
         Separator(),
@@ -40,6 +46,7 @@ public static class ContextMenuModel
             sync is null ? null : SyncItems(MenuAction.AudioSync, hasItem && sync.AudioEnabled, sync.AudioOffset, SyncText.AudioDisplay, "J", "K")),
         Parent("Subtitles", MenuAction.Subtitle, PanelModel.SubtitlesSection, hasItem, panelRows,
             sync is null ? null : SyncItems(MenuAction.SubtitleSync, hasItem && sync.SubtitleEnabled, sync.SubtitleOffset, SyncText.SubtitleDisplay, "G", "H")),
+        .. ChaptersParent(hasItem, chapters),
         Separator(),
         new("Open file…", "Ctrl+O", MenuAction.OpenFile, true),
         new(fullscreen ? "Exit full screen" : "Full screen", "F", MenuAction.Fullscreen, true),
@@ -60,6 +67,28 @@ public static class ContextMenuModel
             children.AddRange(syncItems);
         }
         return new MenuItem(label, null, action, children.Any(c => c.Enabled), Children: children.ToArray());
+    }
+
+    /// <summary>
+    /// "Chapters ▸": Previous chapter (PgUp), Next chapter (PgDn), a separator and one row per chapter, the current ticked and
+    /// its start in the accelerator column. Absent (no entry at all) when <paramref name="chapters"/> is null or empty: the
+    /// caller passes null for an item that can't seek or has no known duration.
+    /// </summary>
+    private static MenuItem[] ChaptersParent(bool hasItem, MenuChapters? chapters)
+    {
+        if (chapters is null || chapters.Items.Count == 0) return [];
+        var children = new List<MenuItem>
+        {
+            new("Previous chapter", "PgUp", MenuAction.Chapter, hasItem, Choice: ChapterMove.Previous),
+            new("Next chapter", "PgDn", MenuAction.Chapter, hasItem, Choice: ChapterMove.Next),
+            Separator(),
+        };
+        for (var i = 0; i < chapters.Items.Count; i++)
+        {
+            var c = chapters.Items[i];
+            children.Add(new MenuItem(c.Title, ChapterList.StartText(c.Start), MenuAction.Chapter, hasItem, Checked: chapters.Current == i, Choice: i));
+        }
+        return [new MenuItem("Chapters", null, MenuAction.Chapter, hasItem, Children: children.ToArray())];
     }
 
     /// <summary>Sync earlier (the left key), Sync later (the right key) and Reset sync (Shift + the left key), as <see cref="SyncMove"/> choices.</summary>

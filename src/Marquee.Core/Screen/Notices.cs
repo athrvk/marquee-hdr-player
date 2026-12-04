@@ -61,6 +61,13 @@ public static class Notices
             : !isFile && step.Value == SyncOffsets.SubtitleBuiltInEarliest ? " (limit for built-in subtitles)"
             : " (limit)");
 
+    /// <summary>A chapter jump (Next) on the last chapter: nothing seeks.</summary>
+    public const string LastChapter = "Last chapter";
+
+    /// <summary>"Chapter 4 / 12 · The Harbour": the chapter a jump went to.</summary>
+    public static string Chapter(Marquee.Core.Chapters.Chapter chapter, int count) =>
+        string.Create(CultureInfo.InvariantCulture, $"Chapter {chapter.Number} / {count} · {chapter.Title}");
+
     /// <summary>Volume 0..1 as a whole percent, halves rounding away from zero.</summary>
     public static string Volume(double volume) =>
         string.Create(CultureInfo.InvariantCulture, $"Volume {Math.Round(volume * 100, MidpointRounding.AwayFromZero):0}%");

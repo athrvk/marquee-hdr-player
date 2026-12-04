@@ -965,3 +965,28 @@ Tests: `CueIdTests`, `CueRetimerTests`, `CueRouterOffsetTests` (and one case in 
   so a reset made before the key was known removes the stored value. `Unapplied` is in ordinal order.
 - **Writer failures** are logged after the lock is released and never thrown: a failed add leaves the cue off the track (no id);
   a failed remove leaves the old cue there, where its epoch makes the router drop it.
+
+### Task 5: chapters in Core, and the chapter fixtures
+
+Tests: `ChapterListTests`, `ChapterHintTests`, `ChapterReadTests`, and the new rows and items in the notice, menu and stats tests. No
+App wiring (Task 8).
+
+- **The MP4 chapter track.** FFmpeg exposes it as a data stream (codec `bin_data`, tag `text`), already set to discard-all at open.
+  The marker is `StreamInfo.DiscardedAtOpen` (the stream's `discard` at describe time, before `SetActiveStreams`), and
+  `TrackCatalog.From` skips it. Its kind is `Other`, so it was not listed as a subtitle even before the flag; the flag keeps it out for
+  any codec FFmpeg might map to a subtitle type. The MP4 also yields a repeated last chapter (the track and a `chpl` box, in different
+  time bases) and drops an untitled chapter's own entry; `From` keeps the first of equal starts, and the test asserts only the order,
+  the first title and no repeated start.
+- **Chapters and packets (Matroska).** `-output_ts_offset` moves the packets, **not** the chapters (ffprobe: packets from 10 s, chapters
+  still at 0 s). The offset fixture therefore writes its ffmetadata 10 s late. It also needs `-t 26`: the CLI drops chapters that start
+  past `-t` counted after the offset. The container's duration for it is 26 s (Matroska stores the last timestamp), which is why
+  nothing is dropped as past the duration.
+- **F21.** The chapter clips use an inline 16 s sine; the shared 8 s `Sine440` is untouched.
+- **F35.** `ChapterHint.Jumped(i, start, clamped, landed: true)` makes a no-op jump its own landing, so the hint clears once the
+  session position passes the start (strict). Tested for PgUp at 0 and for a pick of the current chapter while paused on its keyframe.
+- **F4.** `ChapterJump.MayShortCircuit(target, sessionPosition, coalescerIdle, startPending)` is the guard Task 8 calls: `IsNoOp` only
+  with the coalescer idle (`SkipCoalescer.IsIdle`) and no start pending; otherwise `SeekTo`.
+- **Hiding.** `MarqueeSource.Chapters` is the cleaned list whatever the item can do; the app hides ticks, keys and the menu when it
+  cannot seek or the duration is unknown, and passes null `MenuChapters` / `ChapterStats` then. The open note counts the list as read.
+- **Menu.** `Chapters ▸` sits after Subtitles ▸ as `MenuAction.Chapter`: Previous / Next carry a `ChapterMove`, each chapter row its
+  index and its start text in the accelerator column; the parent is enabled with an item.

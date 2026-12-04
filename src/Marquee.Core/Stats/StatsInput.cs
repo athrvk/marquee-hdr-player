@@ -24,6 +24,9 @@ public enum AudioSyncState
 /// </summary>
 public sealed record SyncStats(TimeSpan? Audio, AudioSyncState AudioState, TimeSpan? Subtitle);
 
+/// <summary>The Chapter row's input (M9): the current chapter's 1-based number, the count and its title.</summary>
+public sealed record ChapterStats(int Number, int Count, string Title);
+
 /// <summary>
 /// One snapshot of everything the stats panel shows. Anything that can be unknown is nullable and reads as "—".
 /// <see cref="SubtitleCodec"/> is the selected subtitle's codec name (null when subtitles are Off). <see cref="HdrOn"/> is
@@ -56,4 +59,5 @@ public sealed record StatsInput(
     TimeSpan Position,
     TimeSpan? Duration,
     int Seeks,
-    SyncStats? Sync = null);
+    SyncStats? Sync = null,
+    ChapterStats? Chapter = null);

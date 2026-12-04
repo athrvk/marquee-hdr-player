@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices.WindowsRuntime;
 using Marquee.Core.Audio;
+using Marquee.Core.Chapters;
 using Marquee.Core.Demux;
 using Marquee.Core.IO;
 using Marquee.Core.Subtitles;
@@ -204,7 +205,6 @@ public sealed class MarqueeSource : IDisposable
             _health = health;
             health.StateChanged += OnSourceState;
         }
-        _openNotes = openNotes;
         _offsetIgnoredLogged = openNotes.Contains(PacketPump.OffsetIgnored) ? 1 : 0; // noted at open: never again
         Video = video;
         Tracks = tracks;
@@ -217,6 +217,8 @@ public sealed class MarqueeSource : IDisposable
         _selection = selected is null ? null : new AudioSelection(selected.Track, selected.Stream);
         StartPosition = FirstTimestamp(demuxer, video, selected?.Stream);
         _reportedStart = (0, StartPosition); // the first Starting reports it without a seek
+        Chapters = ChapterList.From(demuxer.Chapters, StartPosition, demuxer.Duration);
+        _openNotes = [.. openNotes, ChaptersNote(Chapters)];
         CanSyncAudio = video is not null && audio.Count > 0;
 
         var lanes = new List<PumpStream>();
@@ -437,6 +439,21 @@ public sealed class MarqueeSource : IDisposable
 
     /// <summary>The container's own title tag, trimmed; null when absent or blank. Set at <see cref="Open(IByteSource, PlaybackEnvironment)"/>, never changes.</summary>
     public string? ContainerTitle { get; }
+
+    /// <summary>
+    /// The item's chapters, cleaned and on the 0-based timeline (<see cref="ChapterList.From"/>), read at open. Empty when the
+    /// container has none. Never changes. Whether the app shows them (it needs seeking and a known duration) is its call.
+    /// </summary>
+    public ChapterList Chapters { get; }
+
+    /// <summary>One video frame (the plan's frame rate), or <see cref="TimeSpan.Zero"/> without video: the chapter lookup's tolerance.</summary>
+    public TimeSpan FrameDuration => _frameDuration;
+
+    /// <summary>The open note: <c>chapters: 4 (first "Opening" at 0:00:00.000)</c>, or <c>chapters: none</c>.</summary>
+    private static string ChaptersNote(ChapterList chapters) =>
+        chapters.Count == 0
+            ? "chapters: none"
+            : $"chapters: {chapters.Count} (first \"{chapters.Items[0].Title}\" at {SyncText.Clock(chapters.Items[0].Start)})";
 
     /// <summary>
     /// The audio track's position among the audio descriptors, which is its index in <c>MediaPlaybackItem.AudioTracks</c>

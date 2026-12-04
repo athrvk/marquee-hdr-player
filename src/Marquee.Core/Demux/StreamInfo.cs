@@ -12,6 +12,8 @@ public enum StreamKind { Video, Audio, Subtitle, Other }
 /// (about 1.4 s for a typical MPEG-TS file, 0 for most MKV/MP4), or null when unknown.
 /// <see cref="Mastering"/> and <see cref="Light"/> are the HDR10 static metadata FFmpeg found for the stream (container or
 /// codec level), or null when it has none.
+/// <see cref="DiscardedAtOpen"/> marks a stream FFmpeg set to discard-all at open: the MP4 chapter text track. It is not a track
+/// to list or read.
 /// </summary>
 public sealed record StreamInfo(
     int Index,
@@ -41,4 +43,5 @@ public sealed record StreamInfo(
     bool IsAttachedPicture = false,
     TimeSpan? StartTime = null,
     MasteringDisplay? Mastering = null,
-    ContentLight? Light = null);
+    ContentLight? Light = null,
+    bool DiscardedAtOpen = false);

@@ -259,6 +259,35 @@ public static class SyntheticClips
         $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 0 {GopEvery2s} -sc_threshold 0 " +
         "-c:a aac -b:a 128k -c:s mov_text -metadata:s:s:0 language=eng -t 6"));
 
+    // M9 chapter fixtures: 16 s, 24 fps SDR, a 2 s GOP, a 16 s sine (the shared Sine440 is 8 s) and an embedded English SRT
+    // ("Line one" 1-2 s, "Line two" 5-7 s). The chapters come from an ffmetadata file written next to the clips.
+    private const string ChapterInputs =
+        "-f lavfi -i testsrc2=size=320x240:rate=24:duration=16 -f lavfi -i sine=frequency=440:sample_rate=48000:duration=16";
+
+    private static string ChapterClip(string fileName, string metaFile, string subtitleCodec, string extra = "", int limitSeconds = 16) => Generate(fileName, _ =>
+        $"{ChapterInputs} -i \"{SubFile("chapter-subs.srt")}\" -i \"{SubFile(metaFile)}\" " +
+        "-filter_complex \"[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[a0]\" " +
+        "-map 0:v -map \"[a0]\" -map 2:s -map_metadata 3 -map_chapters 3 " +
+        $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 0 {GopEvery2s} -sc_threshold 0 " +
+        $"-c:a aac -b:a 128k -c:s {subtitleCodec} -metadata:s:s:0 language=eng {extra} -t {limitSeconds}");
+
+    private static readonly Lazy<string> ChaptersMkvClip = new(() => ChapterClip("chapters-sync.mkv", "chapters-4.txt", "srt"));
+    private static readonly Lazy<string> ChaptersMp4Clip = new(() => ChapterClip("chapters-sync.mp4", "chapters-4.txt", "mov_text"));
+    private static readonly Lazy<string> ManyChaptersMkvClip = new(() => ChapterClip("chapters-40.mkv", "chapters-40.txt", "srt"));
+    private static readonly Lazy<string> ChaptersOffsetMkvClip = new(() =>
+        // -t counts after the offset: the muxer would drop the chapters that start past it.
+        ChapterClip("chapters-offset.mkv", "chapters-4-offset.txt", "srt", "-output_ts_offset 10", limitSeconds: 26));
+
+    private const string FlashBeepVideo =
+        "-f lavfi -i color=black:s=1280x720:r=24:d=60 -f lavfi -i \"aevalsrc='if(lt(mod(t,2),0.1),sin(2*PI*1000*t),0)':s=48000:d=60\" " +
+        "-vf \"drawbox=t=fill:c=white:enable='lt(mod(t,2),1/24)'\" " +
+        $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p -bf 0 {GopEvery2s} -sc_threshold 0 -t 60 ";
+
+    private static readonly Lazy<string> FlashBeepAac = new(() => Generate("flash-beep-aac.mp4", _ =>
+        FlashBeepVideo + "-c:a aac -b:a 128k"));
+    private static readonly Lazy<string> FlashBeepEac3 = new(() => Generate("flash-beep-eac3.mkv", _ =>
+        FlashBeepVideo + "-c:a eac3 -b:a 192k"));
+
     // ffmpeg cannot encode an image subtitle from text, so the fixture writes a tiny PGS .sup itself and copies it into MKV.
     private static readonly Lazy<string> PgsOnly = new(() => Generate("pgs-only.mkv", _ =>
         // -copyts keeps the .sup's own PTS (1 s and 2 s); without it ffmpeg shifts the input to start at 0.
@@ -429,6 +458,27 @@ public static class SyntheticClips
         return texts.Select((t, i) => (TimeSpan.FromSeconds(1 + 2 * i), TimeSpan.FromSeconds(2 + 2 * i), t)).ToList();
     }
 
+    /// <summary>
+    /// M9: 16 s, 24 fps SDR, a 2 s GOP, AAC stereo and one embedded English SRT ("Line one" 1-2 s, "Line two" 5-7 s), with four
+    /// chapters: <c>Opening</c> 0-4 s, an untitled 4-8 s, <c>The Harbour</c> 8-12 s and <c>Night Crossing</c> 12-16 s.
+    /// </summary>
+    public static string ChaptersMkv() => ChaptersMkvClip.Value;
+
+    /// <summary><see cref="ChaptersMkv"/> as MP4 (<c>mov_text</c> subtitles): the chapters are FFmpeg's QuickTime chapter track.</summary>
+    public static string ChaptersMp4() => ChaptersMp4Clip.Value;
+
+    /// <summary><see cref="ChaptersMkv"/>'s video with 40 chapters of 400 ms, <c>Part 1</c> to <c>Part 40</c>.</summary>
+    public static string ManyChaptersMkv() => ManyChaptersMkvClip.Value;
+
+    /// <summary><see cref="ChaptersMkv"/> with every timestamp 10 s later (<c>-output_ts_offset 10</c>): the time domain check.</summary>
+    public static string ChaptersOffsetMkv() => ChaptersOffsetMkvClip.Value;
+
+    /// <summary>60 s, 1280x720: a white frame and a 1 kHz beep every 2 s, AAC audio (the PCM route). For the owner's sync check.</summary>
+    public static string FlashBeepAacMp4() => FlashBeepAac.Value;
+
+    /// <summary><see cref="FlashBeepAacMp4"/> with E-AC-3 audio (the compressed route where Dolby's decoder is present).</summary>
+    public static string FlashBeepEac3Mkv() => FlashBeepEac3.Value;
+
     private static string SubFile(string name) => Path.Combine(Folder.Value, name);
 
     private static string Generate(string fileName, Func<string, string> buildInputsAndOutputArgs)
@@ -470,8 +520,30 @@ public static class SyntheticClips
             "1\r\n00:00:00,500 --> 00:00:02,000\r\nHola\r\n\r\n" +
             "2\r\n00:00:04,000 --> 00:00:06,000\r\nAdios\r\n");
         WriteM3Subtitles(folder);
+        WriteChapterFiles(folder);
         return folder;
     }
+
+    private static string ChapterMeta(IEnumerable<(long Start, long End, string? Title)> chapters, long offsetMs = 0) =>
+        ";FFMETADATA1\n" + string.Concat(chapters.Select(c =>
+            $"[CHAPTER]\nTIMEBASE=1/1000\nSTART={c.Start + offsetMs}\nEND={c.End + offsetMs}\n" + (c.Title is null ? "" : $"title={c.Title}\n")));
+
+    private static void WriteChapterFiles(string folder)
+    {
+        (long, long, string?)[] four = [(0, 4000, "Opening"), (4000, 8000, null), (8000, 12000, "The Harbour"), (12000, 16000, "Night Crossing")];
+        File.WriteAllText(Path.Combine(folder, "chapters-4.txt"), ChapterMeta(four));
+        File.WriteAllText(Path.Combine(folder, "chapters-4-offset.txt"), ChapterMeta(four, OffsetChapterShiftMs));
+        File.WriteAllText(Path.Combine(folder, "chapters-40.txt"),
+            ChapterMeta(Enumerable.Range(0, 40).Select(i => ((long)i * 400, (long)(i + 1) * 400, (string?)$"Part {i + 1}"))));
+        File.WriteAllText(Path.Combine(folder, "chapter-subs.srt"),
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\nLine one\r\n\r\n2\r\n00:00:05,000 --> 00:00:07,000\r\nLine two\r\n");
+    }
+
+    /// <summary>
+    /// How far the chapters of <see cref="ChaptersOffsetMkv"/> are written past 0. <c>-output_ts_offset</c> moves the packets
+    /// and not the chapters (checked with ffprobe), so the ffmetadata carries the shift itself.
+    /// </summary>
+    private const long OffsetChapterShiftMs = 10_000;
 
     private static string Srt(string prefix) =>
         string.Concat(new[] { "one", "two", "three" }.Select((w, i) =>

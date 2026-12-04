@@ -1083,3 +1083,47 @@ flowchart LR
   keyed by (track, picture id), which a re-time keeps.
 - **Stored offsets.** The resume entry keeps a map of track key (`stream:<n>`, `file:<name>`) to ticks, non-zero values only.
   `Save` keeps it, and `Clear` keeps an entry with offsets at position 0, so finishing a film doesn't lose them.
+
+### Chapters
+
+Chapters are read once, in the `MediaDemuxer` constructor on `Open`'s thread (the pump does not exist yet), from FFmpeg's
+`AVFormatContext` chapter list: start and end in the chapter's time base, and the `title` tag. `MarqueeSource` cleans them with the
+pure `ChapterList.From` (stream time minus `StartPosition`, clamped at 0; sorted; equal starts and chapters at or past a known
+duration dropped; a missing or inverted end becomes the next start; a blank title becomes `Chapter N`) and exposes `Chapters`,
+`FrameDuration` and the open note `chapters: 4 (first "Opening" at 0:00:00.000)` or `chapters: none`.
+
+- **MP4.** FFmpeg exposes the QuickTime chapter track as one more stream, a data stream it has already set to discard-all at open.
+  `StreamInfo.DiscardedAtOpen` carries that flag, and `TrackCatalog.From` skips such a stream, so it is never a subtitle track and is
+  never un-discarded by `SetActiveStreams`. Its chapters can repeat (the track and a `chpl` box); `From` keeps the first of equal starts.
+- **Matroska and the time domain.** Chapters and packets share one domain: a file whose packets start at 10 s has its chapters
+  written 10 s late, and subtracting `StartPosition` puts both on the 0-based timeline.
+
+A chapter jump is a scrub to the chapter's start, which lands on the keyframe at or before it. The `ChapterHint` (UI thread) keeps
+`Current` on the chapter the user jumped to until the position has really reached it:
+
+```mermaid
+stateDiagram-v2
+    [*] --> NoHint
+    NoHint --> Hinted: Jumped(i, start, clampedTarget)
+    Hinted --> Hinted: another jump (new i)
+    Hinted --> Landed: OnLanded(target == clampedTarget)<br/>(a no-op jump starts here: F35)
+    Hinted --> NoHint: Clear (another user seek, Home,<br/>a late resume jump, a new item, Retry)
+    Landed --> NoHint: OnLanded with actual > start(i)
+    Landed --> NoHint: OnPosition(session position > start(i)), strict
+    Landed --> Hinted: another jump (new i)
+    Landed --> NoHint: Clear
+    note right of Hinted
+      current = i. A landing with another target
+      (a switch's seek, a resync) does not count;
+      the position alone never clears it
+    end note
+```
+
+- `Current` is the hint's index, else the last chapter whose start is at most `position + tolerance` (one frame, else 40 ms).
+  `Next` is current + 1 (null on the last: the notice reads "Last chapter"); `Previous` is the current start when more than 3 s
+  into it, else the chapter before (the first chapter's own start on the first).
+- The own-landing test compares the landing's target with the jump's **clamped** target (`SeekClamp.Target`), so a chapter in the
+  last second is landed by `duration - 1 s` and stays hinted while the position is below its start.
+- **No-op guard.** `ChapterJump.IsNoOp` (a target within 0.5 s of the session position seeks nothing) applies through
+  `ChapterJump.MayShortCircuit` only when the skip coalescer is idle and no start is pending (F4); otherwise the jump goes through
+  `SeekTo`, which retargets or queues. A no-op jump sets the hint as already landed (F35), since no landing will come.
