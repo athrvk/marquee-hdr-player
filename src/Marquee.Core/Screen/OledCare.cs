@@ -13,14 +13,15 @@ public enum OledDim { None, Black, Stats }
 /// <param name="Swallow">The input is not to act: a move or click that woke a black screen (a key still acts).</param>
 public readonly record struct OledWake(bool WasBlack, bool Swallow);
 
-/// <param name="X">The overlay's shift in DIPs (0 until the orbit lands).</param>
-/// <param name="Y">The overlay's shift in DIPs (0 until the orbit lands).</param>
+/// <param name="X">The overlay's shift in DIPs (<see cref="OledGeometry.PositionAt"/>).</param>
+/// <param name="Y">The overlay's shift in DIPs (<see cref="OledGeometry.PositionAt"/>).</param>
 public sealed record OledState(OledDim Dim, int X, int Y);
 
 /// <summary>
 /// OLED care's state machine (design: <c>docs/design/oled-care.md</c>): a static scene (paused, finished, error, the ready screen)
 /// that sits idle for <see cref="IdleToDim"/> goes black, and the stats panel over playback fades after <see cref="StatsIdle"/>.
-/// Any input wakes it. Pure logic with no UI types.
+/// Any input wakes it. While on, the overlay also steps one DIP every <see cref="OrbitStep"/> along <see cref="OledGeometry"/>'s orbit
+/// (a step due during a scrub waits for it to end). Pure logic with no UI types.
 /// <para>
 /// Thread-safe like <see cref="ScreenModel"/>: one lock, a timer from the injected clock, and an epoch so a stale callback does
 /// nothing. <see cref="Changed"/> is raised outside the lock, only when <see cref="State"/> actually changed (log lines are
@@ -36,22 +37,26 @@ public sealed class OledCare : IDisposable
 
     private readonly TimeProvider _clock;
     private readonly Action<string>? _log;
-    private readonly TimeSpan _idleToDim, _statsIdle;
+    private readonly TimeSpan _idleToDim, _statsIdle, _orbitStep;
     private readonly object _gate = new();
-    private bool _enabled, _statsOpen, _menuOpen, _disposed;
+    private bool _enabled, _statsOpen, _menuOpen, _scrubbing, _stepHeld, _disposed;
     private Scene _scene = Scene.None;
     private OledDim _dim = OledDim.None;
-    private ITimer? _timer;
-    private int _epoch;
+    private ITimer? _timer, _orbitTimer;
+    private int _epoch, _orbitEpoch;
+    private long _step;
 
     /// <param name="idle">Overrides both idle times (a Debug aid); null uses <see cref="IdleToDim"/> and <see cref="StatsIdle"/>.</param>
-    public OledCare(TimeProvider clock, Action<string>? log = null, bool enabled = true, TimeSpan? idle = null)
+    /// <param name="step">Overrides <see cref="OrbitStep"/> (a Debug aid).</param>
+    public OledCare(TimeProvider clock, Action<string>? log = null, bool enabled = true, TimeSpan? idle = null, TimeSpan? step = null)
     {
         _clock = clock;
         _log = log;
         _enabled = enabled;
         _idleToDim = idle ?? IdleToDim;
         _statsIdle = idle ?? StatsIdle;
+        _orbitStep = step ?? OrbitStep;
+        lock (_gate) StartOrbit();
     }
 
     public OledState State { get { lock (_gate) return Compute(); } }
@@ -66,8 +71,22 @@ public sealed class OledCare : IDisposable
         if (_enabled == on) return;
         _enabled = on;
         if (!on) _dim = OledDim.None;
+        _step = 0;
+        _stepHeld = false;
         logs.Add(on ? "oled: care on" : "oled: care off");
         Restart();
+        StartOrbit();
+    });
+
+    /// <summary>
+    /// The seek bar is being dragged (or not). A step due meanwhile is held, and taken once, at once, when the drag ends
+    /// (never skipped, never doubled); the next step is then a full orbit step away.
+    /// </summary>
+    public void SetScrubbing(bool scrubbing) => Update(_ =>
+    {
+        if (_scrubbing == scrubbing) return;
+        _scrubbing = scrubbing;
+        if (!scrubbing && _stepHeld) TakeStep();
     });
 
     /// <summary>The scene changed (a changed value restarts the count). A black screen wakes when playback starts.</summary>
@@ -111,14 +130,17 @@ public sealed class OledCare : IDisposable
         Update(logs =>
         {
             if (!_enabled) return;
+            bool restart = Counting() || _timer is not null;
             if (_dim != OledDim.None)
             {
                 bool black = _dim == OledDim.Black;
                 wake = new OledWake(black, black && kind != InputKind.Key);
                 _dim = OledDim.None;
                 logs.Add($"oled: woke ({kind.ToString().ToLowerInvariant()})");
+                restart = true;
             }
-            Restart();
+            // Mouse moves arrive at 60 Hz or more: with nothing counting and no timer, there is nothing to restart.
+            if (restart) Restart();
         });
         return wake;
     }
@@ -143,12 +165,19 @@ public sealed class OledCare : IDisposable
             _epoch++;
             _timer?.Dispose();
             _timer = null;
+            _orbitEpoch++;
+            _orbitTimer?.Dispose();
+            _orbitTimer = null;
         }
     }
 
     private static bool IsStatic(Scene scene) => scene is Scene.Paused or Scene.Finished or Scene.Error or Scene.Ready;
 
-    private OledState Compute() => new(_dim, 0, 0);
+    private OledState Compute()
+    {
+        var (x, y) = OledGeometry.PositionAt(_step);
+        return new(_dim, x, y);
+    }
 
     /// <summary>Does the idle count run now: care on, menu closed, not black, and a static scene or a playing one with the stats panel up.</summary>
     private bool Counting() =>
@@ -164,6 +193,31 @@ public sealed class OledCare : IDisposable
         if (!Counting()) return;
         var due = IsStatic(_scene) ? _idleToDim : _statsIdle;
         _timer = _clock.CreateTimer(_ => OnElapsed(mine), null, due, Timeout.InfiniteTimeSpan);
+    }
+
+    /// <summary>(Re)starts the orbit clock: a fresh one-shot of one orbit step, or none when care is off. Call under the lock.</summary>
+    private void StartOrbit()
+    {
+        _orbitTimer?.Dispose();
+        _orbitTimer = null;
+        int mine = ++_orbitEpoch;
+        if (!_enabled || _disposed) return;
+        _orbitTimer = _clock.CreateTimer(_ => OnOrbitDue(mine), null, _orbitStep, Timeout.InfiniteTimeSpan);
+    }
+
+    private void OnOrbitDue(int epoch) => Update(_ =>
+    {
+        if (epoch != _orbitEpoch || !_enabled) return;
+        if (_scrubbing) _stepHeld = true; // no re-arm: the step is taken when the scrub ends
+        else TakeStep();
+    });
+
+    /// <summary>Takes one step and restarts the orbit clock, so steps are never closer than one orbit step. Call under the lock.</summary>
+    private void TakeStep()
+    {
+        _stepHeld = false;
+        _step++;
+        StartOrbit();
     }
 
     private void OnElapsed(int epoch) => Update(logs =>

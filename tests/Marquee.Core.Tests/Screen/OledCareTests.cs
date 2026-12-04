@@ -8,11 +8,11 @@ public class OledCareTests
     private static readonly TimeSpan Tick = TimeSpan.FromTicks(1);
 
     private static (OledCare Care, FakeTimeProvider Clock, List<string> Log, Func<int> Changes) Create(
-        Scene scene = Scene.Paused, bool enabled = true, TimeSpan? idle = null)
+        Scene scene = Scene.Paused, bool enabled = true, TimeSpan? idle = null, TimeSpan? step = null)
     {
         var clock = new FakeTimeProvider();
         var log = new List<string>();
-        var care = new OledCare(clock, log.Add, enabled, idle);
+        var care = new OledCare(clock, log.Add, enabled, idle, step);
         int changes = 0;
         care.Changed += () => changes++;
         care.SetScene(scene);
@@ -20,6 +20,20 @@ public class OledCareTests
     }
 
     private static OledDim Dim(OledCare care) => care.State.Dim;
+
+    private static OledState At(int x, int y, OledDim dim = OledDim.None) => new(dim, x, y);
+
+    /// <summary>A fake clock that counts the timers made on it.</summary>
+    private sealed class CountingClock : FakeTimeProvider
+    {
+        public int Timers { get; private set; }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Timers++;
+            return base.CreateTimer(callback, state, dueTime, period);
+        }
+    }
 
     public static TheoryData<ScreenState, bool, bool, Scene> SceneCases()
     {
@@ -303,7 +317,7 @@ public class OledCareTests
     }
 
     [Fact]
-    public void An_old_count_never_fires_after_a_restart()
+    public void A_restarted_count_does_not_fire_at_the_old_deadline()
     {
         var (care, clock, _, _) = Create();
         clock.Advance(TimeSpan.FromMinutes(2) + TimeSpan.FromSeconds(59));
@@ -371,5 +385,185 @@ public class OledCareTests
         Assert.Equal(
             ["oled: faded (paused)", "oled: woke (key)", "oled: faded (stats)", "oled: woke (mouse)", "oled: care off", "oled: care on"],
             log);
+    }
+
+    [Fact]
+    public void A_burst_of_input_while_nothing_counts_makes_no_timers_and_no_noise()
+    {
+        var clock = new CountingClock();
+        var log = new List<string>();
+        var care = new OledCare(clock, log.Add);
+        int changes = 0;
+        care.Changed += () => changes++;
+        care.SetScene(Scene.Playing);
+        int timers = clock.Timers;
+        for (int i = 0; i < 1000; i++) care.Input(InputKind.Mouse);
+        Assert.Equal(timers, clock.Timers);
+        Assert.Equal(0, changes);
+        Assert.Empty(log);
+        Assert.Equal(At(0, 0), care.State);
+    }
+
+    [Fact]
+    public void Input_while_a_count_runs_restarts_it()
+    {
+        var clock = new CountingClock();
+        var care = new OledCare(clock);
+        care.SetScene(Scene.Paused);
+        int timers = clock.Timers;
+        care.Input(InputKind.Mouse);
+        Assert.Equal(timers + 1, clock.Timers);
+    }
+
+    [Fact]
+    public void A_faded_stats_panel_stays_faded_across_playing_to_none()
+    {
+        var (care, clock, log, _) = Create(Scene.Playing);
+        care.SetStatsOpen(true);
+        clock.Advance(OledCare.StatsIdle);
+        Assert.Equal(OledDim.Stats, Dim(care));
+        care.SetScene(Scene.None);
+        Assert.Equal(OledDim.Stats, Dim(care));
+        Assert.Equal(["oled: faded (stats)"], log);
+    }
+
+    [Fact]
+    public void Care_off_while_the_stats_panel_is_faded_clears_the_dim()
+    {
+        var (care, clock, log, _) = Create(Scene.Playing);
+        care.SetStatsOpen(true);
+        clock.Advance(OledCare.StatsIdle);
+        care.SetEnabled(false);
+        Assert.Equal(OledDim.None, Dim(care));
+        Assert.Equal(["oled: faded (stats)", "oled: care off"], log);
+    }
+
+    [Fact]
+    public void Opening_the_stats_panel_while_the_menu_is_open_starts_no_fade()
+    {
+        var (care, clock, log, _) = Create(Scene.Playing);
+        care.SetMenuOpen(true);
+        care.SetStatsOpen(true);
+        for (int i = 0; i < 5; i++) clock.Advance(OledCare.OrbitStep);
+        Assert.Equal(OledDim.None, Dim(care));
+        Assert.Empty(log);
+    }
+
+    [Fact]
+    public void Care_on_starts_at_home() => Assert.Equal(At(0, 0), Create().Care.State);
+
+    [Fact]
+    public void One_step_per_orbit_step_exactly()
+    {
+        var (care, clock, _, _) = Create(Scene.Playing);
+        clock.Advance(OledCare.OrbitStep - Tick);
+        Assert.Equal(At(0, 0), care.State);
+        clock.Advance(Tick);
+        Assert.Equal(At(0, -1), care.State);
+        clock.Advance(OledCare.OrbitStep);
+        Assert.Equal(At(0, -2), care.State);
+    }
+
+    [Fact]
+    public void A_step_during_a_scrub_waits_and_is_taken_once()
+    {
+        var (care, clock, _, _) = Create(Scene.Playing);
+        care.SetScrubbing(true);
+        clock.Advance(3 * OledCare.OrbitStep);
+        Assert.Equal(At(0, 0), care.State);
+        care.SetScrubbing(false);
+        Assert.Equal(At(0, -1), care.State);
+        clock.Advance(OledCare.OrbitStep - Tick);
+        Assert.Equal(At(0, -1), care.State);
+        clock.Advance(Tick);
+        Assert.Equal(At(0, -2), care.State);
+    }
+
+    [Fact]
+    public void A_scrub_with_no_step_due_takes_none()
+    {
+        var (care, clock, _, _) = Create(Scene.Playing);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        care.SetScrubbing(true);
+        care.SetScrubbing(false);
+        Assert.Equal(At(0, 0), care.State);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(At(0, -1), care.State);
+    }
+
+    [Fact]
+    public void Steps_continue_while_black()
+    {
+        var (care, clock, _, _) = Create(Scene.Paused);
+        clock.Advance(OledCare.OrbitStep);
+        Assert.Equal(At(0, -1, OledDim.None), care.State);
+        clock.Advance(OledCare.IdleToDim - OledCare.OrbitStep);
+        Assert.Equal(At(0, -1, OledDim.Black), care.State);
+        clock.Advance(2 * OledCare.OrbitStep - OledCare.IdleToDim);
+        Assert.Equal(At(0, -2, OledDim.Black), care.State);
+    }
+
+    [Fact]
+    public void Care_off_returns_home_at_once_and_stops()
+    {
+        var (care, clock, _, _) = Create(Scene.Playing);
+        for (int i = 0; i < 3; i++) clock.Advance(OledCare.OrbitStep);
+        Assert.Equal(At(0, -3), care.State);
+        care.SetEnabled(false);
+        Assert.Equal(At(0, 0), care.State);
+        clock.Advance(TimeSpan.FromDays(1));
+        Assert.Equal(At(0, 0), care.State);
+    }
+
+    [Fact]
+    public void Care_on_again_restarts_from_home()
+    {
+        var (care, clock, _, _) = Create(Scene.Playing);
+        clock.Advance(OledCare.OrbitStep);
+        care.SetEnabled(false);
+        care.SetEnabled(true);
+        Assert.Equal(At(0, 0), care.State);
+        clock.Advance(OledCare.OrbitStep);
+        Assert.Equal(At(0, -1), care.State);
+    }
+
+    [Fact]
+    public void A_scrub_held_step_is_dropped_when_care_goes_off()
+    {
+        var (care, clock, _, _) = Create(Scene.Playing);
+        care.SetScrubbing(true);
+        clock.Advance(OledCare.OrbitStep);
+        care.SetEnabled(false);
+        care.SetEnabled(true);
+        care.SetScrubbing(false);
+        Assert.Equal(At(0, 0), care.State);
+    }
+
+    [Fact]
+    public void A_debug_step_overrides_the_orbit_step()
+    {
+        var (care, clock, _, _) = Create(Scene.Playing, step: TimeSpan.FromSeconds(1));
+        clock.Advance(TimeSpan.FromSeconds(1) - Tick);
+        Assert.Equal(At(0, 0), care.State);
+        clock.Advance(Tick);
+        Assert.Equal(At(0, -1), care.State);
+    }
+
+    [Fact]
+    public void No_log_line_per_step()
+    {
+        var (care, clock, log, changes) = Create(Scene.Playing);
+        for (int i = 0; i < 30; i++) clock.Advance(OledCare.OrbitStep);
+        Assert.Empty(log);
+        Assert.Equal(30, changes());
+        Assert.Equal(OledGeometry.PositionAt(30), (care.State.X, care.State.Y));
+    }
+
+    [Fact]
+    public void A_model_built_disabled_never_steps()
+    {
+        var (care, clock, _, _) = Create(Scene.Playing, enabled: false);
+        clock.Advance(TimeSpan.FromDays(1));
+        Assert.Equal(At(0, 0), care.State);
     }
 }
