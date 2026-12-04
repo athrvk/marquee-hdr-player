@@ -1,11 +1,14 @@
 # Marquee M10: the update check (GitHub builds)
 
-Date: 2026-12-04. **Status: drafted for owner review.** The owner's distribution decisions and the orchestrator's notes are
-binding. The calls made here are listed under [Rulings](#rulings-for-the-owner-to-review) until the owner confirms them.
+Date: 2026-12-04. **Status: drafted for owner review. The builder check is resolved** (see
+[Builder check: resolved](#builder-check-2026-12-04-resolved)). The owner's distribution decisions and the orchestrator's notes are
+binding. The orchestrator's rulings on the builder check (O1 to O10) stand until the owner overrides them. The designer's own calls
+(R1 to R15) are listed under [Rulings](#rulings-for-the-owner-to-review) until the owner confirms them.
+
 This design extends [m5-launch-identity.md](m5-launch-identity.md) (registration, the first-run card, single instance, the release
-pipeline) and [m4-ui-states.md](m4-ui-states.md) (cards, notices). It uses the `settings.json` introduced by
-`m9-sync-chapters.md` (branch `m9-sync-chapters`, not merged yet). Where they differ, the binding
-[playback-design.md](playback-design.md) wins unless this document records an owner ruling.
+pipeline) and [m4-ui-states.md](m4-ui-states.md) (cards, notices). It also uses the `settings.json` that `m9-sync-chapters.md`
+introduces. **M10 is built after M9 merges to `main`, and this branch is rebased on `main` then (O4).** Where they differ, the
+binding [playback-design.md](playback-design.md) wins unless this document records an owner ruling.
 
 Claims checked in the code or the scripts carry a `file:line` reference. Claims marked *(inferred)* are not checked yet: each one is a
 build task's first check or an owner check.
@@ -22,6 +25,7 @@ Success:
   Finished card, never over a playing film.
 - On the installed copy, one click downloads the installer, checks it against `SHA256SUMS`, closes Marquee, installs silently
   without admin rights, and reopens on 0.10.1. Stremio's next "Play" still opens Marquee.
+- A Stremio "Play" is never lost to an update.
 - Anyone can turn the check off, and nothing goes out until they have been told about it.
 
 ## The owner's decisions (binding)
@@ -46,7 +50,7 @@ Success:
    - No timing-sensitive tests.
    - Address SmartScreen for an unsigned download.
    - Ignore pre-releases and drafts.
-   - Compare SemVer against the informational version.
+   - Compare versions. O9 settles how: the tag's numeric X.Y.Z against the assembly's X.Y.Z.
 
 ## Goals
 
@@ -54,12 +58,12 @@ Success:
 |---|---|
 | Build kinds | A Core classifier: **packaged** / **debug** (never check), **installed** (check, offer an in-place update), **portable** (check, link to the release page) |
 | The check | One unauthenticated `GET https://api.github.com/repos/athrvk/marquee-hdr-player/releases/latest`, at most once per 24 h, off the UI thread, with a 15 s timeout |
-| Consent | On by default, but **no request until the user has been told** (first-run card row or a one-time notice). A switch on the first-run card turns it off |
+| Consent | On by default, but **no request until the user has been told**, on the first-run card or by a one-time notice at a calm moment. A switch on the first-run card turns it off |
 | Surfaces | A quiet line on the ready screen and the Finished card, a context-menu item, and an update card. Nothing over playback |
-| Installed flow | Download the setup EXE (only after consent), verify SHA-256, close Marquee normally, run the installer silently, reopen |
+| Installed flow | Download the setup EXE (only after consent), verify SHA-256, close Marquee normally, run the installer silently, reopen. A Stremio "Play" before the installer starts cancels the update; one after it reaches the reopened Marquee |
 | Zip flow | Open the release page in the browser. Never download, never replace files |
-| Afterwards | The next launch knows whether the update landed, says "Updated to Marquee 0.10.1", and cleans up |
-| Agents | A Debug-only fake-feed seam and dev-script steps. The real API and real installers are never touched by tests or agents |
+| Afterwards | Once the installer has finished, Marquee decides whether the update landed, says "Updated to Marquee 0.10.1", and cleans up |
+| Agents | A Debug-only fake-feed seam with its own state files, and dev-script steps. The real API and real installers are never touched by tests or agents |
 
 ## Non-goals
 
@@ -73,48 +77,66 @@ Success:
 ## Anti-goals
 
 - **Telemetry.** The request carries no version, no install id, no cookie, no query string. Nothing is ever sent to the owner.
-- **Interrupting a film.** No prompt, card or download while an item plays. The first sign of an update during playback is the
-  context-menu item, which the user has to open.
+- **Interrupting a film.** No prompt, card, notice or download while an item plays. The first sign of an update during playback is
+  the context-menu item, which the user has to open.
+- **Losing a film to an update.** A Stremio "Play" that arrives at any point of the update is played: by this Marquee before the
+  installer starts, by the reopened one after (O1).
 - **Competing with the stream.** A download of a self-contained installer (a hundred MB or more, *(inferred)*) never runs while a
   stream plays. A hand-off that arrives during a download cancels the download.
-- **Freezing.** Every network and disk step runs on a worker, under a `TimeProvider` timeout. The UI only gets results.
+- **Freezing.** Every network, hashing and disk step runs on a worker, under a `TimeProvider` timeout where it waits on the
+  network. The UI only gets results.
 - **Breaking the Stremio hand-off.** An update never re-points the `.m3u` registration to a different copy (see
   [Registration](#registration-and-the-stremio-hand-off)).
-- **An agent running an installer or `--register` on the owner's machine** (AGENTS.md). The dev seam stops at a logged "would launch".
+- **A Debug run changing what the installed copy reads.** Every file M10 reads or writes has a dev variant (O2).
+- **An agent running an installer or `--register` on the owner's machine** (AGENTS.md). The dev seam stops at a logged "would start".
 - Timing-sensitive tests (AGENTS.md hard rule).
 
 ## Where things stand (recon)
 
 - **Version:** `Program.AssemblyVersion()` (`src/Marquee.App/Program.cs:253`) reads `GetName().Version` as `Major.Minor.Build`.
-  The workflow passes `-p:Version=X.Y.Z` (`.github/workflows/release.yml`, Publish step). The SDK then sets the informational
-  version to `X.Y.Z+<commit sha>` *(inferred: the default `IncludeSourceRevisionInInformationalVersion`; the builder confirms)*.
-  The comparison must drop the `+…` build metadata.
+  The workflow sets `-p:AssemblyVersion="X.Y.Z.0"` from the tag and checks the file version (`.github/workflows/release.yml:63`).
+  So the assembly version is exactly the tag's X.Y.Z, with no build suffix to strip (O9).
 - **Tags:** the workflow only accepts `vX.Y.Z` (`release.yml:55`). Releases are created as drafts, and the owner publishes them
   (`release.yml:125`, `CONTRIBUTING.md` "Releasing").
-- **Assets:** `Marquee-X.Y.Z-win-x64.zip`, `Marquee-X.Y.Z-setup.exe` and `SHA256SUMS`. Each line of `SHA256SUMS` is
-  `<lowercase hex>  <name>`, with LF line ends (`release.yml:115-118`).
+- **Assets:** `Marquee-X.Y.Z-win-x64.zip`, `Marquee-X.Y.Z-setup.exe` (`OutputBaseFilename`, `Marquee.iss`) and `SHA256SUMS`.
+  Each line of `SHA256SUMS` is `<lowercase hex>  <name>`, with LF line ends (`release.yml:115-118`).
 - **Installer** (`installer/Marquee.iss`):
-  - `AppId={3949B6B7-5552-46D7-8B2F-9699951EF32D}` (`:11`) and `PrivilegesRequired=lowest` (`:21`), so the uninstall entry is
-    per-user, under `HKCU`.
+  - `AppId={{3949B6B7-…}` (`:11`) escapes to `{3949B6B7-5552-46D7-8B2F-9699951EF32D}`. With `PrivilegesRequired=lowest` (`:21`)
+    and no `PrivilegesRequiredOverridesAllowed`, even an elevated run installs in non-admin mode. So the uninstall entry is
+    always `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{3949B6B7-5552-46D7-8B2F-9699951EF32D}_is1`, and its
+    `InstallLocation` is `{app}\`, with a trailing backslash.
   - `DefaultDirName={localappdata}\Programs\Marquee` (`:22`).
   - `CloseApplications=yes` and `RestartApplications=no` (`:19-20`). In silent mode Setup "will always close and restart such
     applications, unless told not to via the command line" (Inno Setup help, `CloseApplications`). Restart is off here.
+  - Restart Manager closes an app through its top-level windows. A process with no window left can only be force-closed
+    *(inferred, builder check §5)*.
+  - Under `/SUPPRESSMSGBOXES`, a file that is still in use at copy time takes the default for Abort/Retry/Ignore, which is
+    Abort. Setup then rolls back, and no `[Run]` entry runs (builder check §5).
   - `[Run]` has one entry, `Marquee.exe --register` (`:41`). There is no launch entry, on purpose: the old "Launch Marquee"
     checkbox drew out of line at 150 % scaling, and the owner ruled it out. `[UninstallRun]` `--unregister` (`:46`) runs only on
-    uninstall, never on an upgrade.
+    uninstall, never on an upgrade. There is no `SetupMutex`, and no mutex anywhere in the code (`:18`); `MarqueeSetup` is free.
 - **Registration:** `--register` takes over Marquee's entries for this exe whatever they point to. `EnsureOnLaunch`
   (`src/Marquee.Core/Launch/Registration.cs:71`), which runs on every Release launch (`Program.cs:94`), writes only when the
   entries are missing or dead, or are ours with a changed row. It never takes over another valid copy.
+  `IRegistryWriter.GetString` (`src/Marquee.Core/Launch/IRegistryWriter.cs:10`) already reads any HKCU subkey.
+- **Closing and single instance:**
+  - `OnClosed` calls `SingleInstance.BeginClosing()` first (`MainWindow.xaml.cs:3350`).
+  - From then on, a redirected source is kept, the newest winning (`KeepLocked`, `SingleInstance.cs:106`).
+  - The last teardown step, `FinishClosing` (`MainWindow.xaml.cs:3421`), releases the instance key and starts a new Marquee with
+    the kept source (`Relaunch`, `SingleInstance.cs:125`).
 - **First-run card:** `FirstRun.ShouldShow` (`src/Marquee.Core/AppData/FirstRunStore.cs:69`) is false once Marquee is the `.m3u`
-  default. **An existing user who already set the default never sees the card again**, so a new row on the card alone would not
-  tell them about the check.
-- **One-time hints:** `FirstRunState.DolbyHintShown` plus `MainWindow.ShowDolbyHintOnce` is the pattern for "shown once per
-  install, saved when shown".
-- **Paths:** `AppPaths` (`src/Marquee.Core/AppData/AppPaths.cs`) puts every file under `%LOCALAPPDATA%\Marquee`. The MSIX spike
-  found that a packaged copy on a PC that had the unpackaged one **shares that same folder** (`docs/research/msix-spike.md`), so a
-  packaged build must ignore the update files rather than rely on a private folder.
-- **M9's `settings.json`:** `SettingsStore` is planned to have `FirstRunStore`'s shape: thread-safe, never throws, an unreadable
-  file reads as defaults and is never overwritten, and a change is written when it settles. M9 stores `{ "audioOffsetMs": … }`.
+  default. A first launch that opens a local file doesn't show the card either. So a row on the card alone doesn't reach everyone.
+- **One-time hints:** `ShowDolbyHintOnce` (`MainWindow.xaml.cs:2685`) fires when playback starts (`:3303`). M10's notice must
+  **not** copy that trigger (O3).
+- **Paths:** `AppPaths` (`src/Marquee.Core/AppData/AppPaths.cs:7-11`) has one root, `%LOCALAPPDATA%\Marquee`, and no dev
+  variant. Only the logs are split, by the `marquee-dev` file prefix (`LogRotation.cs:11`). The MSIX spike found that a packaged
+  copy on a PC that had the unpackaged one **shares that folder** (`docs/research/msix-spike.md`).
+- **M9's `settings.json`:** `SettingsStore` has `FirstRunStore`'s shape: thread-safe, never throws, an unreadable file reads as
+  defaults and is never overwritten, and a change is written when it settles. M9 stores `{ "audioOffsetMs": … }`.
+- **Threads:** `Program.cs:113` installs a `DispatcherQueueSynchronizationContext`. Core awaits use `ConfigureAwait(false)` and
+  the window starts the work with `Task.Run`, as `TitleChain` does (`TitleChain.cs:49`, `MainWindow.xaml.cs:2330`).
+- **Context menu:** `ContextMenuModel.Build` takes `(hasItem, playing, panelRows, statsShown, fullscreen)`, and `MenuAction` has
+  no `Update` value (`ContextMenuModel.cs:6,25`).
 - **winget:** the research recommends the Inno installer as the winget artifact (`docs/research/distribution.md`, "winget takes a
   GitHub Release URL"). winget runs the same EXE with its own silent switches.
 
@@ -123,7 +145,7 @@ Success:
 | | Approach | Trade-off | Verdict |
 |---|---|---|---|
 | 1 | **Notify only, for every kind.** Check, then link to the release page | Least code, and no download or exec path to get wrong. But an installed user has to download by hand, click through SmartScreen and run the wizard on every release, which is most of the friction this milestone exists to remove | Rejected for the installed copy. It is exactly the zip flow |
-| 2 | **Check in-app, hand a verified installer to Inno for the installed copy, link for the zip** | Reuses the installer the release already builds and winget already uses. One small `.iss` change (relaunch, update mode). Integrity by `SHA256SUMS`. The update is a full installer each time, with no deltas | **Chosen** |
+| 2 | **Check in-app, hand a verified installer to Inno for the installed copy, link for the zip** | Reuses the installer the release already builds and winget already uses. A few `.iss` changes (update mode, the wait, the relaunch, `SetupMutex`). Integrity by `SHA256SUMS`. The update is a full installer each time, with no deltas | **Chosen** |
 | 3 | **Move to Velopack** (deltas, a real updater) | Proper auto-update with deltas from GitHub Releases. But every installed user has to migrate to Velopack's layout, the install path changes (the `.m3u` ProgID points at the old exe), registration moves into hooks with a 30 s limit, and the `packId` trap could put the install folder on top of Marquee's data folder (`distribution.md`). That cost buys little with the Store (M11) coming for people who want hands-off updates | Rejected now. Recorded as an open item if deltas are ever wanted |
 | 4 | **Ask winget** (`winget upgrade` from the app) | No download code. But winget isn't on every PC, its manifests lag behind a release by moderation (days), and it only covers winget installs | Rejected |
 
@@ -136,7 +158,7 @@ flowchart TD
   P -- no --> D{Debug build?}
   D -- yes --> DEV{MARQUEE_DEV_UPDATE_FEED set?}
   DEV -- no --> OFFD[debug: no check]
-  DEV -- yes --> FAKE[dev: the fake feed, never launches anything]
+  DEV -- yes --> FAKE[dev: the fake feed and dev-only files, never starts anything]
   D -- no --> CM{check mode, --register,<br/>--unregister or a redirect?}
   CM -- yes --> OFFC[no check in this process]
   CM -- no --> K{HKCU Inno uninstall key<br/>InstallLocation = this exe's folder?}
@@ -148,8 +170,8 @@ flowchart TD
 |---|---|---|---|
 | Packaged (Store, M11) | `PackageIdentity.HasIdentity()` | Never | None. The Store updates it |
 | Debug | The `DEBUG` constant, as `Program`'s `InstanceKey` and `AutoRegister` already do | Never, except the dev seam | Fake feed only |
-| Installed (installer or winget) | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{3949B6B7-5552-46D7-8B2F-9699951EF32D}_is1`, whose `InstallLocation` equals the folder of `Environment.ProcessPath` (full paths, case-insensitive, trailing separator ignored) | Yes | Update and restart |
-| Portable (zip) | Anything else: no key, or a key that points at another folder | Yes | Open the release page |
+| Installed (installer or winget) | The HKCU uninstall key above, read through the existing `IRegistryWriter.GetString`, whose `InstallLocation` equals the folder of `Environment.ProcessPath` (full paths, case-insensitive, trailing separator ignored) | Yes | Update and restart |
+| Portable (zip) | Anything else: no key, an empty `InstallLocation`, or a key that points at another folder | Yes | Open the release page |
 
 - **Why the uninstall key, not a marker file.**
   - It needs no installer change, so every copy installed since 0.5.0 is recognised the day it runs an M10 build.
@@ -157,8 +179,8 @@ flowchart TD
   - A stale key (folder deleted by hand) can't match a running exe either.
   - A marker file would need an `.iss` change, would be missing on older installs, and a zip extracted over the install folder would
     keep it. That case is harmless with the key too: the folder *is* the install.
-- **Only `HKCU` counts.** With `PrivilegesRequired=lowest` Inno installs per user. A key under `HKLM` (an elevated run) means an
-  admin-mode install that a silent per-user update can't write to, so that copy is treated as portable.
+- **Only HKCU is read.** Without `PrivilegesRequiredOverridesAllowed` an HKLM entry never occurs (recon). No new registry seam is
+  needed.
 - **winget installs can't be told apart, so they check.**
   - winget runs the same Inno EXE with silent switches and writes no marker of its own. Its tracking store is internal to App
     Installer, not an interface.
@@ -167,8 +189,8 @@ flowchart TD
   - The in-app update writes the same Inno uninstall entry, with the new `DisplayVersion`, that winget reads to decide what is
     installed. So `winget upgrade` afterwards simply finds Marquee up to date *(inferred: winget matches Inno installs through
     that entry; owner check 7)*.
-- The classifier is pure Core (`BuildKind.Classify(packaged, debug, exePath, IRegistryReader)`), with a read-only registry seam beside
-  `IRegistryWriter`, so it is unit-tested with a fake.
+- The classifier is pure Core: `BuildKind.Classify(packaged, debug, exePath, IRegistryWriter)`, unit-tested with the existing fake
+  registry.
 
 ## The check
 
@@ -176,10 +198,10 @@ flowchart TD
 sequenceDiagram
   participant UI as UI thread
   participant W as Worker (UpdateChecker)
-  participant St as update.json / settings.json
+  participant St as update.json and settings.json
   participant GH as api.github.com
-  UI->>W: calm moment reached (ready screen, an item playing, Finished)
-  W->>St: enabled? disclosed before this session? due (24 h)?
+  UI->>W: Task.Run at a calm moment (ready screen, an item playing, Finished)
+  W->>St: enabled? disclosed in an earlier session? due (24 h)?
   alt not allowed or not due
     W-->>UI: nothing (log line)
   else due
@@ -187,7 +209,7 @@ sequenceDiagram
     W->>GH: GET /repos/athrvk/marquee-hdr-player/releases/latest (15 s)
     alt 200, valid, newer, not skipped
       GH-->>W: tag, html_url, assets
-      W-->>UI: Offer(version, kind, assets)
+      W-->>UI: Offer(version, kind, assets) through the dispatcher
     else 404, older, equal, skipped, invalid, 403/429, timeout, offline
       W-->>UI: nothing (one log line)
     end
@@ -198,21 +220,23 @@ sequenceDiagram
   recent non-prerelease, non-draft release" (REST docs, "Get the latest release"). Drafts and pre-releases are still rejected
   again from the response's `draft` and `prerelease` fields, so the rule never depends on one endpoint's behaviour.
 - **Headers.** `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, and `User-Agent: Marquee`. GitHub rejects
-  requests without a User-Agent. **It carries no version** (ruling R7). No `Authorization`, no cookies, no query string.
+  requests without a User-Agent. **It carries no version** (R7). No `Authorization`, no cookies, no query string.
 - **Validation** (all must hold, else "no update"):
   - `tag_name` matches `^v(\d+)\.(\d+)\.(\d+)$`, which is the workflow's own rule;
   - `draft` and `prerelease` are false;
   - `html_url` is `https://github.com/athrvk/marquee-hdr-player/releases/tag/<tag>`;
   - for the installed kind, the assets `Marquee-X.Y.Z-setup.exe` and `SHA256SUMS` exist, and each `browser_download_url` is
     `https://github.com/athrvk/marquee-hdr-player/releases/download/<tag>/<name>`.
-- **Versions.**
-  - `SemVersion` parses `X.Y.Z[-pre][+build]` and compares by SemVer 2.0 precedence. Build metadata is ignored, and a version with
-    a pre-release part sorts before the same version without one.
-  - The running version is the entry assembly's `AssemblyInformationalVersion`, with `+…` dropped. It falls back to
-    `Program.AssemblyVersion()` when the attribute is missing.
+
+  The repository name is hard-coded. A rename or transfer would quietly stop every update (open item).
+- **Versions (O9).**
+  - `ReleaseVersion` is the tag's numeric `(X, Y, Z)`, compared component by component as integers.
+  - The running version is the assembly's `(Major, Minor, Build)`, which is what `Program.AssemblyVersion()` already reads. The
+    workflow sets it from the tag (recon), so it is directly comparable. The informational version, with its suffix, is not used.
+  - Pre-releases never reach the comparison: the tag rule and the `prerelease` field reject them first.
   - Offer only when `latest > current` **and** `latest != skippedVersion`. A version newer than the skipped one is offered again.
-  - A local Release build without `-p:Version` reads `1.0.0` *(inferred)*, which is above every real tag, so it never offers
-    anything. That is harmless.
+  - A local Release build without `-p:AssemblyVersion` reads the SDK default `1.0.0` *(inferred)*, which is above every real tag,
+    so it never offers anything. That is harmless.
 - **Cadence: at most once a day.**
   - The check is due when there is no `lastCheckUtc`, when `now − lastCheckUtc ≥ 24 h`, or when `lastCheckUtc` is in the future
     (the clock moved back).
@@ -220,44 +244,63 @@ sequenceDiagram
     than one request a day. GitHub's unauthenticated limit is 60 an hour per IP, so even shared IPs are far below it.
   - The check runs on `TimeProvider`.
 - **When in a session.** Whether a check is due is evaluated at calm moments: the ready screen shows, an item reaches Playing for the
-  first time, or the Finished card shows. At most one check runs at a time per process. A Marquee left open for days checks again
-  at the next calm moment after 24 h. Check modes, `--register` / `--unregister`, and launches that redirect never check.
-- **Off the UI thread.** The check runs on a worker with its own `HttpClient`, which is never the stream's resilient HTTP source. It
-  is never on the pump thread. The timeout is a `CancellationTokenSource(TimeSpan.FromSeconds(15), timeProvider)`, so tests
-  drive it with `FakeTimeProvider`. Any failure (offline, DNS, TLS, 403 rate limit, 5xx, bad JSON) gives one log line and no UI.
+  first time, or the Finished card shows. A background GET shows nothing, so the Playing moment is allowed for the check (unlike
+  the disclosure). At most one check runs at a time per process. A Marquee left open for days checks again at the next calm moment
+  after 24 h. Check modes, `--register` / `--unregister`, and launches that redirect or hand off never check.
+- **Off the UI thread (O8).**
+  - The window starts every update task with `Task.Run`, and every await in `Marquee.Core.Update` uses `ConfigureAwait(false)`,
+    as `TitleChain` does. So the JSON parse, the SHA-256 hashing and file I/O never run on the UI thread, whatever the
+    synchronisation context.
+  - The check uses its own `HttpClient`, which is never the stream's resilient HTTP source, and never runs on the pump thread.
+  - `HttpClient.Timeout` is `Timeout.InfiniteTimeSpan`. The only timeout is a `CancellationTokenSource` built on the injected
+    `TimeProvider` (15 s), and requests use `HttpCompletionOption.ResponseHeadersRead` (O7).
+  - Any failure (offline, DNS, TLS, 403 rate limit, 5xx, bad JSON) gives one log line and no UI.
 - **No ETag.** A conditional request would save almost nothing at once a day, and it would need the last response cached.
 
 ### Storage
 
-| What | Where | Why |
-|---|---|---|
-| The on/off switch `updateCheck` (absent = on) | `settings.json`, through M9's `SettingsStore` | It is a user preference, like the audio offset. One writer for preferences |
-| `UpdateNoticeShown` (the disclosure was shown) | `first-run.json` (`FirstRunState`), beside `DolbyHintShown` | It is a "shown once per install" flag, the same pattern |
-| `lastCheckUtc`, `skippedVersion`, the pending-install record (`pendingVersion`, `fromVersion`, `startedUtc`), `failedInstalls` (version → count) | `update.json`, a new `AppPaths.UpdateState`, through `UpdateStore` (the `FirstRunStore` shape: never throws, atomic replace via `.tmp`) | State written daily, from a worker. Keeping it out of `settings.json` means it never races M9's debounced offset write |
-| Downloads | `%LOCALAPPDATA%\Marquee\updates\` (`AppPaths.Updates`) | Everything under one root (M5). Cleaned up after an update lands |
+Every file has a **dev variant** (O2). A Debug build never reads or writes a file, or a key in one, that the installed Release copy
+reads. The variants follow the logs' `marquee-dev` pattern through `AppPaths`: `AppPaths.ForCurrentUser(dev)` gives the dev names
+below.
 
-- **Debug builds use `update-dev.json` and `updates-dev\`** (ruling R9). A dev run's pending record must never make the installed
-  Release copy think its own update failed.
-- **An unreadable `settings.json` reads `updateCheck` as off** for that session (it fails closed for privacy) and is never
-  overwritten, as M9 specifies for the file.
-- **Packaged builds never read or write `update.json`**, because the folder may be shared with an unpackaged copy (MSIX spike).
-- **If M10 is built before M9 lands**, M10 adds `SettingsStore` and `AppPaths.Settings` exactly as M9's spec gives them (key
-  `updateCheck` only), and M9 then adds `audioOffsetMs` to the same store.
+| What | Release | Debug | Why |
+|---|---|---|---|
+| The on/off switch `updateCheck` (absent = on) | `settings.json`, through M9's `SettingsStore` | `settings-dev.json` | A user preference, beside M9's audio offset. One writer for preferences |
+| `updateNoticeShown` (the disclosure was shown), `lastCheckUtc`, `skippedVersion`, `readyInstaller` (`version`, `file`, `sha256`), the pending-install record (`version`, `fromVersion`, `marqueePid`, `marqueeStart`, `setupPid`, `setupStart`), `failedInstalls` (version → count) | `update.json`, through `UpdateStore` | `update-dev.json` | State written from a worker and from the UI. Kept out of `settings.json` so it never races M9's debounced write |
+| Sources handed to the reopened Marquee during an install | `update-handoff.json` | `update-handoff-dev.json` | See [the install window](#a-stremio-play-during-an-update) |
+| Downloads and Inno's log | `updates\` | `updates-dev\` | Everything under one root (M5) |
+
+- **M9's `settings.json` has no dev variant today, so M10 adds it** (`AppPaths.Settings` returns `settings-dev.json` for a dev
+  build). This also keeps a Debug build's M9 audio offset apart from the installed copy's. That is the same split the logs already
+  have.
+- **The disclosure flag lives in `update.json`, not `first-run.json`**, so it has a dev variant without moving the first-run card's
+  own state (`DismissedForVersion`, `AutoHdr`, `DolbyHintShown`), which stays exactly as it is.
+- **`UpdateStore` takes a lock (O8).** It has two writers: the UI thread (Skip, the disclosure flag) and workers (`lastCheckUtc`,
+  the pending record, cleanup). Each change is load, modify and an atomic replace through `.tmp`, under one lock. It never throws;
+  a missing or corrupt file reads as defaults.
+- **An unreadable `settings.json` reads `updateCheck` as off** for that session (it fails closed for privacy), as M9 never
+  overwrites an unread file. The card's switch then shows off, and toggling it saves nothing and logs
+  `update: settings unreadable, switch not saved`.
+- **Packaged builds never read or write any of these files**, because the folder may be shared with an unpackaged copy (MSIX spike).
 
 ## Consent and disclosure
 
-**Recommendation: on by default, disclosed first** (ruling R1, the main question for the owner).
+**Recommendation: on by default, disclosed first** (R1, the main question for the owner).
 
 - **Why on by default.** Marquee is unsigned, with no other way to learn about a release, and it ships FFmpeg, which parses
   untrusted streams. Staying current matters. The request is one anonymous GET to GitHub, which already hosts the download. Peer
   players (VLC, OBS, mpv.net) check by default *(inferred)*.
-- **Why disclosed first.** Without it, existing users (whose first-run card no longer shows) would start sending a request they
-  were never told about. So the rule is:
-  - **No request is ever sent until `UpdateNoticeShown` is true, and never in the session that set it.** The user always gets
-    one launch to turn it off before the first request.
-  - New users see it on the first-run card. Showing the card sets the flag.
-  - Existing users see a one-time notice at a calm moment: when the ready screen first shows, or when an item first reaches Playing
-    (as the Dolby hint does). Showing the notice sets the flag. If another notice is on screen, it waits for a later moment.
+- **Disclose first, never over playback (O3, O10).**
+  - **No request is ever sent until `updateNoticeShown` is true, and never in the session that set it.** The user always gets one
+    launch to turn it off before the first request.
+  - Whenever the flag is unset, the first of these to show discloses it, whoever the user is (a new user, an existing one, or one
+    whose first launch opened a local file):
+    - the first-run card, which carries the switch row;
+    - otherwise a one-time notice on the **ready screen**, the **paused card** or the **Finished card**, the first time one of
+      them shows.
+  - Never while an item plays. A Stremio-only user is told the first time they pause or finish something.
+  - If another notice is on screen at that moment, the disclosure waits for the next such moment.
+  - Showing it sets the flag (`update.json`, or `update-dev.json` in Debug).
 
 ### The first-run card: one more switch row
 
@@ -277,13 +320,14 @@ sequenceDiagram
 - The row is hidden on packaged builds (M11 builds the Store's own card) and on Debug builds without the dev feed.
 - The ready screen's existing "Setup" link reopens the card, so it is also how the switch is turned off later.
 
-### The one-time notice (existing users)
+### The one-time notice
 
 ```
  Marquee checks GitHub once a day for a new version · Setup turns it off
 ```
 
-The notice line uses its usual place and timing. It is never shown in check modes.
+The notice line uses its usual place and timing, over the ready screen, the paused card or the Finished card only. It is never
+shown in check modes. It is part of owner check 9 (over Dolby Vision).
 
 ### README
 
@@ -292,8 +336,9 @@ The notice line uses its usual place and timing. It is never shown in check mode
     release. GitHub sees your IP address and the request time, as it does for any download from the releases page. The request
     carries no version, no identifier, no cookie and nothing about what you watch. Nothing is sent to Marquee's authors, and there
     is no telemetry.
-  - **What isn't sent:** anything, unless you choose to update. Then the installer and `SHA256SUMS` are downloaded from the same
-    release.
+  - **When it starts:** only after Marquee has told you, and from the next launch.
+  - **What isn't sent:** anything else, unless you choose to update. Then the installer and `SHA256SUMS` are downloaded from the
+    same release.
   - **How to turn it off:** the "Check GitHub for a new version" switch on the setup card (the ready screen's Setup link), or
     `"updateCheck": false` in `%LOCALAPPDATA%\Marquee\settings.json`.
   - Store copies never check, because the Store updates them.
@@ -309,9 +354,10 @@ Nothing is shown while an item plays. An offer found during playback waits in me
 | Finished card | At the end of an item, with an offer pending | One quiet line under the buttons |
 | Context menu | Any time an offer is pending (not skipped), including during playback: the user opens the menu | The last item, after a separator |
 | Update card | Opened from any of the three above | The details and the choice |
-| Notice | The first launch after an update | "Updated to Marquee 0.10.1" |
+| Notice | Once the install has finished, on the reopened Marquee | "Updated to Marquee 0.10.1" |
 
-The Paused card never shows an offer: a paused film is still mid-film.
+The Paused card never shows an offer: a paused film is still mid-film. (It may show the one-time disclosure notice, which asks
+nothing.)
 
 ### Ready screen
 
@@ -325,6 +371,7 @@ The Paused card never shows an offer: a paused film is still mid-film.
 ```
 
 - The line is 14 px and dimmer than the links. "Update…" is a link in the ready screen's `HoverStyle` and opens the update card.
+- With an installer already verified (O1), it reads "Marquee 0.10.1 is downloaded · Install…".
 - It follows the stats panel's keep-left rule (M7), as the ready screen's line does.
 
 ### Finished card
@@ -357,7 +404,7 @@ other text.
 
 - The item is present only when an offer is pending and not skipped. "Not now" doesn't remove it: the menu is opened by the user,
   never pushed.
-- `ContextMenuModel.Build` gets an optional `updateVersion` and `MenuAction.Update`.
+- `ContextMenuModel.Build` gains an optional `updateVersion` parameter, and `MenuAction` gains `Update`.
 - Opening the update card from the menu during playback **pauses** playback through the play intent, as any card does. The user
   chose this moment.
 
@@ -386,6 +433,15 @@ Then, while downloading, and on failure:
  [ Try again ]   Open the release page ↗   Not now
 ```
 
+With an installer already downloaded and verified (O1):
+
+```
+ UPDATE READY
+ Marquee 0.10.1 is downloaded and checked. You have 0.10.0.
+ Marquee closes, updates and opens again. Where you are in the video is saved.
+ [ Install and restart ]   What's new ↗   Skip this version   Not now
+```
+
 ### The update card, zip copy
 
 ```
@@ -399,8 +455,8 @@ Then, while downloading, and on failure:
 - **The card:** the first-run card's panel and type (dim, near-black panel, 12 px corner, hairline). The buttons are Borders in
   `HoverStyle`, never XAML Buttons, so Space still reaches the window.
 - **What's new / Open the release page:** these open `html_url` in the default browser. Release notes aren't rendered in the app
-  (ruling R8).
-- **Skip this version:** saves `skippedVersion` and removes every surface for that version.
+  (R8).
+- **Skip this version:** saves `skippedVersion` and removes every surface for that version. A verified installer for it is swept.
 - **Not now:** closes the card and hides the ready-screen and Finished lines for this session. The menu item stays. The next
   launch offers again.
 - **The size** is the asset's `size` from the API.
@@ -411,7 +467,8 @@ Then, while downloading, and on failure:
  Updated to Marquee 0.10.1
 ```
 
-The notice shows on the ready screen of the relaunch, or on the first item if Stremio's hand-off got there first.
+The notice shows on the reopened Marquee once the installer has finished (see [the verdict](#afterwards-the-verdict)), over the
+ready screen or, if a Stremio "Play" was handed over during the install, at that item's first calm moment.
 
 ## The installed flow
 
@@ -423,26 +480,26 @@ sequenceDiagram
   participant GH as github.com (release assets)
   participant P as Program.Main (after the window)
   participant I as Inno setup (silent)
+  participant N as Marquee --after-update
   U->>M: Update and restart (card)
-  M->>W: download (cancellable)
-  W->>GH: GET SHA256SUMS (≤ 64 KB)
-  W->>GH: GET Marquee-X.Y.Z-setup.exe → updates\…setup.exe.part
+  M->>W: Task.Run download (cancellable)
+  W->>GH: GET SHA256SUMS (64 KB at most)
+  W->>GH: GET Marquee-X.Y.Z-setup.exe into updates (as .part)
   W->>W: SHA-256 while streaming, size = API size, hash = SHA256SUMS line (and the asset digest, when given)
-  alt verified
-    W->>W: rename .part to setup.exe, write the pending record to update.json
-    W-->>M: ready
-    M->>M: close the window the normal way (resume saved, HDR restored, player disposed)
-    M->>P: Application.Start returns
-    P->>I: CreateProcess setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /LOG="…" /MARQUEEUPDATE=1
-    P->>P: log "update: installer started", exit
-    I->>I: replace files in {localappdata}\Programs\Marquee
-    I->>I: [Run] --register skipped in update mode
-    I->>M: [Run] Marquee.exe (update mode only, nowait)
-    M->>M: version = pending → "Updated to Marquee X.Y.Z", delete the installer, clear pending
-  else failed or cancelled
-    W->>W: delete .part
-    W-->>M: the card's failure line
-  end
+  W->>W: rename .part to setup.exe, save readyInstaller to update.json
+  W-->>M: verified
+  M->>M: set the in-process install flag, close the window normally (resume saved, HDR restored)
+  M->>P: Application.Start returns
+  P->>P: commit under the single-instance lock (a kept source cancels, see below)
+  P->>P: write the pending record (marqueePid)
+  P->>I: CreateProcess setup.exe /VERYSILENT ... /MARQUEEUPDATE=1 /MARQUEEPID=pid
+  P->>P: add setupPid to the record, exit (sources from here go to update-handoff.json)
+  I->>I: SetupMutex MarqueeSetup, InitializeSetup waits for marqueePid to exit
+  I->>I: replace files, skip --register in update mode
+  I->>N: [Run] Marquee.exe --after-update (nowait)
+  N->>N: take the instance key, play a handed-off source if any
+  N->>N: wait on the setup process's exit (event wait on its handle)
+  N->>N: mutex gone, so the verdict: Updated to X.Y.Z, sweep updates
 ```
 
 ### Download and verify
@@ -453,19 +510,26 @@ sequenceDiagram
 - **Order:**
   1. `SHA256SUMS` first, capped at 64 KB, parsed into `name → hash`. Lines are `^[0-9a-fA-F]{64} [ *]?(.+)$`, with LF or CRLF
      line ends. A duplicate name or a missing entry for the setup EXE is a failure.
-  2. The setup EXE, streamed into `updates\Marquee-X.Y.Z-setup.exe.part`, hashed as it is written.
+  2. The setup EXE, streamed into `updates\Marquee-X.Y.Z-setup.exe.part`, hashed as it is written, on the worker.
 - **Checks:**
   - the byte count equals the API's `size`;
   - the SHA-256 equals the `SHA256SUMS` line;
   - when the API gives the asset's `digest` (`sha256:<hex>`, GitHub's newer field), it must match too.
-  Only then is the file renamed to its final name. A mismatch deletes the file and shows the checksum failure line.
+
+  Only then is the file renamed to its final name and recorded as `readyInstaller` (version, file, hash). A mismatch deletes the
+  file and shows the checksum failure line.
+- **A kept installer is hashed again** just before it is started (on the worker). A mismatch deletes it, clears `readyInstaller`,
+  and offers a fresh download.
 - **Hosts and limits:**
   - Requests start only at the two validated `https://github.com/athrvk/marquee-hdr-player/releases/download/…` URLs. GitHub
     redirects them to its asset CDN.
   - HTTPS redirects only (at most 5; `HttpClientHandler` never follows HTTPS to HTTP).
   - A 512 MB size cap.
-- **Timeouts** (on `TimeProvider`): 15 s to the response headers, then a **stall timeout of 30 s without a byte**. There is no
-  overall cap: a slow link may take minutes, the card shows progress, and Cancel always works.
+- **Timeouts** (on the injected `TimeProvider`; `HttpClient.Timeout` is infinite):
+  - 15 s to the response headers;
+  - then a **stall timeout of 30 s without a byte**, re-armed after every chunk;
+  - no overall cap: a slow link may take minutes, the card shows progress, and Cancel always works.
+- **Progress** goes to the UI thread only when the whole percentage changes (O8), so a fast link never floods the dispatcher.
 - **What the checksum proves.** `SHA256SUMS` comes from the same release over the same TLS connection to GitHub. It proves the
   file is **complete and the one the release published** (no truncation, no CDN mix-up). It does **not** prove who built it: an
   attacker who controls the GitHub account can publish both. Authenticity comes with signing (open item). Then the updater also
@@ -473,13 +537,35 @@ sequenceDiagram
 
 ### Launch, and why Marquee has exited first
 
-- **The window closes the normal way first** (ruling R4). The resume point is saved, auto-HDR restores the display (the Finished
-  card can be up after a DV film with HDR still on), the player and pipeline are disposed, and the session log gets its teardown
-  lines.
-- **Only then**, in `Program.Main` after `Application.Start` returns (`Program.cs:111-121`), Marquee starts the installer with
-  `CreateProcess` (`UseShellExecute = false`, no elevation, no `runas`), logs one line and returns. So nothing Marquee owns is
-  still running, open or on screen. Restart Manager (`CloseApplications=yes`, and `/CLOSEAPPLICATIONS`) is only a backstop for
-  a process that is still exiting. By then everything that matters is saved, and the HDR record is crash-safe anyway.
+- **The decision to start an installer is in-process only.** The click sets a flag in this process. `Program.Main` starts an
+  installer only when that flag is set, never because of a record on disk. So a stale pending record (from a crash, or a Debug
+  run) can never start an installer on an ordinary close.
+- **The window closes the normal way first** (R4): the resume point is saved, auto-HDR restores the display (the Finished card can
+  be up after a DV film with HDR still on), the player and pipeline are disposed, and the session log gets its teardown lines.
+- **In update mode, `FinishClosing` doesn't release the instance key or relaunch.** `Program.Main` decides that, once, under the
+  single-instance lock (`SingleInstance.TryCommitUpdate`):
+  - A source was kept while closing: the update is **cancelled** (O1). The key is released, the source is relaunched as today
+    (`Relaunch`), the installer stays in `updates\` as `readyInstaller`, and nothing else happens.
+  - No source was kept: the update is **committed**. From this point on, a source redirected to this process is written to
+    `update-handoff.json` (see [below](#a-stremio-play-during-an-update)).
+- **On commit**, `Program.Main`:
+  1. writes the pending record with this process's PID and start time;
+  2. starts the installer with `CreateProcess` (`UseShellExecute = false`, no elevation, no `runas`);
+  3. adds the installer process's PID and start time to the record;
+  4. logs one line and returns, so the process exits.
+
+  If `CreateProcess` fails, `Program.Main` clears the pending record, relaunches the newest handed-off source if there is one
+  (as `Relaunch` does), keeps the installer for the next calm moment, and logs the failure.
+- **The installer waits for this process to exit (O5).** Under `/MARQUEEUPDATE=1`, `InitializeSetup` opens the process named by
+  `/MARQUEEPID` and waits on its handle with `WaitForSingleObject`: a process-exit wait, not a sleep loop, bounded at 60 s.
+  - In the usual case, Marquee exits within milliseconds of starting the installer, and the wait returns at once.
+  - **If the wait gives up**, Setup continues. Restart Manager closes the app, forced by `/FORCECLOSEAPPLICATIONS` because a
+    process with no window can't be closed gracefully. Everything that matters (resume, HDR) was saved before the installer
+    started, and the HDR record is crash-safe.
+  - If a file still can't be replaced, `/SUPPRESSMSGBOXES` takes Abort. Setup rolls back and doesn't reopen Marquee. The next
+    launch reports "did not install" (see [the verdict](#afterwards-the-verdict)).
+  - The PID could in theory be reused between Marquee's exit and the open. The wait is then for an unrelated process, and the 60 s
+    bound ends it.
 - **The switches**, checked against Inno Setup's command-line help:
 
   | Switch | Why |
@@ -488,67 +574,157 @@ sequenceDiagram
   | `/SUPPRESSMSGBOXES` | Each prompt takes its documented default answer |
   | `/NORESTART` | "Very silent" would otherwise reboot without asking if a restart were needed |
   | `/SP-` | No "This will install…" prompt |
-  | `/CLOSEAPPLICATIONS` | Close a straggling Marquee through Restart Manager |
+  | `/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS` | The backstop (O5): close, and if need be force-close, a Marquee that hasn't exited |
   | `/LOG="<updates folder>\setup-X.Y.Z.log"` | Inno's own log, for diagnosis. It holds unmasked local paths, so it stays in `updates\`, never in `logs\` |
-  | `/MARQUEEUPDATE=1` | Marquee's own switch, read in the script with `{param:MARQUEEUPDATE\|0}` (Inno's "embeds a command-line parameter value" constant). It turns on update mode |
+  | `/MARQUEEUPDATE=1` | Marquee's own switch, read with `{param:MARQUEEUPDATE\|0}` (Inno's "embeds a command-line parameter value" constant). It turns on update mode |
+  | `/MARQUEEPID=<pid>` | The process `InitializeSetup` waits for |
 
 ### The `.iss` changes
 
 ```ini
+[Setup]
+; Held while Setup runs. Marquee reads it to tell "still installing" from "the install has ended" (O6).
+SetupMutex=MarqueeSetup
+
 [Run]
 Filename: "{app}\Marquee.exe"; Parameters: "--register"; Flags: runhidden waituntilterminated; Check: not IsMarqueeUpdate
 ; Update mode only: reopen Marquee after the files are in place. Not a postinstall entry, so no checkbox comes back.
-Filename: "{app}\Marquee.exe"; Flags: nowait; Check: IsMarqueeUpdate
+Filename: "{app}\Marquee.exe"; Parameters: "--after-update"; Flags: nowait; Check: IsMarqueeUpdate
 
 [Code]
+const
+  SYNCHRONIZE = $00100000;
+  WAIT_TIMEOUT = $00000102;
+
+function OpenProcess(Access: Cardinal; Inherit: Boolean; Pid: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
 function IsMarqueeUpdate: Boolean;
 begin
   Result := WizardSilent and (ExpandConstant('{param:MARQUEEUPDATE|0}') = '1');
 end;
+
+{ Update mode: wait for the Marquee that started this Setup to exit (bounded), then let Restart Manager handle the rest. }
+function InitializeSetup: Boolean;
+var
+  Pid: Integer;
+  Handle: THandle;
+begin
+  Result := True;
+  if not IsMarqueeUpdate then Exit;
+  Pid := StrToIntDef(ExpandConstant('{param:MARQUEEPID|0}'), 0);
+  if Pid <= 0 then Exit;
+  Handle := OpenProcess(SYNCHRONIZE, False, Pid);
+  if Handle = 0 then Exit; { already gone }
+  if WaitForSingleObject(Handle, 60000) = WAIT_TIMEOUT then
+    Log('Marquee did not exit within 60 s; Restart Manager will close it');
+  CloseHandle(Handle);
+end;
 ```
 
-- These entries have no `postinstall` flag, so they always run, silent or not, and the owner's ruling against the "Launch Marquee"
-  checkbox stands.
+- The non-update `[Run]` entries have no `postinstall` flag, so they always run, silent or not, and the owner's ruling against the
+  "Launch Marquee" checkbox stands.
+- `SetupMutex` applies to every install, not just updates. A second installer started while one runs says Setup is already
+  running, which is harmless. `MarqueeSetup` is not used anywhere else (recon).
+- That `WizardSilent` answers in `InitializeSetup` is a build task's first check *(inferred)*. If it doesn't, the update mode test
+  there reads only the parameter.
 - **Old installers don't matter.** The installer that runs is always the new release's. An M10 copy never sees an older one.
-- A **manual, winget or Store-EXE install** never passes the switch, so it behaves exactly as today (`--register`, no launch).
-- **The relaunch** carries no source, so it opens on the ready screen with the notice. The film's resume point was saved at
-  the close, so the next "Play" in Stremio resumes it. Whether the relaunched window comes to the front is an owner check (5)
+- A **manual, winget or Store-EXE install** never passes the switches, so it behaves exactly as today (`--register`, no launch,
+  no wait).
+- **`--after-update`** is a new internal flag in `LaunchArgs`. It only marks the reopened process (see
+  [below](#a-stremio-play-during-an-update)). It never changes what `--` means, and it is not documented as a user flag.
+- **The relaunch** carries no source of its own, so it opens on the ready screen. The film's resume point was saved at the close,
+  so the next "Play" in Stremio resumes it. Whether the reopened window comes to the front is an owner check (5)
   *(inferred: a process started by the installer may not get foreground rights)*.
+
+### A Stremio Play during an update
+
+O1: a film is never lost to an update.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Downloading: Update and restart
+  Downloading --> Idle: a source arrives (download cancelled, the source plays)
+  Downloading --> Verified: hash ok (readyInstaller saved)
+  Verified --> Closing: the window closes for the update
+  Closing --> Cancelled: a source was kept while closing
+  Cancelled --> [*]: the key is released, the source relaunched, the installer kept and offered at the next calm moment
+  Closing --> Committed: no source kept (TryCommitUpdate)
+  Committed --> Installing: CreateProcess setup.exe
+  Installing --> Installing: a source arrives (written to update-handoff.json)
+  Installing --> Reopened: setup runs Marquee --after-update
+  Reopened --> [*]: plays the newest handed-off source, then the verdict once setup has exited
+```
+
+| A "Play" arrives… | What happens |
+|---|---|
+| During the download | It plays here. The download is cancelled (R13) |
+| After "verified", while the window closes, before the commit | The update is **cancelled**: the source is relaunched as today, the verified installer stays in `updates\`, and it is offered as "Marquee 0.10.1 is downloaded · Install…" at the next calm moment |
+| After the commit, while this process is still alive (it holds the key until it exits) | It is written to `update-handoff.json` |
+| After this process has exited, while Setup runs (no process holds the key) | `Program.Main` checks for an install in progress **before** taking the instance key: the `MarqueeSetup` mutex exists, or a process from the pending record (`marqueePid` or `setupPid`, matched by start time) is still running. If so, and the launch isn't `--after-update`, it writes its source to `update-handoff.json` and exits without a window and without taking the key |
+| After the reopened Marquee has taken the key | It redirects there as usual and replaces what's showing |
+
+- **The reopened Marquee** (`--after-update`) takes the key, then reads `update-handoff.json` and plays the newest source in it (the
+  newest wins, as `KeepLocked` does). It reads the file once more after Setup has exited, so a source written in between is never
+  missed. A newer source there replaces the item, as a redirected launch does. The file is deleted once read.
+- **Checking the pending record's processes** closes the gap before the mutex exists: Setup's stub is started, but Setup hasn't
+  created its mutex yet, and Marquee is already gone. The record's `setupPid` covers that moment. Start times guard against reused
+  PIDs. None of this depends on time.
+- **If Setup fails and nothing reopens**, the next launch that has no source of its own opens the newest handed-off source, and the
+  file is deleted either way.
+- **The handoff file holds stream URLs or file paths** for a few seconds. It is local, under the app data root, and deleted once
+  read. It is never logged except through `LogMasker`.
+- **The gap that remains** (open item, owner check 12): Windows may be unable to start a Marquee exe while Setup is copying it.
+  Such a launch never runs any Marquee code, so its source can't be handed over. The user presses Play again. The window is the
+  few seconds of the file copy.
 
 ### Registration and the Stremio hand-off
 
-- **An update never runs `--register`** (ruling R5).
+- **An update never runs `--register`** (R5).
   - `--register` takes over Marquee's entries for this exe *whatever they point to*. On a plain reinstall that is what the user
     asked for.
   - On an update it would silently move the hand-off from another copy the user picked (say, a zip they registered on purpose)
     to the installed one.
-  - Instead, the relaunched Release build runs `EnsureOnLaunch`, which writes only when the entries are missing or dead, or are
+  - Instead, the reopened Release build runs `EnsureOnLaunch`, which writes only when the entries are missing or dead, or are
     this exe's with a changed row (a new release adding a file type). It never takes over another valid copy.
   - When the relaunch doesn't happen, the next Release launch (Stremio's, or the Start menu's) does the same before it plays.
 - **The exe path never changes** (`{localappdata}\Programs\Marquee\Marquee.exe`), so the `.m3u` ProgID, App Paths and
   `Applications\Marquee.exe` keep pointing at a valid exe through the whole update.
 - **`[UninstallRun] --unregister` doesn't run on an upgrade.** Inno upgrades in place over the same `AppId`. So the hand-off is
   never removed, even for a moment.
-- **A Stremio launch during the install window** (a few seconds) either starts the old exe before its files are replaced (Restart
-  Manager then closes it, losing nothing more than any close) or fails to start because files are mid-copy. The user presses Play
-  again. This is recorded as an accepted edge (open item), since the window is short and the user chose to update.
-- **Single instance:** the installer's relaunch is a normal launch. If a Stremio launch got there first, the relaunch redirects
-  to it with no source and only brings it to the front (M5 rule). The "Updated to" notice then shows on that item.
 
-### Afterwards: did it land?
+### Afterwards: the verdict
 
-Marquee can't see the installer's exit code, because it has exited. The next launch decides from the pending record:
+Marquee can't see the installer's exit code, because it has exited. The verdict comes from the pending record, **and only once the
+install has ended (O6)**: the `MarqueeSetup` mutex doesn't exist, and no process from the pending record is running. While Setup
+runs, there is no verdict yet. A launch of the old exe mid-install therefore never counts a failure, and never clears the record.
 
-| Next launch sees | Meaning | Does |
+- **The reopened Marquee** (`--after-update`) opens the setup process from the record (`SYNCHRONIZE`) and waits on its handle on a
+  worker. This is an event wait with no timeout; it is cancelled if the window closes. When the handle signals, Marquee checks
+  that the mutex is gone and decides. So the "Updated to" notice comes as soon as Setup ends, not at some later calm moment.
+- **Any other launch** decides at startup if the install has ended. Otherwise it leaves the record for a later launch.
+
+| Once the install has ended, the running version is… | Meaning | Does |
 |---|---|---|
-| Running version = `pendingVersion` | Installed | Notice "Updated to Marquee X.Y.Z". Delete the installer, its log and `.part` files. Clear the record. Log `update: installed X.Y.Z (was A.B.C)` |
-| Running version = `fromVersion` | The install failed, was blocked, or was cancelled | Log `update: X.Y.Z did not install, still A.B.C (installer log kept)`. Increment `failedInstalls[X.Y.Z]`, clear the record, keep `setup-X.Y.Z.log`, delete the EXE |
-| Anything else (a manual install of another version) | Superseded | Clean up quietly |
+| `version` | Installed | Notice "Updated to Marquee X.Y.Z". Clear the record and `readyInstaller`. Log `update: installed X.Y.Z (was A.B.C)` |
+| `fromVersion` | The install failed, was blocked, or was cancelled | Log `update: X.Y.Z did not install, still A.B.C (installer log kept)`. Increment `failedInstalls[X.Y.Z]`. Clear the record and `readyInstaller` |
+| Anything else (a manual install of another version) | Superseded | Clear the record quietly |
 
-- After **two** failed installs of the same version (ruling R10), the installed copy offers only the release page for that version,
+- **Sweeping `updates\` (O6).** At the first launch where the install has ended (the same test as the verdict), everything in
+  `updates\` is deleted except:
+  - the current `readyInstaller`, while it is still offered;
+  - the newest failed install's `setup-X.Y.Z.log`.
+
+  A file that can't be deleted (still open) is left, and the next launch where the install has ended tries again. Nothing here
+  waits or depends on time.
+- After **two** failed installs of the same version (R10), the installed copy offers only the release page for that version,
   as the zip copy does, with the line "The update didn't install here. You can install it from the release page." So a broken
   environment never gets an update loop.
-- A Debug build reads only `update-dev.json`, as above.
+- A Debug build reads only the dev files (O2).
 
 ## The zip flow
 
@@ -570,11 +746,14 @@ flowchart LR
 - **SmartScreen.** Windows attaches the Mark of the Web to files that browsers and mail clients save. Marquee's own `HttpClient`
   download carries none, and Marquee starts the installer with `CreateProcess`, not through Explorer. So SmartScreen's "Windows
   protected your PC" prompt is not expected *(inferred; owner check 4)*.
-- **Marquee neither adds nor removes the Mark of the Web** (ruling R6, an owner question). The user has already trusted this
-  publisher by running unsigned Marquee. They agreed to this specific update in the card. The file is verified against the
-  release's `SHA256SUMS`. A SmartScreen prompt would add a scary click-through and no real protection on top of that. This is
-  what self-updating apps generally do *(inferred)*. If the owner prefers the prompt, Marquee writes `Zone.Identifier`
-  (`ZoneId=3`) on the download and launches through `ShellExecute`. That is one switch in the design.
+- **Marquee neither adds nor removes the Mark of the Web** (R6, an owner question).
+  - The user has already trusted this publisher by running unsigned Marquee.
+  - They agreed to this specific update in the card.
+  - The file is verified against the release's `SHA256SUMS`.
+  - A SmartScreen prompt would add a scary click-through and no real protection on top of that. This is what self-updating apps
+    generally do *(inferred)*.
+  - If the owner prefers the prompt, Marquee writes `Zone.Identifier` (`ZoneId=3`) on the download and launches through
+    `ShellExecute`. That is one switch in the design.
 - **Defender** still scans the file when it is written and when it runs. A detection fails the launch, and that is reported as a
   failed install on the next launch.
 - **Smart App Control.** In enforcement mode it blocks unsigned files outright, so Marquee itself couldn't run and the question
@@ -588,13 +767,15 @@ flowchart LR
 | Step | Thread | Timeout | On failure |
 |---|---|---|---|
 | Classify the build, read the stores | UI thread at startup (small local reads), as `FirstRunStore` today | none (local) | Defaults: the check off for an unreadable `settings.json`; no pending record |
-| The API check | Worker | 15 s (`TimeProvider`) | One log line, no UI |
-| The download and hash | Worker, progress posted to the UI thread | 15 s to headers, 30 s stall | The card's failure line, the `.part` file deleted |
-| Starting the installer | `Program.Main` after the window | none (`CreateProcess` returns at once) | Log line. The pending record is left, so the next launch reports "did not install" |
-| Cleanup | Worker, after the first calm moment | none | Log line. It tries again next launch |
+| The install-in-progress test and the handoff write | `Program.Main`, before the instance key | none (local, no waits) | Treated as no install in progress |
+| The API check | Worker (`Task.Run`, `ConfigureAwait(false)`) | 15 s (`TimeProvider`) | One log line, no UI |
+| The download and hash | Worker, progress posted to the UI thread on whole-percent changes | 15 s to headers, 30 s stall | The card's failure line, the `.part` file deleted |
+| Starting the installer | `Program.Main` after the window | none (`CreateProcess` returns at once) | Log line. The record is cleared, any handed-off source relaunched, the installer kept |
+| Waiting for Setup to end (reopened Marquee) | Worker, an event wait on the setup process handle | none, cancelled at window close | The next launch decides instead |
+| The verdict and the sweep | Worker | none | Log line. A file that can't be deleted is left for later |
 
-The UI thread never awaits the network. Cards and the menu read a snapshot (`UpdateOffer?`) that the worker publishes through the
-dispatcher.
+The UI thread never awaits the network or a hash. Cards and the menu read a snapshot (`UpdateOffer?`) that the worker publishes
+through the dispatcher.
 
 ## Code shape
 
@@ -602,14 +783,16 @@ dispatcher.
 flowchart LR
   subgraph Core [Marquee.Core.Update, pure and tested]
     BK[BuildKind.Classify]
-    SV[SemVersion]
+    RV[ReleaseVersion]
     SCH[UpdateSchedule]
     FEED[GitHubReleaseFeed<br/>HttpMessageHandler seam]
     CHK[UpdateChecker]
     SUMS[Sha256Sums]
     DL[UpdateDownloader]
-    ST[UpdateStore update.json]
-    OUT[UpdateOutcome<br/>pending → installed / failed]
+    ST[UpdateStore update.json, locked]
+    HO[UpdateHandoff<br/>commit, cancel, handoff file]
+    PR[IInstallProbe<br/>mutex, process alive]
+    OUT[UpdateVerdict]
     CMD[InstallerCommand]
   end
   subgraph App [Marquee.App]
@@ -617,23 +800,32 @@ flowchart LR
     RS[ReadyScreen line]
     IC[IntermissionCard Finished line]
     CM[ContextMenu item]
-    PM[Program.Main: start installer after the window]
+    SI[SingleInstance TryCommitUpdate]
+    PM[Program.Main: start the installer, hand-off check]
   end
   CHK --> FEED
   CHK --> SCH
-  CHK --> SV
+  CHK --> RV
   CHK --> ST
   DL --> SUMS
   UC --> DL
+  SI --> HO
+  PM --> HO
+  PM --> PR
   PM --> CMD
+  OUT --> PR
   RS --> UC
   IC --> UC
   CM --> UC
 ```
 
-- `InstallerCommand.For(path, logPath)` returns the exact argument list, so it is unit-tested.
+- `InstallerCommand.For(path, logPath, pid)` returns the exact argument list, so it is unit-tested.
 - `UpdateChecker` takes the `TimeProvider`, the feed, the stores, the kind and the running version. It returns
-  `UpdateOffer(version, kind, htmlUrl, setupAsset, sumsAsset)` or null.
+  `UpdateOffer(version, kind, htmlUrl, setupAsset, sumsAsset, readyInstaller?)` or null.
+- `IInstallProbe` answers "does the `MarqueeSetup` mutex exist" (`OpenMutex` with `SYNCHRONIZE`) and "is this PID, with this start
+  time, still running". It also gives a waitable handle for a PID. Tests use a fake.
+- `UpdateHandoff` holds the commit and cancel decision (what `SingleInstance` calls under its lock), the "install in progress"
+  rule, and reading and writing `update-handoff.json`. All of it is pure apart from the probe and the file.
 
 ## The log
 
@@ -644,7 +836,7 @@ paths are under `%LOCALAPPDATA%`, so they read `~\AppData\Local\Marquee\updates\
 update: kind=installed (HKCU uninstall entry matches this folder)
 update: off (packaged) | off (debug build) | off (turned off in settings) | off (settings unreadable)
 update: not disclosed yet, no check this session
-update: disclosure shown (first-run card | notice)
+update: disclosure shown (first-run card | ready screen | paused card | finished card)
 update: not due, last check 5 h ago
 update: checking GET https://api.github.com/repos/athrvk/marquee-hdr-player/releases/latest
 update: latest v0.10.1, running 0.10.0 → offered
@@ -653,18 +845,24 @@ update: latest v0.10.1 skipped by the user
 update: check failed: HTTP 403 (rate limited) | TaskCanceledException (timeout) | HttpRequestException: <message>
 update: release v0.10.1 rejected: no SHA256SUMS asset
 update: offer shown on ready screen | finished card | menu
-update: user chose update | skip 0.10.1 | not now | release page
+update: user chose update | install | skip 0.10.1 | not now | release page
 update: downloading Marquee-0.10.1-setup.exe (124.2 MB)
 update: download cancelled (user | new item | window closed)
 update: download failed: stalled 30 s at 46 %
 update: verified sha256 3f9a…c21e (SHA256SUMS, digest)
 update: checksum mismatch, file deleted
+update: cancelled, a launch arrived while closing (installer kept for later)
 update: starting the installer (update mode), Marquee exits
+update: a launch arrived during the install, handed to the reopened Marquee
+update: install in progress, no verdict yet
+update: playing a source handed over during the install
 update: installed 0.10.1 (was 0.10.0)
 update: 0.10.1 did not install, still 0.10.0 (attempt 1, installer log kept)
+update: swept 2 file(s), 1 left in use
 ```
 
-`--log` adds nothing beyond these. There is one check a day, so there is nothing to repeat.
+`--log` adds nothing beyond these. There is one check a day, so there is nothing to repeat. A launch that hands off its source
+during an install writes a file only with `--log`, as a launch that redirects does.
 
 ## The dev seam (Debug only)
 
@@ -675,12 +873,16 @@ update: 0.10.1 did not install, still 0.10.0 (attempt 1, installer log kept)
   - A `FolderFeedHandler` (an `HttpMessageHandler`) serves both to the same `GitHubReleaseFeed` and `UpdateDownloader` code: the
     validated `github.com` URLs are mapped to files, and any other URL gets a 404.
   - **No socket is ever opened.**
+- **Every file is a dev file (O2):** `update-dev.json` (with the disclosure flag), `settings-dev.json` (the switch),
+  `update-handoff-dev.json` and `updates-dev\`. A Debug run never writes a key the installed copy reads.
 - **`MARQUEE_DEV_UPDATE_CURRENT=<x.y.z>`** pretends to be that version. **`MARQUEE_DEV_UPDATE_KIND=installed|portable`** forces the
   kind. The cadence and disclosure gates are skipped under the seam, so a run checks at once.
-- **The install step never launches anything in Debug.** After verifying, it writes `update-dev.json` and closes the window as
-  the real flow does. Then `Program.Main` logs `update: dev: would start <file name> /VERYSILENT … /MARQUEEUPDATE=1` and exits.
-  Running again with `MARQUEE_DEV_UPDATE_CURRENT` set to the new version exercises the "installed" outcome and its notice. Running
-  again unchanged exercises "did not install".
+- **The install step never starts anything in Debug.** After verifying, it commits and closes the window as the real flow does,
+  writes the pending record into `update-dev.json` with no `setupPid`, and `Program.Main` logs
+  `update: dev: would start <file name> /VERYSILENT … /MARQUEEUPDATE=1 /MARQUEEPID=<pid>` and exits.
+  - Running again with `MARQUEE_DEV_UPDATE_CURRENT` set to the new version exercises the "installed" verdict and its notice.
+  - Running again unchanged exercises "did not install".
+  - The fake probe reports no mutex in Debug, so the verdict runs at once.
 - The fake setup EXE in a feed folder is any small file. A test fixture or the dev-script skill writes it with its
   `SHA256SUMS`. A real Marquee installer must never be put in a feed folder (AGENTS.md: it would run `--register`).
 - **`MARQUEE_DEV_SCRIPT` steps:** `update-offer` (wait for the offer), `update-card` (open it), `update-choose <update|skip|notnow|page>`,
@@ -690,65 +892,96 @@ update: 0.10.1 did not install, still 0.10.0 (attempt 1, installer log kept)
 ## Testing
 
 Core, pure, with fakes. No sleeps and no elapsed-time asserts: time comes from `FakeTimeProvider`, HTTP from a fake
-`HttpMessageHandler`, the registry from a fake reader.
+`HttpMessageHandler`, the registry from the existing fake, and the mutex and process checks from a fake `IInstallProbe`.
 
-- `SemVersion`:
-  - parses `v0.10.1`, `0.10.1`, `0.10.1+abc123` and `1.2.3-rc.1`;
-  - rejects `v1.2`, `1.2.3.4`, empty and leading zeros where SemVer does;
-  - precedence: pre-release below release, numeric identifiers compared numerically, build metadata ignored.
+**How the timeout tests stay deterministic (O7).**
+- `HttpClient.Timeout` is `Timeout.InfiniteTimeSpan` in production and in tests, so the injected clock is the only timeout.
+- The fake handler raises a **"request pending" signal** from inside `SendAsync`, after the token is armed. The fake content
+  stream raises a **"read pending" signal** from inside `ReadAsync`, after the stall timer has been re-armed for that read.
+- A test waits for that signal (with a 30 s hang guard that only fails a hung test) **before** calling `FakeTimeProvider.Advance`.
+  It never advances the clock on the chance that the request has started.
+
+**The list:**
+- `ReleaseVersion`: parses `v0.10.1` and `0.10.1`; rejects `v1.2`, `1.2.3.4`, `v1.2.3-rc.1`, empty and non-digits. It compares
+  numerically (`0.10.0 > 0.9.9`). The running version is read from `(Major, Minor, Build)`.
 - `BuildKind.Classify`:
   - packaged → Packaged, whatever else is true; debug → Debug;
-  - HKCU key with a matching `InstallLocation` → Installed, whatever the case and with or without a trailing separator;
-  - a key pointing elsewhere, a missing key, a key only in HKLM, an empty `InstallLocation` → Portable.
+  - HKCU key with a matching `InstallLocation` → Installed, whatever the case and with or without the trailing backslash;
+  - a key pointing elsewhere, a missing key, an empty `InstallLocation` → Portable.
 - `UpdateSchedule`: due with no record, at exactly 24 h and after it, and with a future timestamp; not due at 23 h 59 m. An attempt
   is recorded before the request, so a failed request still waits 24 h.
-- Disclosure gate: no request while `UpdateNoticeShown` is false. No request in the session that set it. Requests from the next
-  session. An unreadable `settings.json` means no request. `updateCheck: false` means no request.
+- The disclosure gate:
+  - no request while `updateNoticeShown` is false, and none in the session that set it; requests from the next session;
+  - an unreadable `settings.json` means no request; `updateCheck: false` means no request;
+  - the notice's surfaces: the ready screen, the paused card and the Finished card disclose; an item that is playing never does;
+    another notice showing defers it.
 - `GitHubReleaseFeed`:
-  - the request is exactly `GET` on the endpoint, with the three headers, no `Authorization`, no cookie and no query;
+  - the request is exactly `GET` on the endpoint, with the three headers, no `Authorization`, no cookie and no query, and
+    `ResponseHeadersRead`;
   - 200 gives a parsed release;
   - `draft: true` or `prerelease: true` gives none;
   - a bad tag, a foreign `html_url` or a foreign asset URL gives none;
   - 404 gives none; 403, 429 and 5xx give a logged failure; malformed JSON gives a logged failure;
-  - a handler that never answers is cancelled when the fake clock passes 15 s, and that is a logged failure.
+  - a handler that never answers: after its "request pending" signal, the fake clock passes 15 s, and it is a logged failure.
 - `UpdateChecker`'s decision table: newer → offer; equal or older → none; skipped equal → none; newer than skipped → offer; installed
-  kind without the setup asset or `SHA256SUMS` → none; two failed installs → a release-page-only offer.
+  kind without the setup asset or `SHA256SUMS` → none; two failed installs → a release-page-only offer; a valid `readyInstaller` →
+  an "Install" offer.
 - `Sha256Sums`: two-space and `*` forms, upper-case hex, CRLF, a trailing blank line; a missing entry, a duplicate name, a bad hex
   length and a file over 64 KB are each rejected.
 - `UpdateDownloader`:
-  - matching bytes: the final file exists and `.part` is gone;
+  - matching bytes: the final file exists, `.part` is gone, and `readyInstaller` is saved;
   - a hash mismatch, a size mismatch or a `digest` mismatch: no final file and no `.part`;
-  - a stall: the handler yields some bytes then waits on a signal, the fake clock passes 30 s, and it fails with `.part` deleted;
+  - a stall: the stream yields some bytes, then its "read pending" signal fires; the fake clock passes 30 s; it fails with `.part`
+    deleted;
   - cancel mid-stream: the same clean state;
   - an HTTPS-to-HTTP redirect is refused; a start URL outside the validated set is refused;
-  - progress reports are monotonic and end at 100 %.
-- `UpdateStore`: a round trip; a missing or corrupt file reads as defaults and never throws; the save is atomic via `.tmp`; a Debug
-  build uses `update-dev.json`.
-- `UpdateOutcome`: pending = running → installed and cleaned; pending ≠ running = from → failed with the count incremented and the
-  installer log kept; anything else → superseded.
-- `InstallerCommand`: the exact argument list and quoting for a path with spaces and a log path with spaces; `/MARQUEEUPDATE=1`
-  is always present.
+  - progress reports are whole percentages, monotonic, ending at 100;
+  - a kept installer whose hash no longer matches is deleted before start.
+- `UpdateStore`: a round trip; a missing or corrupt file reads as defaults and never throws; the save is atomic via `.tmp`;
+  concurrent writers (a Skip and a `lastCheckUtc` write, from two threads, released together by a barrier) both land; a dev store
+  uses `update-dev.json`.
+- `AppPaths`: the dev variant gives `settings-dev.json`, `update-dev.json`, `update-handoff-dev.json` and `updates-dev`. Release
+  names are unchanged.
+- `UpdateHandoff`:
+  - commit with no kept source → committed; with a kept source → cancelled, and the installer stays as `readyInstaller`;
+  - after commit, a source goes to the handoff file; several sources keep the newest;
+  - "install in progress" is true when the mutex exists, or when `marqueePid` or `setupPid` is alive with a matching start time.
+    It is false for a reused PID (another start time) and when everything is gone;
+  - a launch with a pending install and no `--after-update` → hand off and exit; with `--after-update` → take the key and play the
+    newest handed-off source;
+  - the file is read again after Setup's exit (the probe's handle is signalled by the test), and a later source wins;
+  - an installer start that fails → the record is cleared and the newest handed-off source relaunched.
+- `UpdateVerdict`:
+  - while the probe says Setup runs → no verdict, the record kept (an old-exe launch never counts a failure);
+  - ended and running = `version` → installed, cleared;
+  - ended and running = `fromVersion` → failed, the count incremented, the installer log kept;
+  - anything else → superseded;
+  - the sweep deletes all but the current `readyInstaller` and the newest failed log, and leaves a file the fake reports in use.
+- `InstallerCommand`: the exact argument list and quoting for a path with spaces and a log path with spaces;
+  `/MARQUEEUPDATE=1` and `/MARQUEEPID=<pid>` are always present.
+- `LaunchArgs`: `--after-update` is parsed as a flag, never as a source, and `-- --after-update` is a source.
 - `ContextMenuModel`: the update item appears only with an offer, last, after a separator, with the version in its label; it is
   absent when skipped.
 - The surface rules: no offer surface while playing (the Finished card and the ready screen only); "Not now" hides the lines for the
   session but not the menu item.
 - Masking: every log line above with a profile path in it comes out with `~`.
-- **CI (my call, ruling R11):** after the Installer step, on the runner only:
+- **CI (R11, O10):** in the `release` job, after the Installer step and **before "Draft GitHub Release"**, so a broken `.iss`
+  blocks the draft:
   1. install the built EXE with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-`;
   2. assert the HKCU uninstall key's `InstallLocation` and `DisplayVersion`;
   3. assert `Marquee.exe` is in that folder;
   4. uninstall silently.
 
-  This pins the detection contract to the real installer without touching the owner's machine. Update mode (with its relaunch) is
-  not run in CI.
+  `[Run] --register` runs against the runner's throwaway HKCU, which is fine. It runs on tags only, because only the `release` job
+  builds the installer. Update mode (the wait and the relaunch) is not run in CI.
 
 ## Owner checks
 
 Release builds, on the owner's PC. The real path can only be checked across two published M10 releases (for example 0.10.0 to
 0.10.1). The first M10 release can't update to itself.
 
-1. **Disclosure:** on a PC where Marquee is already the `.m3u` default, the first M10 launch shows the one-time notice and the log
-   shows no `update: checking`. The next launch checks.
+1. **Disclosure:** on a PC where Marquee is already the `.m3u` default, play a film from Stremio. No notice appears while it plays.
+   Pause it: the one-time notice shows. The log shows no `update: checking` in that session. The next launch checks.
 2. **Off means off:** turn the switch off on the setup card, relaunch the next day, and confirm no `update: checking` line.
    Optionally confirm with a firewall or network monitor that nothing goes to `api.github.com`.
 3. **Installed, end to end:** with 0.10.1 published, the ready screen shows the line. Update and restart: the card shows
@@ -760,37 +993,77 @@ Release builds, on the owner's PC. The real path can only be checked across two 
    `.m3u` still opens with Marquee in Explorer.
 7. **winget:** after check 3, `winget upgrade` doesn't list Marquee as upgradable (on a winget install, if there is one).
 8. **Zip copy:** the card only opens the release page. Nothing is downloaded (no `updates\` folder appears).
-9. **Over Dolby Vision:** the Finished card's update line and the update card are no brighter than the card text. DV stays on
-   while the card shows.
+9. **Over Dolby Vision:** the one-time disclosure notice (over the paused card and the Finished card), the Finished card's update
+   line and the update card are no brighter than the card text. DV stays on while they show.
 10. **Not mid-film:** play a film with an update pending. Nothing appears until the menu is opened or the Finished card shows.
 11. **Failure:** pull the network during a download: the card says it didn't finish and nothing changed. The old version keeps
     working.
+12. **A Play during the update:**
+    - press Play in Stremio right after "Update and restart" (during the download, or while Marquee closes): the film plays, and
+      the update is offered again as "downloaded" later;
+    - press it during the install: the reopened 0.10.1 plays it.
+
+    Note any Play that is lost. That is the remaining gap.
 
 ## Rulings for the owner to review
 
+Orchestrator rulings on the builder check (2026-12-04). **Orchestrator, owner may override.**
+
 | # | Ruling | Reason |
 |---|---|---|
-| R1 | **The check is on by default, but nothing is sent until the user has been told**: on the first-run card for new users, and a one-time notice for existing ones. Never in the session that showed it | An unsigned app with FFmpeg needs a way to stay current. Existing users never see the first-run card again, so the card alone would send a request they were never told about. The one-session delay always leaves a chance to say no |
+| O1 | **A Stremio Play after the user agreed to update, but before the installer has started, cancels the update, and the source plays.** The verified installer stays in `updates\` and is offered again ("downloaded · Install…") at the next calm moment. **After the installer has started**, sources go to the reopened new version through `update-handoff.json`. A launch that can't start mid-copy is the documented gap (owner check 12) | A film is never lost to an update. The installer's arguments are fixed when it starts, so a later source can't be one of them. The reopened Marquee reading a handoff file is the feasible equivalent |
+| O2 | **Debug builds and the dev seam use dev-only state for everything M10 reads or writes**: `update-dev.json` (with the disclosure flag), `settings-dev.json` (the switch; M10 adds the dev variant through `AppPaths`, following the logs' `marquee-dev` pattern), `update-handoff-dev.json`, `updates-dev\` | A Debug run must never make the installed copy start checking without its own disclosure, or report a failed update |
+| O3 | **The disclosure notice is never shown over playback.** Only on the ready screen, the paused card or the Finished card, the first time one shows while the flag is unset. No request until it has shown. Owner check 9 covers it | "Nothing over playback" holds for the notice too |
+| O4 | **M10 is built after M9 merges to `main`**, and the branch is rebased on `main` then. The switch uses M9's `settings.json` | No duplicate `SettingsStore` on two branches |
+| O5 | **The installer waits for the old process.** Under `/MARQUEEUPDATE=1`, `InitializeSetup` waits on the `/MARQUEEPID` process handle (a process-exit wait, bounded at 60 s, not a sleep loop). The update also passes `/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS`. If the wait gives up, Setup continues and Restart Manager force-closes the app | A Marquee with no window can't be closed gracefully, and a file in use under `/SUPPRESSMSGBOXES` aborts the install |
+| O6 | **`SetupMutex=MarqueeSetup`.** The verdict is decided only when the mutex doesn't exist (and no process from the pending record runs). `updates\` is swept at the next launch where the install has ended. A file that can't be deleted is left for later. Nothing depends on time | An old-exe launch mid-install must not count a false failure. The reopened Marquee can't delete files Setup still holds |
+| O7 | **Timeout tests wait for a "request pending" or "read pending" signal before advancing the fake clock.** `HttpClient.Timeout` is infinite, so the injected clock is the only timeout | Otherwise the advance can race the request, which is a timing-sensitive test |
+| O8 | **All update work starts with `Task.Run` and uses `ConfigureAwait(false)`**, as `TitleChain` does. Hashing never runs on the UI thread. **`UpdateStore` locks** for its two writers. Progress posts only on whole-percent changes | The window's synchronisation context would otherwise pull continuations, and a 100 MB hash, onto the UI thread |
+| O9 | **Compare the release tag's numeric X.Y.Z against the assembly's X.Y.Z** (`AssemblyVersion`), not the informational version | The workflow sets the assembly version from the tag, so it is exact and has no suffix |
+| O10 | **Accepted as proposed:** the disclosure shows whenever the flag is unset, at a calm moment, whoever the user is. The CI install and uninstall check runs before the draft release is created | It covers users the first-run card misses. A broken `.iss` never reaches a draft |
+
+The designer's calls:
+
+| # | Ruling | Reason |
+|---|---|---|
+| R1 | **The check is on by default, but nothing is sent until the user has been told** (refined by O3 and O10). Never in the session that told them | An unsigned app with FFmpeg needs a way to stay current. The one-session delay always leaves a chance to say no |
 | R2 | **winget installs check**, as installed copies | They can't be told apart (same EXE, no marker). The in-app update writes the same uninstall entry winget reads, so the two stay consistent |
-| R3 | An installed copy is recognised by the **HKCU Inno uninstall key's `InstallLocation` matching the exe's folder**. HKLM or no match means portable | No installer change, and it works for every copy since 0.5.0. A stale or foreign key can't match |
-| R4 | The installer starts **after the window has closed normally** (resume saved, HDR restored), from `Program.Main`. Restart Manager is only a backstop | A forced close could skip the HDR restore and the resume save |
-| R5 | **An update skips `--register`** (`/MARQUEEUPDATE=1`). The relaunched app's `EnsureOnLaunch` repairs only what is missing, dead or this exe's | `--register` takes the hand-off from any other copy. An update must never move it from a copy the user chose |
+| R3 | An installed copy is recognised by the **HKCU Inno uninstall key's `InstallLocation` matching the exe's folder**, read through the existing `IRegistryWriter.GetString`. No match means portable | No installer change, and it works for every copy since 0.5.0. A stale or foreign key can't match |
+| R4 | The installer starts **after the window has closed normally** (resume saved, HDR restored), from `Program.Main`, and only on this process's own in-process flag. The installer then waits for this process (O5) | A forced close could skip the HDR restore and the resume save. A stale record must never start an installer |
+| R5 | **An update skips `--register`** (`/MARQUEEUPDATE=1`). The reopened app's `EnsureOnLaunch` repairs only what is missing, dead or this exe's | `--register` takes the hand-off from any other copy. An update must never move it from a copy the user chose |
 | R6 | **No Mark of the Web is added** to the downloaded installer, and it is launched with `CreateProcess`. So SmartScreen is not expected to prompt *(inferred)* | Integrity is checked, consent is explicit, and the user already runs this unsigned publisher. A prompt adds friction and no protection. Signing is the real fix |
 | R7 | The request's **User-Agent is `Marquee` with no version** | GitHub requires a User-Agent. A version would tell GitHub more than needed. "No telemetry" read strictly |
 | R8 | **No release notes in the app.** "What's new" opens the release page | A notes renderer is scope with no gain. Bright, unknown text over DV is a risk |
-| R9 | Debug builds use **`update-dev.json` and `updates-dev\`** | A dev run's pending record must never make the installed copy report a failed update |
+| R9 | Debug builds use dev files (superseded and widened by O2) | — |
 | R10 | After **two failed installs** of one version, that version is offered as a release-page link only | No update loops in an environment that blocks the installer |
-| R11 | **A CI step installs and uninstalls the built EXE silently on the runner** and asserts the uninstall key | Pins R3's contract to the real installer, never on the owner's PC |
-| R12 | The switch lives in **`settings.json`** (M9's store). The check's state goes in a separate **`update.json`**. The disclosure flag goes in **`first-run.json`**. An unreadable `settings.json` means off | Preferences in one file, with one writer. Daily worker writes can't race M9's debounced writes. Privacy fails closed |
-| R13 | A download happens **only after the user's click**, and a **hand-off that opens a new item cancels it** | Never compete with a stream, never install over a new film |
+| R11 | **A CI step installs and uninstalls the built EXE silently on the runner** and asserts the uninstall key (placed by O10) | Pins R3's contract to the real installer, never on the owner's PC |
+| R12 | The switch lives in **`settings.json`** (M9's store, O4). Everything else M10 keeps, the disclosure flag included, goes in **`update.json`**. An unreadable `settings.json` means off | Preferences in one file with one writer. Daily worker writes can't race M9's debounced writes. Privacy fails closed. The disclosure flag gets its dev variant without moving `first-run.json` |
+| R13 | A download happens **only after the user's click**, and a **hand-off that opens a new item cancels it** (widened by O1) | Never compete with a stream, never install over a new film |
 | R14 | Opening the update card from the menu during playback **pauses** playback | It is a card the user chose to open. Nothing is ever shown over a playing film |
 | R15 | Timeouts: **15 s** for the API call and to download headers, **30 s** stall during a download, no overall download cap. One attempt per 24 h, failures included | The check is never urgent. A slow link may legitimately take minutes, and Cancel is always there |
 
+## Builder check (2026-12-04): resolved
+
+Every question the builder check raised (`.superpowers/m10-builder-check.md`, a local working file) is settled:
+
+| Item | Resolution |
+|---|---|
+| §1 A hand-off while closing for the update | O1. `TryCommitUpdate` under the single-instance lock: a kept source cancels the update and is relaunched, and the installer is kept. After the commit, sources go to `update-handoff.json`, read by the reopened Marquee. Starting an installer is decided by an in-process flag only, never by a record on disk ([Launch](#launch-and-why-marquee-has-exited-first), [A Stremio Play during an update](#a-stremio-play-during-an-update)) |
+| §2 Debug and Release share `first-run.json` and `settings.json` | O2. Every M10 file has a dev variant through `AppPaths`, `settings-dev.json` included. The disclosure flag moved from `first-run.json` to `update.json` ([Storage](#storage)) |
+| §3 The disclosure notice over a film | O3. Only on the ready screen, the paused card or the Finished card. Owner checks 1 and 9 cover it ([Consent](#consent-and-disclosure)) |
+| §4 Where `updateCheck` lives, and branch order | O4. M9's `settings.json`; M10 is built after M9 merges. The "if M10 lands first" fallback is gone. An unreadable file shows the switch off and saves nothing ([Storage](#storage)) |
+| §5 A windowless Marquee when Restart Manager runs | O5. `InitializeSetup` waits on the `/MARQUEEPID` handle (bounded at 60 s); `/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS` as the backstop; the give-up path is described ([The `.iss` changes](#the-iss-changes)) |
+| §6 The verdict during or right after an install | O6. `SetupMutex=MarqueeSetup`, plus the pending record's processes for the moment before the mutex exists. No verdict while installing. The reopened Marquee waits on Setup's process handle, then decides. The sweep is at the next launch where the install has ended ([The verdict](#afterwards-the-verdict)) |
+| §7 Deterministic timeout tests | O7. "Request pending" and "read pending" signals before `Advance`; infinite `HttpClient.Timeout`; `ResponseHeadersRead` ([Testing](#testing)) |
+| §8 The UI thread and `UpdateStore`'s writers | O8. `Task.Run` plus `ConfigureAwait(false)`, hashing on a worker, progress throttled, `UpdateStore` locked ([The check](#the-check), [Storage](#storage)) |
+| §9 Inno and registry facts; the `+sha` version | Confirmed facts are in the recon. The version uses `AssemblyVersion` (O9). No new `IRegistryReader`: the existing `IRegistryWriter.GetString` reads HKCU, and the HKLM branch is dropped |
+| §10 The disclosure trigger, the CI step, `html_url`, the menu | O10 for the trigger and the CI step's place. The hard-coded repository name is an open item. `ContextMenuModel.Build` gains `updateVersion`, and `MenuAction` gains `Update` |
+
 ## Open questions for the owner
 
-1. **R1:** is the check on by default (with disclose-first), or opt-in? Opt-in means most Stremio users, who rarely see the ready
-   screen, would never update.
+1. **R1:** is the check on by default (with disclose-first), or opt-in? Opt-in means most Stremio users would never update.
 2. **R6:** should Marquee add the Mark of the Web, so Windows shows SmartScreen's prompt on each update? The design leaves it off.
+3. Any of O1 to O10 the owner wants to override.
 
 ## Open items
 
@@ -801,17 +1074,23 @@ are.
 **Adds:**
 - Signing, then an Authenticode check: once releases are signed, the updater requires the installer's signer to match the running
   exe's.
-- A Stremio launch during the few seconds of an install can fail to start. The user presses Play again.
+- A Stremio launch whose exe Windows can't start while Setup copies it is lost; the user presses Play again (owner check 12).
+- The repository name `athrvk/marquee-hdr-player` is hard-coded in the feed's validation. A rename or transfer would quietly stop
+  every update until a release with the new name is installed by hand.
 - Deltas and background installs (Velopack) if the full-installer update ever proves too heavy.
 - The zip copy can't update itself. Turning a zip copy into an installed one is not offered.
-- The first M10 release can't be checked end to end until the next one is published (owner checks 3 to 7).
+- The first M10 release can't be checked end to end until the next one is published (owner checks 3 to 7, 12).
 - The relaunch's foreground behaviour (owner check 5).
+- A Debug build's M9 audio offset now lives in `settings-dev.json`, apart from the installed copy's (a side effect of O2).
 
 **Docs, when built:**
 - README: "Updates and privacy", and one line in "Install".
-- `docs/architecture.md`: a short section, "The update check (M10)", with the check and install diagrams.
+- `docs/architecture.md`: a short section, "The update check (M10)", with the check, install and hand-off diagrams.
 - `CONTRIBUTING.md` "Releasing":
   - **publishing a draft offers it to every GitHub copy within a day**;
   - never re-upload or rename an asset (the checksum and the URLs are a contract);
   - to stop a bad release, unpublish it, and `/releases/latest` falls back to the previous one.
-- AGENTS.md: the dev variables, and "never put a real installer in a dev feed folder".
+- AGENTS.md:
+  - the dev variables and the dev files;
+  - the internal `--after-update` flag;
+  - "never put a real installer in a dev feed folder".
