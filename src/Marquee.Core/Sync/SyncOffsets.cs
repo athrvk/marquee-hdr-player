@@ -17,6 +17,14 @@ public static class SyncOffsets
     public static readonly TimeSpan SubtitleStep = TimeSpan.FromMilliseconds(100), SubtitleLimit = TimeSpan.FromSeconds(30),
         SubtitleBuiltInEarliest = TimeSpan.FromSeconds(-1);
 
+    /// <summary>
+    /// Rounds a stored offset's milliseconds into a TimeSpan after clamping them to ±1,000,000 ms. A store file may hold
+    /// anything, and <see cref="TimeSpan.FromMilliseconds(double)"/> and the rounding below throw near the TimeSpan limits.
+    /// </summary>
+    public static TimeSpan FromStoredMilliseconds(double ms) => TimeSpan.FromMilliseconds(Math.Clamp(ms, -StoredLimitMs, StoredLimitMs));
+
+    private const double StoredLimitMs = 1_000_000;
+
     /// <summary>The audio offset after <paramref name="move"/> from <paramref name="current"/>.</summary>
     public static OffsetStep Audio(TimeSpan current, SyncMove move) =>
         Move(current, move, AudioStep, -AudioLimit, AudioLimit);

@@ -1,3 +1,4 @@
+using Marquee.Core.Sync;
 using System.Collections.ObjectModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -169,7 +170,7 @@ public sealed class ResumeStore(string path, TimeProvider clock, Action<string>?
     private static ReadOnlyDictionary<string, TimeSpan>? ReadOffsets(Dictionary<string, long>? stored)
     {
         var map = stored?.Where(o => !string.IsNullOrEmpty(o.Key) && o.Value != 0)
-            .ToDictionary(o => o.Key, o => TimeSpan.FromTicks(o.Value), StringComparer.Ordinal);
+            .ToDictionary(o => o.Key, o => SyncOffsets.FromStoredMilliseconds(TimeSpan.FromTicks(o.Value).TotalMilliseconds), StringComparer.Ordinal);
         return map is { Count: > 0 } ? map.AsReadOnly() : null;
     }
 

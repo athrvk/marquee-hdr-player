@@ -103,6 +103,6 @@ public sealed class SettingsStore(string path, Action<string>? log = null)
         if (root[AudioOffsetKey] is not JsonValue node || !node.TryGetValue<double>(out var ms) || double.IsNaN(ms))
             return TimeSpan.Zero;
         // Clamp in milliseconds first: TimeSpan.FromMilliseconds throws for a value out of its range.
-        return SyncOffsets.SetAudio(TimeSpan.FromMilliseconds(Math.Clamp(ms, -1_000_000, 1_000_000))).Value;
+        return SyncOffsets.SetAudio(SyncOffsets.FromStoredMilliseconds(ms)).Value;
     }
 }

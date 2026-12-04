@@ -13,6 +13,7 @@ internal sealed class RecordingCueWriter : ICueTrackWriter
     private readonly object _gate = new();
     private readonly List<string> _calls = [];
     private readonly Dictionary<string, CuePlacement> _placed = [];
+    private readonly List<string> _failures = [];
 
     /// <summary>Runs first in every <see cref="Add"/> (a test hook: block, count, or throw).</summary>
     public Action<CuePlacement>? BeforeAdd { get; set; }
@@ -26,7 +27,7 @@ internal sealed class RecordingCueWriter : ICueTrackWriter
         lock (_gate)
         {
             _calls.Add($"add {cue.Id}");
-            _placed.Add(cue.Id, cue);
+            if (!_placed.TryAdd(cue.Id, cue)) _failures.Add($"added {cue.Id} twice");
         }
     }
 
@@ -36,8 +37,21 @@ internal sealed class RecordingCueWriter : ICueTrackWriter
         lock (_gate)
         {
             _calls.Add($"remove {id}");
-            Assert.True(_placed.Remove(id), $"removed {id}, which is not on track {streamIndex}");
+            // Not an Assert: the retimer calls the writer under its own catch, which would swallow a failure here.
+            if (!_placed.Remove(id)) _failures.Add($"removed {id}, which is not on track {streamIndex}");
         }
+    }
+
+    /// <summary>Records a failure from inside a writer callback, for <see cref="AssertNoFailures"/> to report in the test body.</summary>
+    public void Fail(string what)
+    {
+        lock (_gate) _failures.Add(what);
+    }
+
+    /// <summary>Fails the test (from the test body) if a writer callback saw something wrong.</summary>
+    public void AssertNoFailures()
+    {
+        lock (_gate) Assert.Empty(_failures);
     }
 
     public int Calls
@@ -84,6 +98,7 @@ public class CueRetimerTests
     /// <summary>The retimer's ids on the track equal what the writer holds there, and each raw cue is placed once.</summary>
     private static void AssertConsistent(CueRetimer retimer, RecordingCueWriter writer, int stream)
     {
+        writer.AssertNoFailures();
         Assert.Equal(writer.On(stream).Select(p => p.Id).Order(), retimer.IdsOn(stream).Order());
     }
 
@@ -189,6 +204,7 @@ public class CueRetimerTests
         Assert.Equal((TimeSpan.Zero, S(0.5)), (placed.Start, placed.Duration));
         Assert.Equal(S(0.5), Info(placed.Id).Start);
         Assert.Equal(S(0.5), placed.Raw.Start);
+        writer.AssertNoFailures();
 
         // A picture cue straddling the origin keeps its content start, picture id and open-ended mark in its id too.
         var picture = SubtitleCue.FromPicture(U, S(-2), null, 7, clear: false);
@@ -292,6 +308,7 @@ public class CueRetimerTests
         Assert.Equal(calls, writer.Calls);
         Assert.False(run.Done);
         retimer.Close(); // a second close does nothing
+        writer.AssertNoFailures();
     }
 
     [Fact]
@@ -316,7 +333,8 @@ public class CueRetimerTests
             if (!entered.IsSet)
             {
                 entered.Set();
-                Assert.True(release.Wait(Guard.HangGuard), "hung: the test never released the writer");
+                // Recorded, not asserted: the retimer swallows what the writer throws. Checked in the test body below.
+                if (!release.Wait(Guard.HangGuard)) writer.Fail("hung: the test never released the writer");
             }
         };
         writer.BeforeRemove = (_, id) => Check($"remove {id}");
@@ -335,6 +353,7 @@ public class CueRetimerTests
         retimer.Add(Cue(500));
         Assert.False(retimer.Step(run));
         Assert.Empty(late);
+        writer.AssertNoFailures();
     }
 
     [Fact]
@@ -382,6 +401,7 @@ public class CueRetimerTests
 
         Assert.All(perStep, n => Assert.InRange(n, 1, 2 * CueRetimer.ChunkSize));
         Assert.Equal(new[] { 64, 64, 64, 8 }, perStep);
+        writer.AssertNoFailures();
     }
 
     [Fact]

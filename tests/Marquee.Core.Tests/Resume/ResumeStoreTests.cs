@@ -243,6 +243,25 @@ public class ResumeStoreTests : IDisposable
     }
 
     [Fact]
+    public void A_tampered_offset_is_clamped_on_load_and_never_throws_downstream()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(FilePath,
+            "{\"Entries\":[{\"FileName\":\"Northbound.S01E03.mkv\",\"Length\":1234,\"PositionTicks\":1,\"DurationTicks\":2,"
+            + $"\"LastPlayed\":\"2026-01-01T00:00:00+00:00\",\"SubtitleOffsets\":{{\"stream:3\":{long.MaxValue},\"file:a.srt\":{long.MinValue}}}}}]}}");
+
+        var loaded = new ResumeStore(FilePath, _clock).Get(Film)!.SubtitleOffsets!;
+        Assert.Equal(TimeSpan.FromMilliseconds(1_000_000), loaded["stream:3"]);
+        Assert.Equal(TimeSpan.FromMilliseconds(-1_000_000), loaded["file:a.srt"]);
+
+        // the book's Load and Stored path rounds and clamps them without an OverflowException
+        var book = new Marquee.Core.Sync.SubtitleOffsetBook();
+        book.Load(loaded);
+        Assert.Equal(Marquee.Core.Sync.SyncOffsets.SubtitleLimit, book.Wanted("stream:3"));
+        Assert.Equal(-Marquee.Core.Sync.SyncOffsets.SubtitleLimit, book.Wanted("file:a.srt"));
+    }
+
+    [Fact]
     public void Locked_file_does_not_throw()
     {
         Directory.CreateDirectory(_dir);

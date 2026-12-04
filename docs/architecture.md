@@ -906,7 +906,7 @@ flowchart TD
 - **Indexed.** One byte per pixel plus the event's palette. A typical dialogue image is about 150 KB. Picture packets are decoded
   on the pump thread as it demuxes them, so the store holds only the events the pump has read ahead of playback: the cue lead,
   which is bounded by the shorter of the video and audio queues plus Media Foundation's 1 s `BufferTime` (about 1 s on TrueHD and
-  about 5 to 7 s on E-AC-3 or AAC at 24 fps, measured in M9 with the `sync: cue lead` line). M8 said "about half a minute ahead";
+  about 5 to 7 s on E-AC-3 at 24 fps, measured in M9 with the `sync: cue lead` line; only TrueHD and E-AC-3 were measured, and AAC (about 6 s) is the spec's estimate). M8 said "about half a minute ahead";
   that was wrong (corrected in M9). So the cap holds every track's upcoming events with a wide margin, even with 20 picture tracks
   (an estimate from those sizes).
 - **The playhead and the presented track** come from the App: the playhead on each picture cue entered and each landed seek, the
@@ -1219,9 +1219,10 @@ flowchart LR
   (paused)`, `on Play`, `skipped (<why>)`.
 - `core: sync: generation <g>: audio offset <±ms> ms in effect, first audio sample stream <t> served <t> (start <t>)`.
 - `sync: subtitle offset <±ms> ms wanted (<tag>), track <key>`, `sync: subtitle offset <±ms> ms (<tag>), track <key>, epoch <e>: <n>
-  cues re-timed in <ms> ms`, `sync: subtitle offset at the built-in limit (-1000 ms)`, the `saved` / `read` / `flushed` / `kept
+  cues re-timed in <ms> ms` (the tag is `key G`, `key H`, `key Shift+G`, `menu` or `script`; a re-time at an open, a Retry or a
+  late resume key is tagged `(stored)`), `sync: subtitle offset at the built-in limit (-1000 ms)`, the `saved` / `read` / `flushed` / `kept
   for this session` lines.
-- `sync: cue lead <s> s (sink read position − playback position)` (`--log` only).
+- `sync: cue lead <s.f> s (sink read position - playback position)` (`--log` only).
 - `core: chapters: <n> (first "<title>" at <t>)` or `chapters: none`; `chapter: <next|prev|menu|script> -> <i> / <n> "<title>" at <t>
   (from <t>)` (with `(no seek: within 0.5 s)` for a no-op), `chapter: last chapter`, `chapter: keys ignored (<why>)`.
 - Debug: `dev script: <n> audio offset … in effect|held (paused)|not applied (…)|staged (nowait…)`, `dev script: <n> subtitle

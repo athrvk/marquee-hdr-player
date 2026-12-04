@@ -289,6 +289,16 @@ M9 adds an audio offset, applied by one resync seek per settled change, and a su
   above (at least 5 s) would lift the floor. The measured TrueHD lead (1.0 to 1.2 s) leaves the floor almost no margin: at −1 s, a
   line can reach Media Foundation just as it should show, so the start of a short line may be cut. This is owner check 5.
 
+- **Small subtitle-offset edges (M9 final review).** None is worth a change now:
+  - Suspect re-entry of a cue at 0 with a negative offset ignores the origin clamp; the effect is one picture line at 0 at most.
+  - A G/H press that leaves the value unchanged (at a limit) cancels a pending save. The value is saved at the next close, replace
+    or Retry, so it is lost only if the process is killed. `TrySave` also writes `resume.json` under the lock a press needs, so the
+    UI waits for one small file write at worst.
+  - PCM can be served below 0 when a seek lands on a negative-start keyframe before a start clamped to 0 (`SeekGate`). This predates
+    M9: video is already served below 0 there.
+  - A picture cue that an earlier negative Δs dropped and a later run re-adds doesn't call `NotePictureAdded` again, so the image
+    store's eviction playhead doesn't know it (eviction order only; the same class as the M8 note on late cue-entered events).
+
 ### Chapters
 
 - **A start-offset Matroska file's duration includes the start offset.** Matroska stores the last timestamp, so a file whose
@@ -307,6 +317,9 @@ M9 adds an audio offset, applied by one resync seek per settled change, and a su
 
 ### Tests
 
+- **Gaps in the M9 tests.** There is no MPEG-TS source test with a non-zero `StartPosition` for the audio shift. The open cut on a
+  phantom (before the first seek) is untested. Nothing asserts that `ChapterList.From`'s duration equals `Mss.Duration` (they are
+  equal by construction today).
 - **A lead on the unnamed flakes above.** Two full suites run at once (for example in two worktrees) share the `%TEMP%` synthetic-clip
   folder, and one fails with access denied on `File.Move` (M9 Task 5; the "Tests" note under M8). Run one suite at a time; a
   failure on a lone run is a real finding.

@@ -652,6 +652,6 @@ public sealed partial class MainWindow
             return;
         _cueLeadAt = (p, position);
         AppLog.Detail(string.Create(CultureInfo.InvariantCulture,
-            $"sync: cue lead {(read - position).TotalSeconds:0.0} s (sink read position \u2212 playback position)"));
+            $"sync: cue lead {(read - position).TotalSeconds:0.0} s (sink read position - playback position)"));
     }
 }

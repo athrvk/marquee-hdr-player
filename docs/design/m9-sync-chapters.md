@@ -669,7 +669,7 @@ quit
 | `sync: audio offset <±ms> wanted (<key\|menu\|script>)`, `… saved`, `… read: <±ms>` | A change, its save, the value read at open |
 | `sync: audio resync seek to <t> for <±ms>`, `sync: audio resync not needed (bound by <seek\|switch>)`, `sync: audio resync after the landing`, `sync: audio resync held (paused)`, `sync: audio resync on Play`, `sync: audio resync skipped (finished; the next seek applies it)` | The settle outcome |
 | `sync: generation <g>: audio offset <±ms> in effect, first audio sample stream <t> served <t> (start <t>)` | The first audio sample of a generation with Δa ≠ 0, or after a change |
-| `sync: subtitle offset <±ms> (<key\|menu\|script\|stored>), track <stream:n\|file:name>, epoch <e>: <n> cues re-timed in <ms> ms`, `sync: subtitle offset at the built-in limit (-1000 ms)`, `sync: subtitle offsets kept for this session (no resume key)`, `sync: cue lead <s> s (sink read position − playback position)` | A re-time; the clamp; the lead measurement (`--log`) |
+| `sync: subtitle offset <±ms> (<key\|menu\|script\|stored>), track <stream:n\|file:name>, epoch <e>: <n> cues re-timed in <ms> ms`, `sync: subtitle offset at the built-in limit (-1000 ms)`, `sync: subtitle offsets kept for this session (no resume key)`, `sync: cue lead <s> s (sink read position - playback position)` | A re-time; the clamp; the lead measurement (`--log`) |
 | `chapters: <n> (first "<title>" at <t>)`, `chapters: none` | Open |
 | `chapter: <next\|prev\|menu\|script> -> <i> / <n> "<title>" at <t> (from <t>)`, `chapter: last chapter`, `chapter: keys ignored (<why>)` | Navigation |
 
@@ -941,8 +941,8 @@ Tests: `CueIdTests`, `CueRetimerTests`, `CueRouterOffsetTests` (and one case in 
   never stopped by it: that would leave a track half re-timed.
 - **Content starts in ids (pre-flight F24).** The id now carries the cue's content start, before the shift and the clamp. A cue
   that straddles the origin therefore has a negative id start where M8 wrote 0: "today's ids stay byte-identical" holds for every
-  cue that starts at or after 0. M8's "event and clear both clamped to 0" tie no longer ties (the clear starts later), and it still
-  shows nothing (`The_M8_origin_tie_still_shows_the_clear`).
+  cue that starts at or after 0. Picture cues are still clamped to the origin, so M8's "event and clear both clamped to 0" tie can still happen; the router breaks
+  it by picture id (the clear, read later, has the higher id), and it still shows nothing (`The_M8_origin_tie_still_shows_the_clear`).
 - **F10.** `Add_places_at_the_tracks_offset_and_epoch` is split: before any `Begin`, a cue at 5 s is placed at 5 s with no `:e`
   part (`Add_before_any_Begin_places_at_offset_0_and_epoch_0`); after `Begin(track, +2 s)`, at 7 s with id start 5 s and epoch 1.
 - **F11.** M8's skip and suspect cases are one `[Theory]` each in `CueRouterOffsetTests`, over Δs = +2 s and −1 s, with real

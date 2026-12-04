@@ -38,8 +38,8 @@ public enum PictureEntry
 /// <b>Picture cues</b> (<see cref="EnterPicture"/>): of the track's active picture cues, the one with the latest start wins
 /// (Media Foundation can re-enter cues out of order after a seek, so entry order could leave an old image up). On equal starts
 /// the higher <see cref="SubtitleCue.PictureId"/> wins, never the one entered last: ids follow read order, and Media
-/// Foundation's enter order at equal times is unspecified. (M8's case, an event and its clear both clamped to the origin, no
-/// longer ties: the ids keep their content starts, and the clear, read later, starts later.) A winning clear shows nothing.
+/// Foundation's enter order at equal times is unspecified. (Picture cues are still clamped to the origin, so M8's case, an event and its clear both
+/// at the origin, can still tie; the higher picture id breaks it, and the clear, read later, has the higher id.) A winning clear shows nothing.
 /// Entering a cue drops the same id and every open-ended cue with an earlier start; an open-ended cue that enters with an
 /// earlier start than an active cue is dropped at once. An event replaces the previous one, never joins it.
 /// </para>
