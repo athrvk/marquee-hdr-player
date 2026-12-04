@@ -8,7 +8,8 @@ public class DisplayAwakeTests
     sealed class FakeRequest : IAwakeRequest
     {
         public int Holds, Releases;
-        public void Hold() => Holds++;
+        public bool Succeeds = true;
+        public bool Hold() { Holds++; return Succeeds; }
         public void Release() => Releases++;
     }
 
@@ -24,6 +25,8 @@ public class DisplayAwakeTests
     [InlineData(MediaStatus.Playing, true, false, "minimised")]
     [InlineData(MediaStatus.Paused, false, false, "paused")]
     [InlineData(MediaStatus.Stopped, false, false, "ended or failed")]
+    [InlineData(MediaStatus.Paused, true, false, "paused")]
+    [InlineData(MediaStatus.Stopped, true, false, "ended or failed")]
     [InlineData(MediaStatus.Closed, false, false, "no item")]
     [InlineData(MediaStatus.Closed, true, false, "no item")]
     public void Decides(MediaStatus status, bool minimised, bool hold, string reason) =>
@@ -73,6 +76,48 @@ public class DisplayAwakeTests
         Assert.Equal(1, request.Holds);
         Assert.Equal(1, request.Releases);
         Assert.Equal("display: released (closing)", log[^1]);
+    }
+
+    [Fact]
+    public void FailedHoldIsNotHeldRetriesAndLogsOnce()
+    {
+        var (awake, request, log) = Make();
+        request.Succeeds = false;
+        awake.Evaluate(MediaStatus.Playing, false);
+        awake.Evaluate(MediaStatus.Playing, false);
+        Assert.False(awake.Held);
+        Assert.Equal(2, request.Holds);
+        Assert.Equal(["display: keep awake failed (SetThreadExecutionState returned 0)"], log);
+        request.Succeeds = true;
+        awake.Evaluate(MediaStatus.Playing, false);
+        Assert.True(awake.Held);
+        Assert.Equal("display: kept awake (playing)", log[^1]);
+    }
+
+    [Fact]
+    public void ScreenSaverIsBlockedOnlyWhileHeldAndLoggedOncePerPeriod()
+    {
+        var (awake, _, log) = Make();
+        Assert.False(awake.ShouldBlockScreenSaver());
+        awake.Evaluate(MediaStatus.Playing, false);
+        Assert.True(awake.ShouldBlockScreenSaver());
+        Assert.True(awake.ShouldBlockScreenSaver());
+        awake.Evaluate(MediaStatus.Paused, false);
+        Assert.False(awake.ShouldBlockScreenSaver());
+        awake.Evaluate(MediaStatus.Playing, false);
+        Assert.True(awake.ShouldBlockScreenSaver());
+        Assert.Equal(2, log.Count(l => l == "display: screen saver blocked"));
+    }
+
+    [Fact]
+    public void MediaStatusFromTheScreenState()
+    {
+        static ScreenState S(Card card) => new(card, false, false, false, false, null, null);
+        Assert.Equal(MediaStatus.Closed, MediaControlsModel.From(false, S(Card.None), false).Status);
+        Assert.Equal(MediaStatus.Playing, MediaControlsModel.From(true, S(Card.None), false).Status);
+        Assert.Equal(MediaStatus.Paused, MediaControlsModel.From(true, S(Card.Paused), false).Status);
+        Assert.Equal(MediaStatus.Stopped, MediaControlsModel.From(true, S(Card.Finished), true).Status);
+        Assert.Equal(MediaStatus.Stopped, MediaControlsModel.From(true, S(Card.Error), false).Status);
     }
 
     [Fact]

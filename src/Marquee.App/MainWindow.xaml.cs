@@ -64,6 +64,7 @@ public sealed partial class MainWindow : Window
     // Keeps the display awake while playing (UI thread only: the execution state is per thread).
     readonly DisplayAwake _awake = new(new AwakeRequest(), AppLog.Info);
     int _awakeRefreshQueued;
+    ScreenSaverGuard? _saverGuard;
     readonly VolumeKeys _volume;
     PlaybackEnvironment? _env;
     readonly SubtitleOverlay _subtitleOverlay;
@@ -276,6 +277,8 @@ public sealed partial class MainWindow : Window
             _view.TimelineTick += UpdateMediaTimeline;
         }
         _screen.Changed += QueueAwakeRefresh;
+        _view.TimelineTick += RefreshAwake; // a safety net: a missed minimise or restore heals within a tick (transitions only)
+        _saverGuard = new ScreenSaverGuard(_hwnd, _awake.ShouldBlockScreenSaver);
         Closed += OnClosed;
         AppWindow.Changed += OnAppWindowChanged;
         ToggleFullscreen();
@@ -1072,9 +1075,7 @@ public sealed partial class MainWindow : Window
     {
         Interlocked.Exchange(ref _awakeRefreshQueued, 0);
         if (_closed) return;
-        var state = _screen.State;
-        var status = MediaControlsModel.From(
-            hasItem: _launch?.Source is not null, state.Card, paused: state.Card == Card.Paused, nextAvailable: false).Status;
+        var status = MediaControlsModel.From(hasItem: _launch?.Source is not null, _screen.State, nextAvailable: false).Status;
         _awake.Evaluate(status, IsIconic(_hwnd));
     }
 
@@ -1088,8 +1089,7 @@ public sealed partial class MainWindow : Window
         Interlocked.Exchange(ref _mediaRefreshQueued, 0);
         if (_closed || _media is null) return;
         var state = _screen.State;
-        _media.Update(MediaControlsModel.From(
-            hasItem: _launch?.Source is not null, state.Card, paused: state.Card == Card.Paused, nextAvailable: _next is not null));
+        _media.Update(MediaControlsModel.From(hasItem: _launch?.Source is not null, state, nextAvailable: _next is not null));
         var display = MediaControlsModel.Display(_title);
         _media.SetTitle(display.Title, display.Subtitle);
         UpdateMediaTimeline(); // a pause freezes the position: the flyout gets where it stopped
@@ -3356,6 +3356,8 @@ public sealed partial class MainWindow : Window
         Teardown("display awake release", () =>
         {
             _screen.Changed -= QueueAwakeRefresh;
+            _view.TimelineTick -= RefreshAwake;
+            _saverGuard?.Dispose();
             _awake.Close();
         });
         // The final resume save (on the UI thread, the one store write that is), then no more timer saves; before the player

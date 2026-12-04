@@ -14,7 +14,7 @@ sealed class AwakeRequest : IAwakeRequest
     [DllImport("kernel32.dll")]
     static extern uint SetThreadExecutionState(uint flags);
 
-    public void Hold() => SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    public bool Hold() => SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) != 0;
 
     public void Release() => SetThreadExecutionState(ES_CONTINUOUS);
 }

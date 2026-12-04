@@ -3,8 +3,8 @@ namespace Marquee.Core.Playback;
 /// <summary>Holds and releases the request that keeps the display and the system awake (Windows: an execution state).</summary>
 public interface IAwakeRequest
 {
-    /// <summary>Keeps the display and the system awake until <see cref="Release"/>.</summary>
-    void Hold();
+    /// <summary>Keeps the display and the system awake until <see cref="Release"/>. False when Windows refused.</summary>
+    bool Hold();
 
     /// <summary>Lets Windows blank the display and sleep again.</summary>
     void Release();
@@ -19,7 +19,7 @@ public interface IAwakeRequest
 /// </summary>
 public sealed class DisplayAwake(IAwakeRequest request, Action<string> log)
 {
-    private bool _held, _closed;
+    private bool _held, _closed, _saverLogged, _failedLogged;
 
     /// <summary>The display is being kept awake.</summary>
     public bool Held => _held;
@@ -53,11 +53,40 @@ public sealed class DisplayAwake(IAwakeRequest request, Action<string> log)
         _closed = true;
     }
 
+    /// <summary>
+    /// A screen saver or monitor-power request reached the window (a WM_SYSCOMMAND): true to swallow it, which is while the
+    /// display is held. Logged once per held period.
+    /// </summary>
+    public bool ShouldBlockScreenSaver()
+    {
+        if (!_held) return false;
+        if (!_saverLogged)
+        {
+            _saverLogged = true;
+            log("display: screen saver blocked");
+        }
+        return true;
+    }
+
     private void Apply(bool hold, string reason)
     {
         if (hold == _held) return;
-        if (hold) request.Hold();
-        else request.Release();
+        if (hold)
+        {
+            // A refused Hold is not held: the next evaluation retries; the failure is logged once per run of failures.
+            if (!request.Hold())
+            {
+                if (!_failedLogged) log("display: keep awake failed (SetThreadExecutionState returned 0)");
+                _failedLogged = true;
+                return;
+            }
+            _failedLogged = false;
+        }
+        else
+        {
+            request.Release();
+            _saverLogged = false;
+        }
         _held = hold;
         log($"display: {(hold ? "kept awake" : "released")} ({reason})");
     }

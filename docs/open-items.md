@@ -250,6 +250,8 @@ engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
 
 ## Owner acceptance
 
+- Owner check (display awake): with the screen saver at 1 min, play past 1 min full screen and windowed; minimise and restore while playing (expect `display: released (minimised)` then `display: kept awake (playing)`).
+
 - The full-screen toggle hitch (under investigation).
 - A stall while paused, never run in M2 because there was no pause key yet.
 - Not yet run: a file with 20+ subtitle tracks, `--overlay-check` with the panel open, and a non-seekable source.
