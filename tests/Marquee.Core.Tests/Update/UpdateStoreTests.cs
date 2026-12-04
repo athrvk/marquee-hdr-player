@@ -267,6 +267,21 @@ public sealed class UpdateStoreTests : IDisposable
     }
 
     [Fact]
+    public void A_refused_change_on_an_unreadable_file_is_logged_once()
+    {
+        var store = Store();
+        Assert.True(store.Change(s => s with { NoticeShown = true }));
+        using (new FileStream(File_, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.False(store.Change(s => s with { SkippedVersion = "0.10.1" }));
+            Assert.False(store.Change(s => s with { SkippedVersion = "0.10.2" }));
+            Assert.False(store.Change(s => s with { SkippedVersion = "0.10.3" }));
+        }
+        // The app logs every store line: a file held for a whole session must not repeat it at each calm moment.
+        Assert.Equal(1, _log.Count(l => l == "update: state not saved (unreadable)"));
+    }
+
+    [Fact]
     public void A_failed_save_returns_false_and_logs_the_type_only()
     {
         // The target path is a directory, so the replace fails.

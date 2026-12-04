@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Marquee.Core;
 using Marquee.Core.Launch;
+using Marquee.Core.Update;
 using Microsoft.UI.Dispatching;
 using Microsoft.Windows.AppLifecycle;
 using Windows.ApplicationModel.Activation;
@@ -21,6 +22,13 @@ namespace Marquee.App;
 /// source. A source that still arrives after that (a launch that found this process just before the key went) starts one at
 /// once. Never in a check mode: such a process never listens.
 /// </para>
+/// <para>
+/// Update mode (M10, design "Launch, and why Marquee has exited first"; ruling U16): from <see cref="PrepareUpdate"/> until
+/// <see cref="TryCommitUpdate"/> decides, <see cref="FinishClosing"/> neither releases the key nor marks the close done, so a
+/// source that arrives at any point before the decision is kept (the newest wins) and cancels the update. Once committed, every
+/// source goes to the hand-off route (<c>update-handoff.json</c>) before any drop branch, until the process exits or
+/// <see cref="AbandonUpdate"/> releases the key.
+/// </para>
 /// </summary>
 static class SingleInstance
 {
@@ -32,6 +40,9 @@ static class SingleInstance
     static int _formatLogged;
     static bool _listening, _closing, _closingDone, _keyReleased, _activatedWhileClosing;
     static string? _closingSource;
+    // Update mode: prepared and not yet decided; and, once committed, where a source goes instead of a relaunch.
+    static bool _updatePrepared, _keyKeptLogged;
+    static Action<string>? _handoff;
     // Unpackaged (no package identity): a redirected Launch activation's arguments are the whole command line, exe first.
     static readonly bool Unpackaged = !PackageIdentity.HasIdentity();
 
@@ -69,8 +80,23 @@ static class SingleInstance
     }
 
     /// <summary>
+    /// The window is about to close for an update (UI thread, just before <c>Close()</c>). From here on a source is kept, never
+    /// posted to the window, and <see cref="FinishClosing"/> keeps the key until <see cref="TryCommitUpdate"/> decides.
+    /// </summary>
+    public static void PrepareUpdate()
+    {
+        lock (Gate)
+        {
+            _updatePrepared = true;
+            // A source posted to the window now could land after its teardown, or never run once the dispatcher stops.
+            _closing = true;
+        }
+    }
+
+    /// <summary>
     /// The window's teardown is done (UI thread, last thing): the instance key is released, so a new launch owns it rather
-    /// than redirecting here; then a kept source is started in a new Marquee. Only when this process owns the key.
+    /// than redirecting here; then a kept source is started in a new Marquee. Only when this process owns the key. In update
+    /// mode nothing is decided here: the key and any kept source wait for <see cref="TryCommitUpdate"/>.
     /// </summary>
     public static void FinishClosing()
     {
@@ -79,17 +105,15 @@ static class SingleInstance
         {
             if (!_listening || _closingDone) return;
             _closing = true;
+            if (_updatePrepared)
+            {
+                // Not done: KeepLocked keeps the newest source until the commit, which then cancels the update and relaunches it.
+                if (!_keyKeptLogged) AppLog.Info("single instance: the key is kept for the update");
+                _keyKeptLogged = true;
+                return;
+            }
             _closingDone = true;
-            try
-            {
-                AppInstance.GetCurrent().UnregisterKey();
-                _keyReleased = true;
-                AppLog.Info("single instance: the key is released");
-            }
-            catch (Exception ex)
-            {
-                AppLog.Error($"single instance: the key could not be released: {ex.GetType().Name}: {ex.Message}");
-            }
+            ReleaseKeyLocked();
             relaunch = _closingSource;
             _closingSource = null;
             if (relaunch is not null && !_keyReleased)
@@ -102,12 +126,123 @@ static class SingleInstance
         if (relaunch is not null) Relaunch(relaunch);
     }
 
-    /// <summary>Under <c>Gate</c>, while closing: keeps the newest source; returns it when it is to be started now.</summary>
+    /// <summary>
+    /// <c>Main</c>, once the window has closed for an update: the one decision, under <c>Gate</c>. A source kept since
+    /// <see cref="PrepareUpdate"/> cancels the update (the key is released and the source relaunched). Otherwise the update is
+    /// committed: the key stays held until the process exits, and every later source goes to <paramref name="handoff"/> (called
+    /// under <c>Gate</c>, so the newest always wins). <see cref="CommitDecision.NotUpdating"/> when the window never prepared the
+    /// update or the key is already gone: an installer must not start while a new launch could own the key and play. A process
+    /// that never took the key (it ran on its own) commits at once: nothing redirects to it. Never throws.
+    /// </summary>
+    public static CommitDecision TryCommitUpdate(Action<string> handoff)
+    {
+        string? relaunch = null;
+        CommitDecision decision;
+        lock (Gate)
+        {
+            if (!_listening)
+            {
+                _handoff = handoff;
+                AppLog.Info("single instance: the update is committed (this process never owned the key)");
+                return CommitDecision.Committed;
+            }
+            if (!_updatePrepared || _keyReleased)
+            {
+                AppLog.Warn("single instance: the update was not prepared before the close, nothing committed");
+                return CommitDecision.NotUpdating;
+            }
+            _updatePrepared = false;
+            _closingDone = true;
+            decision = UpdateHandoff.Commit(installRequested: true, _closingSource);
+            if (decision == CommitDecision.Committed)
+            {
+                _handoff = handoff;
+                AppLog.Info("single instance: the update is committed, the key is held until exit and later launches are handed off");
+            }
+            else
+            {
+                ReleaseKeyLocked();
+                relaunch = _closingSource;
+                _closingSource = null;
+                if (!_keyReleased)
+                {
+                    // A new Marquee would only redirect back to this one, which is exiting.
+                    AppLog.Warn("activation: a launch that arrived while closing is dropped (the key is still held)");
+                    relaunch = null;
+                }
+            }
+        }
+        if (relaunch is not null) Relaunch(relaunch);
+        return decision;
+    }
+
+    /// <summary>
+    /// <c>Main</c>, after a commit, when no installer will run (the pending record wasn't saved, or the start failed): under
+    /// <c>Gate</c>, the hand-off route is cleared, the key released, and <paramref name="takeHandedOff"/> read (inside the lock,
+    /// so no later arrival can be relaunched ahead of it); then its source, if any, is relaunched. Later arrivals relaunch at once.
+    /// Never throws.
+    /// </summary>
+    public static void AbandonUpdate(Func<string?> takeHandedOff)
+    {
+        string? relaunch = null;
+        lock (Gate)
+        {
+            _handoff = null;
+            _updatePrepared = false;
+            if (_listening)
+            {
+                _closing = true;
+                _closingDone = true;
+                if (!_keyReleased) ReleaseKeyLocked();
+            }
+            try { relaunch = takeHandedOff(); }
+            catch (Exception ex) { AppLog.Error($"update: the handed-off source could not be read: {ex.GetType().Name}: {ex.Message}"); }
+            if (relaunch is not null && _listening && !_keyReleased)
+            {
+                AppLog.Warn("activation: a launch handed off during the update is dropped (the key is still held)");
+                relaunch = null;
+            }
+        }
+        if (relaunch is not null) Relaunch(relaunch);
+    }
+
+    /// <summary>Under <c>Gate</c>: releases the instance key, so a new launch owns it rather than redirecting here.</summary>
+    static void ReleaseKeyLocked()
+    {
+        try
+        {
+            AppInstance.GetCurrent().UnregisterKey();
+            _keyReleased = true;
+            AppLog.Info("single instance: the key is released");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"single instance: the key could not be released: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Under <c>Gate</c>, while closing: keeps the newest source; returns it when it is to be started now. After an update's
+    /// commit, a source goes to the hand-off route first, before any branch that could drop it.
+    /// </summary>
     static string? KeepLocked(LaunchArgs? args)
     {
         if (args?.Source is not { } source)
         {
             AppLog.Info("activation: redirected while closing, no source");
+            return null;
+        }
+        if (_handoff is { } route)
+        {
+            try
+            {
+                route(source);
+                AppLog.Info("activation: redirected during the update, handed off to the reopened Marquee");
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error($"activation: the hand-off failed: {ex.GetType().Name}: {ex.Message}");
+            }
             return null;
         }
         if (_closingDone)

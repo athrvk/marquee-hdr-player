@@ -81,6 +81,21 @@ public sealed class UpdateDownloaderTests : IDisposable
     }
 
     [Fact]
+    public async Task Every_asset_request_carries_exactly_one_user_agent()
+    {
+        var body = Bytes(300);
+        Serve(body);
+        await Run(Offer(body.Length));
+        var requests = _fake.Requests;
+        Assert.Equal(2, requests.Count);
+        foreach (var req in requests)
+        {
+            Assert.Equal("Marquee", req.Headers.UserAgent.ToString()); // the shared client's default, no version
+            Assert.Single(req.Headers.GetValues("User-Agent"));
+        }
+    }
+
+    [Fact]
     public async Task Without_a_digest_the_log_names_only_the_sums()
     {
         var body = Bytes(300);

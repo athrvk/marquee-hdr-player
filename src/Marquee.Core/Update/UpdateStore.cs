@@ -48,6 +48,7 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
     private static partial Regex Sha256Pattern();
 
     private readonly object _gate = new();
+    private bool _unreadableRefusalLogged; // under _gate
 
     /// <summary>Opens the file for reading; a seam for tests, which make it throw odd exception types.</summary>
     internal Func<string, Stream> OpenRead { get; init; } =
@@ -64,7 +65,7 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
 
     /// <summary>
     /// Applies <paramref name="change"/> to the current state and saves it. False, and logged, when the file can't be read
-    /// (never overwritten) or can't be written. Never throws.
+    /// (never overwritten; that refusal is logged once per store) or can't be written. Never throws.
     /// </summary>
     public bool Change(Func<UpdateState, UpdateState> change)
     {
@@ -72,7 +73,9 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
         {
             if (!TryRead(out var current))
             {
-                log?.Invoke("update: state not saved (unreadable)");
+                // Once per store (one per process): a file held for a whole session would repeat it at every calm moment.
+                if (!_unreadableRefusalLogged) log?.Invoke("update: state not saved (unreadable)");
+                _unreadableRefusalLogged = true;
                 return false;
             }
             // Per process, so two Marquee processes changing the file at once never share a temp file.

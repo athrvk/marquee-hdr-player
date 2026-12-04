@@ -8,9 +8,17 @@ namespace Marquee.Core.Update;
 /// </summary>
 public static class UpdateHttp
 {
-    /// <summary>A client over <paramref name="handler"/>, which the caller owns (it is not disposed with the client).</summary>
+    /// <summary>
+    /// A client over <paramref name="handler"/>, which the caller owns (it is not disposed with the client). Every request carries
+    /// the feed's <c>User-Agent: Marquee</c>, the downloader's asset GETs included; a request that sets its own keeps that one
+    /// (a default header is never added twice).
+    /// </summary>
     public static HttpClient CreateClient(HttpMessageHandler handler)
-        => new(handler, disposeHandler: false) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+    {
+        var client = new HttpClient(handler, disposeHandler: false) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(GitHubReleaseFeed.UserAgent);
+        return client;
+    }
 
     /// <summary>The real handler: no automatic redirects, no cookies.</summary>
     public static HttpMessageHandler CreateHandler()
