@@ -49,6 +49,10 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
 
     private readonly object _gate = new();
 
+    /// <summary>Opens the file for reading; a seam for tests, which make it throw odd exception types.</summary>
+    internal Func<string, Stream> OpenRead { get; init; } =
+        p => new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+
     /// <summary>The file this store reads and writes.</summary>
     public string Path { get; } = path;
 
@@ -71,7 +75,8 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
                 log?.Invoke("update: state not saved (unreadable)");
                 return false;
             }
-            var temp = Path + ".tmp";
+            // Per process, so two Marquee processes changing the file at once never share a temp file.
+            var temp = $"{Path}.{Environment.ProcessId}.tmp";
             try
             {
                 var next = change(current);
@@ -110,14 +115,16 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
         {
             if (!File.Exists(Path)) return true;
             // Sharing that allows another process's replace (File.Move over the file needs delete access).
-            using var stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var stream = OpenRead(Path);
             using var reader = new StreamReader(stream);
             text = reader.ReadToEnd();
         }
         catch (FileNotFoundException) { return true; }
         catch (DirectoryNotFoundException) { return true; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex)
         {
+            // Any other type (a bad path: ArgumentException, NotSupportedException, PathTooLongException ...) is "could not read",
+            // never "missing": a change then refuses instead of overwriting.
             log?.Invoke($"update: state unreadable ({ex.GetType().Name})");
             return false;
         }
@@ -158,7 +165,8 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
     private static DateTimeOffset? ParseDate(string? s)
         => s is not null && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var d) ? d : null;
 
-    private static string? Version(string? s) => ReleaseVersion.TryParse(s, out _) ? s : null;
+    // Normalised through ReleaseVersion, so a hand-edited "v0.10.1" or "00.10.1" compares equal to "0.10.1" later.
+    private static string? Version(string? s) => ReleaseVersion.TryParse(s, out var v) ? v.ToString() : null;
 
     private static string? Hex(string? s) => s is not null && Sha256Pattern().IsMatch(s) ? s.ToLowerInvariant() : null;
 
@@ -215,7 +223,8 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
         if (o is null) return null;
         var map = new Dictionary<string, int>();
         foreach (var (key, node) in o)
-            if (Version(key) is not null && node is JsonValue v && v.TryGetValue<int>(out var n) && n > 0) map[key] = n;
+            if (Version(key) is { } version && node is JsonValue v && v.TryGetValue<int>(out var n) && n > 0)
+                map[version] = map.TryGetValue(version, out var seen) ? Math.Max(seen, n) : n;
         return map.Count == 0 ? null : map;
     }
 

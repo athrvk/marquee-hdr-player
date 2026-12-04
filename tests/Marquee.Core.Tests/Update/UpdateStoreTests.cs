@@ -100,9 +100,9 @@ public sealed class UpdateStoreTests : IDisposable
         var store = Store();
         Assert.True(store.Change(s => s with { NoticeShown = true }));
         Assert.True(File.Exists(File_));
-        Assert.False(File.Exists(File_ + ".tmp"));
+        Assert.Empty(Directory.GetFiles(_dir, "*.tmp"));
         Assert.True(store.Change(s => s with { SkippedVersion = "0.10.1" }));
-        Assert.False(File.Exists(File_ + ".tmp"));
+        Assert.Empty(Directory.GetFiles(_dir, "*.tmp"));
         Assert.False(File.Exists(File_ + ".bak"));
     }
 
@@ -210,6 +210,57 @@ public sealed class UpdateStoreTests : IDisposable
         Assert.NotNull(l);
         Assert.Null(l!.Setup);
         Assert.NotNull(l.Sums);
+    }
+
+    [Theory]
+    [InlineData(typeof(ArgumentException))]
+    [InlineData(typeof(NotSupportedException))]
+    [InlineData(typeof(PathTooLongException))]
+    [InlineData(typeof(InvalidOperationException))]
+    public void An_unexpected_read_exception_is_unreadable_never_missing(Type type)
+    {
+        var store = Store();
+        Assert.True(store.Change(s => s with { NoticeShown = true }));
+        var before = File.ReadAllBytes(File_);
+        var odd = new UpdateStore(File_, _log.Add) { OpenRead = _ => throw (Exception)Activator.CreateInstance(type)! };
+        Assert.False(odd.Load().NoticeShown);
+        Assert.False(odd.Change(s => s with { SkippedVersion = "0.10.1" }));
+        Assert.Equal(before, File.ReadAllBytes(File_));
+        Assert.Contains(_log, l => l.StartsWith("update: state unreadable ("));
+    }
+
+    [Fact]
+    public void A_bad_path_never_throws_on_load_or_change()
+    {
+        var store = new UpdateStore(Path.Combine(_dir, "bad name.json"), _log.Add);
+        Assert.False(store.Load().NoticeShown);
+        Assert.False(store.Change(s => s with { NoticeShown = true }));
+    }
+
+    [Fact]
+    public void The_temp_file_is_per_process()
+    {
+        // A temp file left by another process is never touched, and never collides with this process's own.
+        var other = File_ + "." + (Environment.ProcessId + 1) + ".tmp";
+        File.WriteAllText(other, "theirs");
+        Assert.True(Store().Change(s => s with { NoticeShown = true }));
+        Assert.Equal("theirs", File.ReadAllText(other));
+        Assert.True(Store().Load().NoticeShown);
+    }
+
+    [Fact]
+    public void Stored_versions_are_normalised_on_load()
+    {
+        File.WriteAllText(File_,
+            "{\"skippedVersion\":\"v0.10.1\",\"failedInstalls\":{\"00.10.2\":2,\"v0.10.2\":1},"
+            + "\"readyInstaller\":{\"version\":\"v0.10.1\",\"file\":\"Marquee-0.10.1-setup.exe\",\"sha256\":\"" + Hex("x") + "\",\"size\":5},"
+            + "\"pendingInstall\":{\"version\":\"00.10.1\",\"fromVersion\":\"v0.10.0\",\"marqueePid\":3,\"marqueeStart\":5}}");
+        var s = Store().Load();
+        Assert.Equal("0.10.1", s.SkippedVersion);
+        Assert.Equal(2, s.FailedCount("0.10.2"));
+        Assert.Equal("0.10.1", s.Ready!.Version);
+        Assert.Equal("0.10.1", s.Pending!.Version);
+        Assert.Equal("0.10.0", s.Pending.FromVersion);
     }
 
     [Fact]
