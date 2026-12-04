@@ -139,6 +139,55 @@ public sealed class UpdateVerdictTests : IDisposable
     }
 
     [Fact]
+    public void A_second_decide_after_a_failure_finds_nothing_and_does_not_count_again()
+    {
+        Record();
+        Assert.Equal(1, Decide("0.10.0")!.Attempt);
+        _log.Clear();
+        Assert.Null(Decide("0.10.0"));
+        Assert.Equal(1, _store.Load().FailedCount("0.10.1"));
+        Assert.Empty(_log);
+    }
+
+    [Fact]
+    public void A_record_cleared_between_the_look_and_the_change_is_not_counted()
+    {
+        Record();
+        var reads = 0;
+        var racing = new UpdateStore(_store.Path, _log.Add)
+        {
+            // The first read is the look at the record. Before the change's read, the other decide finishes its work.
+            OpenRead = p =>
+            {
+                if (++reads == 2) Assert.True(_store.Change(s => s with { Pending = null, Ready = null }));
+                return new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            },
+        };
+        _log.Clear();
+        Assert.Null(UpdateVerdict.Decide(racing, _probe, V("0.10.0"), _log.Add));
+        Assert.Equal(0, _store.Load().FailedCount("0.10.1"));
+        Assert.DoesNotContain(_log, l => l.Contains("did not install", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_different_record_in_place_at_the_change_is_left_alone()
+    {
+        Record();
+        var reads = 0;
+        var racing = new UpdateStore(_store.Path, _log.Add)
+        {
+            OpenRead = p =>
+            {
+                if (++reads == 2) Record("0.10.2");
+                return new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            },
+        };
+        Assert.Null(UpdateVerdict.Decide(racing, _probe, V("0.10.0"), _log.Add));
+        Assert.Equal("0.10.2", _store.Load().Pending!.Version);
+        Assert.Null(_store.Load().FailedInstalls);
+    }
+
+    [Fact]
     public void The_log_lines_show_versions_and_no_paths()
     {
         Record();

@@ -32,12 +32,17 @@ public static class UpdateVerdict
             : runningText == pending.FromVersion ? VerdictKind.Failed
             : VerdictKind.Superseded;
 
+        // Decided on the state the change hands us: another decide (the reopened copy's, or the startup one) may have applied
+        // this outcome since the look above, and applying it twice would count one failed install twice.
         var attempt = 0;
+        var applied = false;
         var saved = store.Change(s =>
         {
-            attempt = kind == VerdictKind.Failed ? s.FailedCount(pending.Version) + 1 : 0;
+            if (s.Pending != pending) return s;
+            applied = true;
             var next = s with { Pending = null, Ready = null };
             if (kind != VerdictKind.Failed) return next;
+            attempt = s.FailedCount(pending.Version) + 1;
             var failed = new Dictionary<string, int>(s.FailedInstalls ?? new Dictionary<string, int>()) { [pending.Version] = attempt };
             return next with { FailedInstalls = failed };
         });
@@ -46,6 +51,8 @@ public static class UpdateVerdict
             log?.Invoke("update: verdict not applied (state unreadable), the record is kept");
             return new VerdictResult(VerdictKind.InstallRunning, pending.Version, pending.FromVersion, 0);
         }
+
+        if (!applied) return null;
 
         switch (kind)
         {
