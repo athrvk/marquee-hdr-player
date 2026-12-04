@@ -69,7 +69,12 @@ public sealed partial class WindowsInstallProbe(bool ignoreMutex = false) : IIns
 
     private static async Task WaitAndDispose(Process p, CancellationToken ct)
     {
-        using (p) await p.WaitForExitAsync(ct).ConfigureAwait(false);
+        using (p)
+        {
+            try { await p.WaitForExitAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception) { /* a handle that can't be waited on reads as exited */ }
+        }
     }
 
     // The process, when it runs now and started at exactly that time; otherwise null (the caller never owns a rejected process).

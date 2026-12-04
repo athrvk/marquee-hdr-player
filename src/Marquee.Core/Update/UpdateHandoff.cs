@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace Marquee.Core.Update;
 
@@ -13,10 +14,16 @@ public enum LaunchRoute { Normal, HandOffAndExit }
 /// <c>update-handoff.json</c>: the newest source that arrived while an install ran, <c>{"source": "..."}</c>. It holds a stream URL
 /// or a path for a few seconds, so it is never logged and every stray temp or backup copy is removed with it.
 /// </summary>
-public sealed class HandoffFile(string path, Action<string>? log = null)
+public sealed partial class HandoffFile(string path, Action<string>? log = null)
 {
     private readonly string _dir = System.IO.Path.GetDirectoryName(path) ?? "";
     private readonly string _name = System.IO.Path.GetFileName(path);
+
+    /// <summary>Whether a process runs; a seam for tests. A temp file of a live process other than this one is never swept.</summary>
+    internal Func<int, bool> IsAlive { get; init; } = ProcessIsAlive;
+
+    /// <summary>Runs after <c>Write</c>'s temp file is written and before it is put in place; a seam for tests.</summary>
+    internal Action? AfterTempWritten { get; init; }
 
     /// <summary>Stores <paramref name="source"/>, replacing any earlier one (the newest wins). False, and logged, on failure. Never throws.</summary>
     public bool Write(string source)
@@ -27,6 +34,7 @@ public sealed class HandoffFile(string path, Action<string>? log = null)
         {
             if (_dir.Length > 0) Directory.CreateDirectory(_dir);
             File.WriteAllText(temp, new JsonObject { ["source"] = source }.ToJsonString());
+            AfterTempWritten?.Invoke();
             AtomicFile.Replace(temp, path);
             log?.Invoke("update: source handed off");
             return true;
@@ -43,7 +51,8 @@ public sealed class HandoffFile(string path, Action<string>? log = null)
     public string? Take()
     {
         // Moved aside first, so a source written while this one is read is kept for the next Take, not lost with the delete.
-        var taken = $"{path}.{Environment.ProcessId}.tmp";
+        // Its own name, so it can never be this process's Write temp.
+        var taken = $"{path}.{Environment.ProcessId}.take.tmp";
         string? source = null;
         try
         {
@@ -57,7 +66,7 @@ public sealed class HandoffFile(string path, Action<string>? log = null)
         }
         catch (FileNotFoundException) { }
         catch (DirectoryNotFoundException) { }
-        catch (Exception ex) { log?.Invoke($"update: hand-off file unreadable, deleted ({ex.GetType().Name})"); }
+        catch (Exception ex) { log?.Invoke($"update: hand-off file not taken or unreadable ({ex.GetType().Name})"); }
         Sweep();
         return source;
     }
@@ -69,7 +78,11 @@ public sealed class HandoffFile(string path, Action<string>? log = null)
         Sweep();
     }
 
-    // Leftovers of a crash hold a source too: "<file>.<pid>.tmp" and the ".bak" a replace leaves.
+    [GeneratedRegex(@"^(?<pid>[0-9]{1,10})(?<kind>\.[A-Za-z]+)?\.tmp\z", RegexOptions.CultureInvariant)]
+    private static partial Regex TempSuffix();
+
+    // Leftovers of a crash hold a source too: "<file>.<pid>[.take].tmp" and the ".bak" a replace leaves. A temp of another live
+    // process is that process's write in flight (a hand-off writer racing this read), and stays.
     private void Sweep()
     {
         try
@@ -77,9 +90,30 @@ public sealed class HandoffFile(string path, Action<string>? log = null)
             try { File.Delete(path + ".bak"); } catch (Exception) { }
             if (!Directory.Exists(_dir)) return;
             foreach (var f in Directory.EnumerateFiles(_dir, _name + ".*.tmp"))
+            {
+                var m = TempSuffix().Match(System.IO.Path.GetFileName(f)[(_name.Length + 1)..]);
+                if (m.Success && int.TryParse(m.Groups["pid"].ValueSpan, out var pid))
+                {
+                    // This process's own temp is a Write in flight, except the one Take moved aside.
+                    var alive = pid == Environment.ProcessId ? m.Groups["kind"].Value != ".take" : IsAlive(pid);
+                    if (alive) continue;
+                }
                 try { File.Delete(f); } catch (Exception) { }
+            }
         }
         catch (Exception) { }
+    }
+
+    private static bool ProcessIsAlive(int pid)
+    {
+        System.Diagnostics.Process p;
+        try { p = System.Diagnostics.Process.GetProcessById(pid); }
+        catch (Exception) { return false; }  // no such process
+        using (p)
+        {
+            try { return !p.HasExited; }
+            catch (Exception) { return true; }  // it exists, but its state can't be read (a protected process): keep its temp
+        }
     }
 }
 
@@ -115,7 +149,8 @@ public static class UpdateHandoff
 
     /// <summary>
     /// The reopened copy plays the newest handed-off source, waits for Setup to exit (an event wait; cancelled with
-    /// <paramref name="ct"/>), then reads once more, so a source written in between is never missed.
+    /// <paramref name="ct"/>), then reads once more, so a source written in between is never missed. A failed wait counts as exited.
+    /// The second <paramref name="play"/> may run on a pool thread.
     /// </summary>
     public static async Task AfterUpdateAsync(PendingInstall? pending, IInstallProbe probe, HandoffFile handoff, Action<string> play, CancellationToken ct)
     {
@@ -126,6 +161,7 @@ public static class UpdateHandoff
             if (probe.WaitForExitAsync(pid, start, ct) is { } exit) await exit.ConfigureAwait(false);
         }
         catch (OperationCanceledException) { return; }
+        catch (Exception) { }  // a failed wait counts as "exited": read again
         if (handoff.Take() is { } later) play(later);
     }
 }

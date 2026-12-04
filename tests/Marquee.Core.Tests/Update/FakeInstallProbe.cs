@@ -8,6 +8,8 @@ internal sealed class FakeInstallProbe : IInstallProbe
     private readonly Dictionary<int, TaskCompletionSource> _exits = [];
 
     public bool Mutex { get; set; }
+    /// <summary>When set, a wait on a running process returns a task faulted with it.</summary>
+    public Exception? WaitFault { get; set; }
     public HashSet<(int Pid, long Start)> Running { get; } = [];
 
     public bool SetupMutexExists() => Mutex;
@@ -17,6 +19,7 @@ internal sealed class FakeInstallProbe : IInstallProbe
     public Task? WaitForExitAsync(int pid, long startFileTimeUtc, CancellationToken ct)
     {
         if (!IsRunning(pid, startFileTimeUtc)) return null;
+        if (WaitFault is not null) return Task.FromException(WaitFault);
         if (!_exits.TryGetValue(pid, out var tcs)) _exits[pid] = tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         ct.Register(() => tcs.TrySetCanceled(ct));
         return tcs.Task;

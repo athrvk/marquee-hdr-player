@@ -89,22 +89,67 @@ public sealed class UpdateHandoffTests : IDisposable
         Assert.Null(Handoff().Take());
     }
 
+    private const int DeadPid = 123;
+    private const int LiveOtherPid = 777;
+
+    private HandoffFile Handoff(Func<int, bool> isAlive) => new(HandoffPath, _log.Add) { IsAlive = isAlive };
+
     [Fact]
-    public void Take_and_Delete_remove_stray_temp_and_backup_files_but_not_the_other_variants()
+    public void Take_and_Delete_remove_stray_temp_and_backup_files_of_dead_processes_but_not_the_other_variants()
     {
         var other = Path.Combine(_dir, "update-handoff-dev.json.5.tmp");
         File.WriteAllText(other, "x");
-        File.WriteAllText(HandoffPath + ".123.tmp", "{\"source\":\"s\"}");
+        File.WriteAllText(HandoffPath + $".{DeadPid}.tmp", "{\"source\":\"s\"}");
+        File.WriteAllText(HandoffPath + $".{DeadPid}.take.tmp", "{\"source\":\"s\"}");
         File.WriteAllText(HandoffPath + ".bak", "{\"source\":\"s\"}");
-        Assert.Null(Handoff().Take());
+        Assert.Null(Handoff(_ => false).Take());
         Assert.Equal([other], Directory.GetFiles(_dir));
 
         File.WriteAllText(HandoffPath, "{\"source\":\"s\"}");
-        File.WriteAllText(HandoffPath + ".456.tmp", "{\"source\":\"s\"}");
+        File.WriteAllText(HandoffPath + $".{DeadPid}.tmp", "{\"source\":\"s\"}");
         File.WriteAllText(HandoffPath + ".bak", "{\"source\":\"s\"}");
-        Handoff().Delete();
+        Handoff(_ => false).Delete();
         Assert.Equal([other], Directory.GetFiles(_dir));
     }
+
+    [Fact]
+    public void A_live_other_process_temp_survives_Take_and_Delete()
+    {
+        // Another launch's write in flight: its temp is written, not yet put in place.
+        var inFlight = HandoffPath + $".{LiveOtherPid}.tmp";
+        File.WriteAllText(inFlight, "{\"source\":\"w\"}");
+        Assert.Null(Handoff(pid => pid == LiveOtherPid).Take());
+        Assert.True(File.Exists(inFlight));
+        Handoff(pid => pid == LiveOtherPid).Delete();
+        Assert.True(File.Exists(inFlight));
+
+        // The same file once its process is gone is a crash leftover.
+        Handoff(_ => false).Take();
+        Assert.False(File.Exists(inFlight));
+    }
+
+    [Fact]
+    public void The_default_liveness_check_keeps_a_running_process_and_sweeps_a_missing_one()
+    {
+        // pid 4 is the System process, which always runs; the largest pid is never in use.
+        var live = HandoffPath + ".4.tmp";
+        var dead = HandoffPath + $".{int.MaxValue}.tmp";
+        File.WriteAllText(live, "x");
+        File.WriteAllText(dead, "x");
+        Assert.Null(Handoff().Take());
+        Assert.True(File.Exists(live));
+        Assert.False(File.Exists(dead));
+    }
+
+    [Fact]
+    public void A_write_in_flight_survives_a_take_in_the_same_process()
+    {
+        // Take runs between Write's temp file and its replace: the temp is not swept, the source lands, the next Take gets it.
+        var h = new HandoffFile(HandoffPath, _log.Add) { AfterTempWritten = () => Assert.Null(Handoff().Take()) };
+        Assert.True(h.Write("w"));
+        Assert.Equal("w", Handoff().Take());
+    }
+
 
     [Fact]
     public void The_log_never_holds_the_source()
@@ -203,24 +248,48 @@ public sealed class UpdateHandoffTests : IDisposable
         var h = Handoff();
         h.Write("a");
         var played = new List<string>();
-        await Guard.CompletedAsync(UpdateHandoff.AfterUpdateAsync(Pending(), _probe, h, played.Add, default), "after update");
+        // A source arrives while the first one is being played: with no setup process there is no second read.
+        void Play(string s) { played.Add(s); if (played.Count == 1) h.Write("b"); }
+        await Guard.CompletedAsync(UpdateHandoff.AfterUpdateAsync(Pending(), _probe, h, Play, default), "after update");
         Assert.Equal(new[] { "a" }, played);
-
-        h.Write("late");
-        await Guard.CompletedAsync(UpdateHandoff.AfterUpdateAsync(null, _probe, h, played.Add, default), "after update, no record");
-        Assert.Equal(new[] { "a", "late" }, played);
+        Assert.Equal("b", h.Take());
     }
 
     [Fact]
     public async Task After_update_when_setup_is_already_gone_still_reads_again()
     {
         var h = Handoff();
+        h.Write("a");
         var played = new List<string>();
-        var t = UpdateHandoff.AfterUpdateAsync(Pending(setupPid: 200), _probe, h, played.Add, default);
-        await Guard.CompletedAsync(t, "after update");
-        h.Write("late");
-        await Guard.CompletedAsync(UpdateHandoff.AfterUpdateAsync(Pending(setupPid: 200), _probe, h, played.Add, default), "again");
-        Assert.Equal(new[] { "late" }, played);
+        void Play(string s) { played.Add(s); if (played.Count == 1) h.Write("b"); }
+        // Setup is not running (the wait is null): the second read still happens.
+        await Guard.CompletedAsync(UpdateHandoff.AfterUpdateAsync(Pending(setupPid: 200), _probe, h, Play, default), "after update");
+        Assert.Equal(new[] { "a", "b" }, played);
+    }
+
+    [Fact]
+    public async Task After_update_reads_again_when_the_wait_fails()
+    {
+        _probe.Running.Add((200, 2000));
+        _probe.WaitFault = new InvalidOperationException("no handle");
+        var h = Handoff();
+        h.Write("a");
+        var played = new List<string>();
+        void Play(string s) { played.Add(s); if (played.Count == 1) h.Write("b"); }
+        await Guard.CompletedAsync(UpdateHandoff.AfterUpdateAsync(Pending(setupPid: 200), _probe, h, Play, default), "after update");
+        Assert.Equal(new[] { "a", "b" }, played);
+    }
+
+    [Fact]
+    public async Task The_real_probe_wait_stays_cancelled_for_a_cancelled_token()
+    {
+        // The current process never exits, so only a
+        // pre-cancelled token is safe here: a cancellation is not an exit, so it stays cancelled.
+        using var me = Process.GetCurrentProcess();
+        var probe = new WindowsInstallProbe(ignoreMutex: true);
+        var wait = probe.WaitForExitAsync(me.Id, me.StartTime.ToFileTimeUtc(), new CancellationToken(true));
+        Assert.NotNull(wait);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait!);
     }
 
     [Fact]
