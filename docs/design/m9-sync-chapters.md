@@ -1080,3 +1080,18 @@ per track for `RemoveCue`); `MainWindow.Sync.cs` holds the keys, the book, the s
 - **`SinkReadPosition_follows_the_latest_subtitle_packet` (F9)** asserts against the seam: once the pump idles, the position equals
   the latest raised cue's start (an SRT cue starts at its packet's time) and is at least the 1 s "Line one". The raised cues are
   replayed to a late subscriber, so none read before the test subscribed is missed. Here the pump idled having read only "Line one".
+- **Fix round 1 (the review).**
+  - **A stale run never saves.** An older re-time run used to be able to end done after a newer press had been flushed (the close, a
+    replace, a Retry) and write its value over the newer one. `SubtitleSyncChanges` (Core) keeps a change count per track and a
+    flush count. The settle step takes a `Permit` when it starts a run, and the run saves through `TrySave`. `TrySave` writes only
+    while no press on that track and no flush has come since; the check and the write share one lock with `Changed` and
+    `Flushed`. So a flush that comes during a save waits for it, and the flush's own save lands last. The late key's saves use
+    permits too, and a refused save logs `… not saved, track … (a newer change or a flush saves)`.
+  - **The re-times stop before the flush.** `MediaPipeline.StopRetimes()` closes the retimer: a run in progress stops after its
+    chunk, ends not done and saves nothing. The close runs it as the `retime stop` teardown step, before `subtitle sync save` (and
+    so before `player unbind`); a replace and a Retry run it on the old pipeline before their flush.
+  - **The subtitle settle flag** lives in `SubtitleSyncChanges` too (`Changed`, `TakeSettled`, `ChangedSinceSettle`), with the
+    `AudioSyncChanges` rule, and is tested on a fake clock. The tests cover a press between the settle firing and its UI step,
+    and a flush dropping a queued step (`SubtitleSyncChangesTests`).
+  - **`TrackCarry.SubtitleOffsets`** is documented as the Retry's record, used for its line only; the book carries and re-times
+    the values. The Retry line names the book's non-zero values even when there is no carry (after a failed open that had none).

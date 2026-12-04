@@ -25,8 +25,9 @@ sealed record SourceHandlers(
 
 /// <summary>
 /// A track choice carried from one pipeline to the next (Retry), matched by stream index in the new one. M9:
-/// <see cref="SubtitleOffsets"/> are the item's wanted subtitle offsets that aren't 0 (by track key), re-timed on the new
-/// pipeline once it has opened.
+/// <see cref="SubtitleOffsets"/> records the item's wanted subtitle offsets that aren't 0 (by track key) as the Retry carried
+/// them, for its line only. What carries them is the window's offset book (the same object across the Retry), and the new
+/// pipeline re-times the book's tracks once it has attached; nothing reads the values from here.
 /// </summary>
 sealed record TrackCarry(AudioTrack? Audio, SubtitleTrack? Subtitle, bool SubtitleExplicit, SubtitleTrack? LastSubtitle,
     IReadOnlyDictionary<string, TimeSpan>? SubtitleOffsets = null)
@@ -150,6 +151,14 @@ sealed class MediaPipeline : IDisposable
 
     /// <summary>The stream of this pipeline's subtitle track whose offset key is <paramref name="key"/>, or null when none is.</summary>
     public int? StreamOfOffsetKey(string key) => Tracks.Subtitles.FirstOrDefault(t => OffsetKeyOf(t) == key)?.StreamIndex;
+
+    /// <summary>
+    /// Stops the re-times (fix round 1): closes the retimer, so a run in progress stops after its chunk, ends not done and
+    /// saves nothing, and no later run starts; no cue is added to a track again either, so only a pipeline that is going away
+    /// calls it. Idempotent; <see cref="Dispose"/> does it too. The close, a replace and a Retry call it before they flush the
+    /// subtitle offsets, so no run of this pipeline ends after the flush. UI thread (it waits for at most one chunk).
+    /// </summary>
+    public void StopRetimes() => _retimer.Close();
 
     /// <summary>Re-time workers still running (<see cref="Retime"/>): 0 when none. Any thread.</summary>
     public int RetimesInFlight => Volatile.Read(ref _retimesInFlight);

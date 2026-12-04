@@ -63,8 +63,9 @@ public sealed partial class MainWindow
     Dictionary<string, TimeSpan> _subtitleUnsaved = new(StringComparer.Ordinal);
     // The last press's tag per track key, for the re-time line.
     readonly Dictionary<string, string> _subtitleTags = new(StringComparer.Ordinal);
-    // A subtitle change waits for its settle's UI step (its own flag: a subtitle-only settle never arms the audio resync).
-    bool _subtitleChangedSinceSettle;
+    // The item's subtitle settle flag (its own: a subtitle-only settle never arms the audio resync) and the save permits
+    // that keep a re-time run's save from landing over a newer press or a flush (fix round 1). A new instance per item.
+    SubtitleSyncChanges _subtitleChanges = new();
     // "kept for this session (no resume key)" is logged once per item.
     bool _subtitleNoKeyLogged;
     // The cue lead line (--log): the pipeline and playback position of the last one.
@@ -210,11 +211,7 @@ public sealed partial class MainWindow
     {
         if (_closed) return;
         bool audio = _audioChanges.TakeSettled(_settle.Running);
-        if (_subtitleChangedSinceSettle && !_settle.Running)
-        {
-            _subtitleChangedSinceSettle = false;
-            ApplySubtitleChanges();
-        }
+        if (_subtitleChanges.TakeSettled(_settle.Running)) ApplySubtitleChanges();
         if (audio)
         {
             SaveAudioOffset();
@@ -230,7 +227,7 @@ public sealed partial class MainWindow
     /// settle runs, and in the F6 gap after it fired, when the settle reads not running and nothing is re-timing yet), or a
     /// re-time worker runs. For the driver (Task 9).
     /// </summary>
-    internal bool SubtitleSyncBusy => _subtitleChangedSinceSettle || _pipeline?.RetimesInFlight > 0;
+    internal bool SubtitleSyncBusy => _subtitleChanges.ChangedSinceSettle || _pipeline?.RetimesInFlight > 0;
 
     /// <summary>
     /// Saves an unsaved change (the store logs a failure); a scripted run or a check mode only forgets it. A flush (the close,
@@ -460,7 +457,7 @@ public sealed partial class MainWindow
         bool isFile = SubtitleOffsetKey.IsFile(key);
         _subtitleUnsaved[key] = step.Value;
         _subtitleTags[key] = tag;
-        _subtitleChangedSinceSettle = true;
+        _subtitleChanges.Changed(key);
         _screen.ShowNotice(Notices.SubtitleOffset(step, isFile));
         AppLog.Info($"sync: subtitle offset {SyncText.SignedMs(step.Value)} ms wanted ({tag}), track {key}");
         if (step.AtLimit && !isFile && step.Value == SyncOffsets.SubtitleBuiltInEarliest)
@@ -471,14 +468,16 @@ public sealed partial class MainWindow
     /// <summary>
     /// The settle's subtitle step: every unapplied track of the pipeline is re-timed to its wanted value (whichever track is
     /// shown by now), then marked applied. Each change of this session is saved in the resume entry by the re-time's worker
-    /// once the run is done; with no resume key (yet) it is kept for the session, logged once per item. With no pipeline
-    /// (the error card) the values stay unapplied, and the next open re-times them.
+    /// once the run is done, through a permit taken now: a newer press on the track or a flush stales it, so an older run
+    /// never saves over a newer value (fix round 1). With no resume key (yet) it is kept for the session, logged once per
+    /// item. With no pipeline (the error card) the values stay unapplied, and the next open re-times them.
     /// </summary>
     void ApplySubtitleChanges()
     {
         if (_pipeline is not { } p) return;
         var tracker = _resume;
         var unsaved = _subtitleUnsaved;
+        var syncChanges = _subtitleChanges;
         bool changes = false;
         foreach (var trackKey in _subtitleOffsets.Unapplied)
         {
@@ -486,12 +485,13 @@ public sealed partial class MainWindow
             var value = _subtitleOffsets.Wanted(trackKey);
             bool changed = unsaved.TryGetValue(trackKey, out var pending) && pending == value;
             changes |= changed;
+            var permit = syncChanges.Permit(trackKey, value);
             Action<RetimeRun>? save = changed && tracker is not null
                 ? run =>
                 {
                     // On the worker, once the run is done (a superseded run's newer one saves; a closed one's is saved at
                     // the flush). The key is read now: one that arrived during the run is used.
-                    if (run.Done && tracker.Key is { } key) SaveSubtitleOffsets(key, unsaved, [new(trackKey, value)]);
+                    if (run.Done && tracker.Key is { } key) SaveSubtitleOffsets(key, unsaved, syncChanges, [permit]);
                 }
                 : null;
             p.Retime(stream, value, _subtitleTags.GetValueOrDefault(trackKey, "stored"), save);
@@ -508,16 +508,24 @@ public sealed partial class MainWindow
 
     /// <summary>
     /// Saves subtitle offsets under <paramref name="key"/> (any thread; the store is thread-safe and never throws), each
-    /// logged, then clears them from <paramref name="unsaved"/> on the UI thread (the item's map, unless a newer press changed
-    /// a value meanwhile).
+    /// logged, through its permit: one a newer press on its track or a flush has made stale saves nothing (that press's
+    /// settle, or the flush, saves the newer value). Then clears the saved ones from <paramref name="unsaved"/> on the UI
+    /// thread (the item's map, unless a newer press changed a value meanwhile).
     /// </summary>
-    void SaveSubtitleOffsets(ResumeKey key, Dictionary<string, TimeSpan> unsaved, IReadOnlyList<KeyValuePair<string, TimeSpan>> values)
+    void SaveSubtitleOffsets(ResumeKey key, Dictionary<string, TimeSpan> unsaved, SubtitleSyncChanges changes,
+        IReadOnlyList<SubtitleSavePermit> permits)
     {
-        foreach (var (track, value) in values) SaveSubtitleOffset(key, track, value);
+        var saved = new List<SubtitleSavePermit>(permits.Count);
+        foreach (var permit in permits)
+        {
+            if (changes.TrySave(permit, (track, value) => SaveSubtitleOffset(key, track, value))) saved.Add(permit);
+            else AppLog.Info($"sync: subtitle offset {SyncText.SignedMs(permit.Value)} ms not saved, track {permit.Track} (a newer change or a flush saves)");
+        }
+        if (saved.Count == 0) return;
         _ui.TryEnqueue(() =>
         {
-            foreach (var (track, value) in values)
-                if (unsaved.TryGetValue(track, out var now) && now == value) unsaved.Remove(track);
+            foreach (var permit in saved)
+                if (unsaved.TryGetValue(permit.Track, out var now) && now == permit.Value) unsaved.Remove(permit.Track);
         });
     }
 
@@ -526,12 +534,14 @@ public sealed partial class MainWindow
     /// run, is not lost. A queued settle step does nothing for it any more, and every unsaved change is saved now under
     /// <paramref name="tracker"/>'s key (the item's; read before a replace swaps the tracker). With no key: a scripted run or
     /// a check mode saves nothing; a Retry keeps them for a late key; the close and a replace drop them. Call it after the
-    /// settle is flushed (<see cref="FlushAudioSync"/>).
+    /// settle is flushed (<see cref="FlushAudioSync"/>). Every save permit taken before is stale from here on
+    /// (<see cref="SubtitleSyncChanges.Flushed"/>, which waits for a save in progress): a re-time run that ends later never
+    /// saves over what this saves (fix round 1).
     /// </summary>
     void FlushSubtitleSync(string why, ResumeTracker? tracker)
     {
-        bool settling = _subtitleChangedSinceSettle;
-        _subtitleChangedSinceSettle = false;
+        bool settling = _subtitleChanges.ChangedSinceSettle;
+        _subtitleChanges.Flushed();
         if (_subtitleUnsaved.Count == 0) return;
         if (tracker?.Key is not { } key)
         {
@@ -563,7 +573,7 @@ public sealed partial class MainWindow
         _subtitleOffsets = new SubtitleOffsetBook();
         _subtitleUnsaved = new Dictionary<string, TimeSpan>(StringComparer.Ordinal);
         _subtitleTags.Clear();
-        _subtitleChangedSinceSettle = false;
+        _subtitleChanges = new SubtitleSyncChanges();
         _subtitleNoKeyLogged = false;
         _cueLeadAt = null;
     }
@@ -611,8 +621,9 @@ public sealed partial class MainWindow
         if (changed.Count > 0)
         {
             var unsaved = _subtitleUnsaved;
-            var values = changed.ToList();
-            _ = Task.Run(() => SaveSubtitleOffsets(key, unsaved, values));
+            var syncChanges = _subtitleChanges;
+            var permits = changed.Select(e => syncChanges.Permit(e.Key, e.Value)).ToList();
+            _ = Task.Run(() => SaveSubtitleOffsets(key, unsaved, syncChanges, permits));
         }
         if (_pipeline is { } p) RetimeUnapplied(p, except: changed);
     }

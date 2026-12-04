@@ -404,6 +404,7 @@ public sealed partial class MainWindow : Window
                 tracker.Dispose();
             }
             FlushAudioSync("replace"); // a change still settling is saved; the new item opens with the window's value
+            _pipeline?.StopRetimes(); // no re-time run ends after the flush (it would save nothing anyway: fix round 1)
             FlushSubtitleSync("replace", _resume); // under the old item's key; then the new item's offsets start empty
             ResetSubtitleSync();
 
@@ -2497,19 +2498,18 @@ public sealed partial class MainWindow : Window
             // line (it is for real starvation). After the old pipeline stopped being current, so none of its errors ends it.
             _screen.Retrying(true);
             FlushAudioSync("retry"); // a change still settling is saved; the new item opens with the window's value
+            old?.StopRetimes(); // no re-time run ends after the flush (it would save nothing anyway: fix round 1)
             FlushSubtitleSync("retry", _resume); // saved when the key is known; the book is carried either way
             var start = _retryPoint.Take() ?? TimeSpan.Zero;
-            // The choice carries over; after a Retry whose open failed (no pipeline), the one carried into it. With it, the
-            // subtitle offsets wanted (M9, F7), re-timed on the new pipeline once it has attached.
+            // The choice carries over; after a Retry whose open failed (no pipeline), the one carried into it. The subtitle
+            // offsets wanted (M9, F7) are carried by the book (the new pipeline re-times them once it has attached); the carry
+            // records them for this line, which names them whether or not there is a carry.
             if (old is not null) _carry = TrackCarry.From(old.Selection);
-            if (_carry is not null)
-            {
-                var offsets = _subtitleOffsets.NonZero();
-                _carry = _carry with { SubtitleOffsets = offsets.Count > 0 ? offsets : null };
-            }
+            var carriedOffsets = _subtitleOffsets.NonZero();
+            if (_carry is not null) _carry = _carry with { SubtitleOffsets = carriedOffsets.Count > 0 ? carriedOffsets : null };
             AppLog.Info($"retry ({why}): from {Fmt(start)}, audio {_carry?.Audio?.Label ?? "ranked"}, subtitles " +
                 $"{(_carry is null ? "by the rule" : $"{_carry.Subtitle?.Label ?? "off"}{(_carry.SubtitleExplicit ? " (picked)" : " (the rule)")}")}" +
-                $"{(_carry?.SubtitleOffsets is { } carried ? $", subtitle offsets {string.Join(", ", carried.Select(e => $"{e.Key} {SyncText.SignedMs(e.Value)} ms"))}" : "")}");
+                $"{(carriedOffsets.Count > 0 ? $", subtitle offsets {string.Join(", ", carriedOffsets.Select(e => $"{e.Key} {SyncText.SignedMs(e.Value)} ms"))}" : "")}");
 
             ClosePanel("retry");
             _ = _audioCycle.TakePending(null); // a queued A press belonged to the old pipeline
@@ -3418,6 +3418,8 @@ public sealed partial class MainWindow : Window
         });
         // An audio offset change still settling (or settled with its UI step still queued) is saved now; no resync.
         Teardown("audio sync save", () => FlushAudioSync("close"));
+        // The re-times stop first (a run in progress ends after its chunk, saving nothing), so none ends after the flush below.
+        Teardown("retime stop", () => _pipeline?.StopRetimes());
         // A subtitle offset change still settling, or settled with its save not run yet, is saved now under the item's key.
         Teardown("subtitle sync save", () => FlushSubtitleSync("close", _resume));
         Teardown("sync settle dispose", () =>
