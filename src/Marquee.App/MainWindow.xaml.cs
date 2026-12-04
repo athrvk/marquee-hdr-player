@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using Marquee.Core;
 using Marquee.Core.AppData;
+using Marquee.Core.Chapters;
 using Marquee.Core.Demux;
 using Marquee.Core.Display;
 using Marquee.Core.Identity;
@@ -197,7 +198,8 @@ public sealed partial class MainWindow : Window
         // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
         // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
-            () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !Volatile.Read(ref _noRetry));
+            () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !Volatile.Read(ref _noRetry),
+            chapterTitleAt: ChapterTitleAt);
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowPlaybackError);
         _panel = new TrackPanel(Root);
@@ -280,6 +282,7 @@ public sealed partial class MainWindow : Window
         }
         _screen.Changed += QueueAwakeRefresh;
         _view.TimelineTick += RefreshAwake; // a safety net: a missed minimise or restore heals within a tick (transitions only)
+        _view.Tick += ChapterHintTick; // M9: the chapter hint clears once playback has passed the chapter's start
         _saverGuard = new ScreenSaverGuard(_hwnd, _awake.ShouldBlockScreenSaver);
         Closed += OnClosed;
         AppWindow.Changed += OnAppWindowChanged;
@@ -442,6 +445,7 @@ public sealed partial class MainWindow : Window
             _subtitleOverlay.Show(null);
             HidePicture();
             _carry = null;
+            ResetChapters(); // no hint, and no ticks until the new item has opened
             _ = _retryPoint.Take(); // a new epoch: a capture the old pipeline still makes is ignored
             _retryPoint.StartLanded(); // the new item starts from its own start, not the old failure's
             _title = null;
@@ -1300,6 +1304,7 @@ public sealed partial class MainWindow : Window
         if (_resume.TryUndo())
         {
             AppLog.Info("key: home -> start over (the resume is undone)");
+            _chapterHint.Clear(); // Home is no UserSeek (the Home window), so it clears the chapter hint itself
             SeekTo(TimeSpan.Zero, "home: start over");
         }
         else AppLog.Info("key: home -> nothing (no resume to undo)");
@@ -1447,6 +1452,7 @@ public sealed partial class MainWindow : Window
             var router = pipeline.Router;
             bool showing = router.Text is not null;
             router.ClearCurrent(actual, readTo); // with the skip of a landing past the read position, in this one step
+            _chapterHint.OnLanded(target, actual); // only a chapter jump's own landing counts (its exact clamped target)
             bool past = readTo is { } read && actual > read;
             AppLog.Info($"subtitles: current cues cleared, the seek landed at {Fmt(actual)}" +
                 $"{(showing ? " (a line was showing)" : "")}{(past ? $", past the read position {Fmt(readTo!.Value)}" : "")}");
@@ -1686,7 +1692,8 @@ public sealed partial class MainWindow : Window
         bool hasItem = PlaybackReady;
         _menuPipeline = _pipeline;
         var items = ContextMenuModel.Build(hasItem, playing: hasItem && card != Card.Paused, PanelRows() ?? [], _stats.IsShown,
-            fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen, sync: MenuSyncNow());
+            fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen, sync: MenuSyncNow(),
+            chapters: hasItem ? MenuChaptersNow() : null);
         try
         {
             _menu.Show(items, Root, at);
@@ -1709,19 +1716,20 @@ public sealed partial class MainWindow : Window
     /// since the menu opened) is dropped: track records match by value, and Off matches any item. Play/Pause and the track
     /// picks are dropped too if the screen no longer lets the menu open (a card came up as it was picked). The audio sync
     /// items (M9) take the J / K path (<see cref="AudioSyncPress"/>), and the subtitle sync items the G / H path
-    /// (<see cref="SubtitleSyncPress"/>), under the same two guards.
+    /// (<see cref="SubtitleSyncPress"/>), under the same two guards; so do the chapter items (<see cref="JumpChapter"/>).
     /// </summary>
     void OnMenuInvoked(MenuAction action, object? choice)
     {
         if (_closed) return;
         if (action is MenuAction.PlayPause or MenuAction.Audio or MenuAction.Subtitle or MenuAction.AudioSync
-                or MenuAction.SubtitleSync
+                or MenuAction.SubtitleSync or MenuAction.Chapter
             && !MenuMayOpen(out var why))
         {
             AppLog.Info($"menu: {action} ignored, {why}");
             return;
         }
         if (action is MenuAction.Audio or MenuAction.Subtitle or MenuAction.AudioSync or MenuAction.SubtitleSync
+                or MenuAction.Chapter
             && (_menuPipeline is not { } built || !IsCurrent(built)))
         {
             AppLog.Info($"menu: {action} ignored, the item changed since the menu opened");
@@ -1750,6 +1758,14 @@ public sealed partial class MainWindow : Window
             case MenuAction.SubtitleSync when choice is SyncMove move:
                 AppLog.Info($"menu: subtitle sync {move.ToString().ToLowerInvariant()}");
                 SubtitleSyncPress(move, "menu");
+                break;
+            case MenuAction.Chapter when choice is ChapterMove move:
+                AppLog.Info($"menu: {(move == ChapterMove.Next ? "next" : "previous")} chapter");
+                JumpChapter(move, null, "menu");
+                break;
+            case MenuAction.Chapter when choice is int index:
+                AppLog.Info($"menu: chapter {index + 1}");
+                JumpChapter(null, index, "menu");
                 break;
             case MenuAction.OpenFile:
                 AppLog.Info("menu: open file");
@@ -1833,7 +1849,8 @@ public sealed partial class MainWindow : Window
             Position: times?.Position ?? TimeSpan.Zero,
             Duration: times is { Duration: var d } && d > TimeSpan.Zero ? d : null,
             Seeks: Volatile.Read(ref _seeksLanded),
-            Sync: SyncStatsNow(p));
+            Sync: SyncStatsNow(p),
+            Chapter: ChapterStatsNow(p));
     }
 
     /// <summary>
@@ -2538,6 +2555,7 @@ public sealed partial class MainWindow : Window
             _playedOnce = false;
             _subtitleOverlay.Show(null);
             HidePicture();
+            ResetChapters(); // a new hint for the new pipeline; the ticks come back once its item has opened
             // 3. The new pipeline, from the start.
             await OpenAsync(launch, ticket, start, _carry);
         }
@@ -2698,6 +2716,7 @@ public sealed partial class MainWindow : Window
     {
         Interlocked.Increment(ref _userSeeks);
         _resume?.OnUserSeek();
+        _chapterHint.Clear(); // M9: any other user seek ends a chapter jump's hint (a chapter jump sets its own after this)
     }
 
     /// <summary>The late identity's jump (UI thread): only if the item is still the window's and nothing else started.</summary>
@@ -2720,6 +2739,7 @@ public sealed partial class MainWindow : Window
             AppLog.Info("resume: the late jump is dropped (a seek is in flight)");
             return;
         }
+        _chapterHint.Clear(); // the late resume jump is no UserSeek: it clears the chapter hint itself
         SeekTo(start, "resume");
         Resumed(start);
     }
@@ -3244,6 +3264,7 @@ public sealed partial class MainWindow : Window
                     if (!IsCurrent(pipeline)) return;
                     _screen.Opened();
                     RefreshMediaControls();
+                    ShowChapterTicks(pipeline); // M9: the duration is known now
 #if DEBUG
                     DevCopyAtOpen();
 #endif

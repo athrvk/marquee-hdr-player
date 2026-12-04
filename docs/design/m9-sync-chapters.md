@@ -1095,3 +1095,34 @@ per track for `RemoveCue`); `MainWindow.Sync.cs` holds the keys, the book, the s
     and a flush dropping a queued step (`SubtitleSyncChangesTests`).
   - **`TrackCarry.SubtitleOffsets`** is documented as the Retry's record, used for its line only; the book carries and re-times
     the values. The Retry line names the book's non-zero values even when there is no carry (after a failed open that had none).
+
+### Task 8: chapters in the App
+
+`MainWindow.Chapters.cs` holds `JumpChapter`, the keys, the hint's tick, the ticks' fractions, the hover title, the menu's and the
+stats' chapter input; `BottomBar` draws the ticks and the title line; `ScreenView` passes both through (pre-flight F5).
+
+- **The jump (F4, F18, F35).** `JumpChapter(move, index, tag)` checks `PlaybackReady` first (`ScrubTo`'s guard, kept). Then the
+  ignored reasons (`chapter: keys ignored (<why>)`, once per reason per item): no chapters, the source can't seek, the Finished or
+  Error card, an unknown duration, Previous before the first chapter (and, for the driver, a chapter number out of range). The no-op
+  decision comes **before** `UserSeek()`: `ChapterJump.MayShortCircuit(clamped, session position, SkipCoalescer.IsIdle, _pendingStart
+  is not null)`. A no-op calls `ChapterHint.Jumped(…, landed: true)` and **no** `UserSeek()`, since nothing seeks and the Home
+  window stays. A seek calls `UserSeek()` (which clears any hint), then `Jumped(i, start, clamped)`, then `SeekTo(start, "chapter")`.
+  `clamped` is `SeekClamp.Target(start, session.NaturalDuration)`, the duration `SeekTo` clamps with, so the landing's target matches
+  it exactly. Spec D's "goes through `ScrubTo`" is replaced by this; it is equivalent otherwise.
+- **The hint's clears.** `UserSeek()` clears it (skips, scrubs, Watch again); Home (inside its undo branch) and the late resume jump
+  clear it before their `SeekTo`. `OnSeekLanded`'s UI step calls `OnLanded(target, actual)` (current pipeline only). A Replace and a
+  Retry make a new hint and a new set of logged reasons.
+- **The position clear runs on the bar's 250 ms tick** (`ScreenView.Tick`, a new event raised on every tick while live), reading
+  `PlaybackSession.Position`. The 5 s `TimelineTick` would be too slow: chapters 4 s apart could be crossed with the hint still set.
+- **Ticks** are placed when the item has opened (the MediaOpened UI step, when `NaturalDuration` is known), at `start / duration`
+  for each chapter after 0, and cleared at a Replace or Retry. They are 2 px × 10 px `Rectangle`s in the track's colour (28 % white),
+  above the track and the fill and under the thumb. They are taller than the line in both states (3 and 6 px), so they show on the
+  played part too. They are not hit-testable, are hidden while the duration is unknown, and are re-placed in `Layout`.
+- **Hover title.** `SetScrubPreview(fraction, label, title = null)`: the title is a caption line above the time, `MaxWidth` 320
+  with `CharacterEllipsis`, centred on the pointer and clamped inside the line by its measured width; the time stays where it was.
+  `OverlayCheck` is unchanged.
+- **Menu and stats.** `ShowMenu` passes `MenuChapters` (null when hidden); a Chapter pick is dropped under the track picks' two
+  guards (a card came up, the item changed). `StatsNow` passes `ChapterStats`, null when hidden or before the first chapter.
+- **Unattended check** (`chapters-sync.mkv`, `dev-run.ps1`): `chapters: 4 (first "Opening" at 0:00:00.000)` at open, the `stats`
+  step's `Chapter=1 / 4 · Opening` at 0 s and `Chapter=2 / 4 · Chapter 2` at 5 s, the snap showing three ticks at 25, 50 and 75 %.
+  Key presses, the menu and the hover title are owner checks; the driver's `chapter` steps come with Task 9.

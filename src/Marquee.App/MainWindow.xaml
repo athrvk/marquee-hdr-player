@@ -36,6 +36,9 @@
             <KeyboardAccelerator Key="H" Invoked="OnSubtitleSyncKey" />
             <KeyboardAccelerator Key="G" Modifiers="Shift" Invoked="OnSubtitleSyncKey" />
             <KeyboardAccelerator Key="H" Modifiers="Shift" Invoked="OnSubtitleSyncKey" />
+            <!-- M9 chapters: PgUp previous, PgDn next (mpv's keys). -->
+            <KeyboardAccelerator Key="PageUp" Invoked="OnChapterKey" />
+            <KeyboardAccelerator Key="PageDown" Invoked="OnChapterKey" />
             <KeyboardAccelerator Key="O" Modifiers="Control" Invoked="OnOpenKey" />
             <KeyboardAccelerator Key="F10" Modifiers="Shift" Invoked="OnMenuKey" />
             <KeyboardAccelerator Key="Application" Invoked="OnMenuKey" />

@@ -36,6 +36,9 @@ sealed class BottomBar
     const double ThumbSize = 14;
     const double ThumbHalo = 26; // the soft dark ring under the thumb: it lifts it off a bright frame by darkening only
     const double LabelWidth = 96;
+    const double TitleMaxWidth = 320; // the hovered chapter's title (M9), trimmed with an ellipsis past this
+    const double TickWidth = 2; // a chapter tick (M9): 2 px, taller than the line in both states so it shows on the fill too
+    const double TickHeight = 10;
     const double LineHitHeight = 24;
     const double DragThreshold = 4; // px along the line before a press becomes a drag (less is a click)
     const double TimesRowHeight = 40; // the controls: 40 px tall hit boxes (square for an icon), a 20 px glyph on the row's centre line
@@ -58,6 +61,9 @@ sealed class BottomBar
     readonly Ellipse _halo;
     readonly Border _label;
     readonly TextBlock _labelText;
+    readonly TextBlock _title;
+    readonly Canvas _ticks;
+    IReadOnlyList<double> _chapters = [];
     readonly TextBlock _elapsed;
     readonly Border _panelButton;
     readonly Border _rightButton;
@@ -106,7 +112,7 @@ sealed class BottomBar
         // The line: a taller transparent hit area with the track centred in it; the thumb and the label sit on a canvas
         // over it (the label above the line, outside the hit area: a canvas doesn't clip). Track and fill are drawn 6 px
         // tall and scaled to half height at rest, so going thick is an eased scale (no layout pass) with round caps.
-        _track = LineBar(Color.FromArgb(0x47, 255, 255, 255)); // 28% white: the unplayed part
+        _track = LineBar(TrackColor); // 28% white: the unplayed part
         _fill = LineBar(Colors.White);
         _fill.HorizontalAlignment = HorizontalAlignment.Left;
         // The thumb fades and grows in under the pointer (it is always laid out, transparent at rest), over a faint dark halo.
@@ -141,13 +147,24 @@ sealed class BottomBar
             OpacityTransition = new ScalarTransition { Duration = Ease },
             IsHitTestVisible = false,
         };
+        // M9: the hovered chapter's title, a line above the time: as wide as its text up to 320 px, then trimmed.
+        _title = Caption("", opacity: 0);
+        _title.MaxWidth = TitleMaxWidth;
+        _title.TextWrapping = TextWrapping.NoWrap;
+        _title.TextTrimming = TextTrimming.CharacterEllipsis;
+        _title.OpacityTransition = new ScalarTransition { Duration = Ease };
+        _title.IsHitTestVisible = false;
         var overlay = new Canvas { IsHitTestVisible = false };
         overlay.Children.Add(_halo);
         overlay.Children.Add(_thumb);
         overlay.Children.Add(_label);
+        overlay.Children.Add(_title);
+        // M9: the chapter ticks, over the track and the fill and under the thumb; never hit (a click seeks to the pointer).
+        _ticks = new Canvas { IsHitTestVisible = false, Visibility = Visibility.Collapsed };
         _lineArea = new Grid { Background = new SolidColorBrush(Colors.Transparent) };
         _lineArea.Children.Add(_track);
         _lineArea.Children.Add(_fill);
+        _lineArea.Children.Add(_ticks);
         _lineArea.Children.Add(overlay);
         _lineArea.SizeChanged += (_, _) => Layout();
         _lineArea.PointerEntered += OnLinePointerEntered;
@@ -360,11 +377,29 @@ sealed class BottomBar
     /// <summary>The duration is known: the line and the right time act on the pointer (else they are inert).</summary>
     bool Known => !double.IsNaN(_fraction);
 
-    /// <summary>The scrub preview: the line thickens to 6 px with a thumb at <paramref name="fraction"/> and the label above it; null ends it.</summary>
-    public void SetScrubPreview(double? fraction, string? label)
+    /// <summary>
+    /// The scrub preview: the line thickens to 6 px with a thumb at <paramref name="fraction"/> and the label above it; null
+    /// ends it. <paramref name="title"/> (M9) is the hovered chapter's title, a line above the time (null: none).
+    /// </summary>
+    public void SetScrubPreview(double? fraction, string? label, string? title = null)
     {
         _preview = fraction is { } f && !double.IsNaN(f) && !double.IsNaN(_fraction) ? Math.Clamp(f, 0, 1) : null;
         _labelText.Text = label ?? "";
+        _title.Text = title ?? "";
+        Layout();
+    }
+
+    /// <summary>
+    /// M9: a tick on the line at each fraction (a chapter's start / the duration, chapters after 0); empty hides them. 2 px
+    /// marks in the track's colour (never brighter than the bar over Dolby Vision), in the thin and the thick line alike,
+    /// never hit: a click seeks to the pointer as before. Drawn only while the duration is known.
+    /// </summary>
+    public void SetChapters(IReadOnlyList<double> fractions)
+    {
+        _chapters = fractions.Where(f => !double.IsNaN(f) && f > 0 && f < 1).ToArray();
+        _ticks.Children.Clear();
+        foreach (var _ in _chapters)
+            _ticks.Children.Add(new Rectangle { Width = TickWidth, Height = TickHeight, Fill = new SolidColorBrush(TrackColor), IsHitTestVisible = false });
         Layout();
     }
 
@@ -379,6 +414,7 @@ sealed class BottomBar
         double height = _lineArea.ActualHeight > 0 ? _lineArea.ActualHeight : LineHitHeight;
         bool scrubbing = known && _preview is not null;
         _fill.Width = known ? width * _fraction : 0;
+        PlaceTicks(known, width, height);
         if (scrubbing != _thick)
         {
             // Eased: the line grows from 3 to 6 px about its centre, and the thumb, its halo and the label fade in.
@@ -390,6 +426,7 @@ sealed class BottomBar
             _thumb.Opacity = _halo.Opacity = scrubbing ? 1 : 0;
         }
         _label.Opacity = scrubbing && !string.IsNullOrEmpty(_labelText.Text) ? 1 : 0;
+        _title.Opacity = scrubbing && !string.IsNullOrEmpty(_title.Text) ? 1 : 0;
         if (!scrubbing || _preview is not { } preview) return;
         double x = width * preview;
         Canvas.SetLeft(_thumb, x - ThumbSize / 2);
@@ -397,7 +434,28 @@ sealed class BottomBar
         Canvas.SetLeft(_halo, x - ThumbHalo / 2);
         Canvas.SetTop(_halo, (height - ThumbHalo) / 2);
         Canvas.SetLeft(_label, Math.Clamp(x - LabelWidth / 2, 0, Math.Max(0, width - LabelWidth)));
-        Canvas.SetTop(_label, (height - ThumbSize) / 2 - 28);
+        double labelTop = (height - ThumbSize) / 2 - 28;
+        Canvas.SetTop(_label, labelTop);
+        if (string.IsNullOrEmpty(_title.Text)) return;
+        // The title's own width (measured now: ActualWidth lags a text change), centred on the pointer and kept inside the line.
+        _title.Measure(new Windows.Foundation.Size(TitleMaxWidth, double.PositiveInfinity));
+        double titleWidth = Math.Min(_title.DesiredSize.Width, TitleMaxWidth);
+        Canvas.SetLeft(_title, Math.Clamp(x - titleWidth / 2, 0, Math.Max(0, width - titleWidth)));
+        Canvas.SetTop(_title, labelTop - _title.DesiredSize.Height);
+    }
+
+    /// <summary>The chapter ticks at their fractions of the line's width, centred on it; hidden with no length (or none).</summary>
+    void PlaceTicks(bool known, double width, double height)
+    {
+        bool shown = known && _chapters.Count > 0 && width > 0;
+        _ticks.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+        if (!shown) return;
+        for (int i = 0; i < _chapters.Count && i < _ticks.Children.Count; i++)
+        {
+            var tick = _ticks.Children[i];
+            Canvas.SetLeft(tick, Math.Clamp(width * _chapters[i] - TickWidth / 2, 0, Math.Max(0, width - TickWidth)));
+            Canvas.SetTop(tick, (height - TickHeight) / 2);
+        }
     }
 
     /// <summary>
@@ -572,6 +630,9 @@ sealed class BottomBar
     }
 
     static Brush White => new SolidColorBrush(Colors.White);
+
+    /// <summary>The unplayed track's colour, 28% white; the chapter ticks (M9) use it too.</summary>
+    static Color TrackColor => Color.FromArgb(0x47, 255, 255, 255);
 
     /// <summary>
     /// The scrim: transparent at the top to about 64% black at the bottom edge on a smoothstep curve, so it has no visible top

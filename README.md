@@ -152,16 +152,18 @@ lines) for when a developer asks.
 | Shift+J | Audio sync back to 0 |
 | G / H | Subtitle sync, on the subtitles shown: 0.1 s earlier / later (subtitle files ±30 s; built-in subtitles −1 s to +30 s). Remembered per title and per subtitle track |
 | Shift+G | Subtitle sync back to 0 |
+| PgUp / PgDn | Previous / next chapter (PgUp more than 3 s into a chapter goes back to its start) |
 | M | Mute |
 | ↑ / ↓ | Volume (or move in the panel) |
 | Enter | Pick in the panel; Retry on the error card; Play next (when offered) or Watch again on the Finished card |
 | Ctrl+O | Open a file |
 | I | Stats for nerds on / off |
-| Right-click, Shift+F10 or the Menu key | The menu: Play/Pause, Audio and Subtitles (tracks and sync), Open file, Full screen, Copy debug info, Stats for nerds |
+| Right-click, Shift+F10 or the Menu key | The menu: Play/Pause, Audio and Subtitles (tracks and sync), Chapters (when the video has them), Open file, Full screen, Copy debug info, Stats for nerds |
 | Home | Undo a resume (start over) |
 | Media keys | Play / pause, and Next for Play next. The Windows media flyout shows the title |
 
-Click or drag on the bottom bar's line to seek. Click the remaining time to see the total.
+Click or drag on the bottom bar's line to seek. Click the remaining time to see the total. A video with chapters shows a small mark
+on the line at each chapter, and hovering the line shows the chapter's title above the time.
 
 ### Stats for nerds
 
