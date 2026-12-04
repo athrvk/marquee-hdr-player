@@ -972,3 +972,78 @@ flowchart TD
 ### Not covered (see open items)
 
 Picture subtitle **files** next to a video (`.sup`, `.idx` + `.sub`), DVB and teletext, OCR, and a forced-only view of a full track.
+
+## 14. Sync offsets and chapters (M9)
+
+M9 adds an audio offset and a subtitle offset, each adjustable during playback, and chapters (`docs/design/m9-sync-chapters.md`).
+
+### The audio offset
+
+The offset Δa moves **audio only**: a served audio sample's Media Foundation time is `stream time + Δa − StartPosition`. Positive
+means the sound comes later, negative earlier. Video times, decode times, the RPU and the codec string never see it. A change is
+never applied to a stream that is already playing. It is bound to the pump's **next generation**, and the app makes that
+generation with one resync seek per burst of presses (spec A3).
+
+```mermaid
+sequenceDiagram
+    participant U as UI thread (keys, menu, driver)
+    participant D as SyncSettle (500 ms)
+    participant C as SkipCoalescer
+    participant MS as MarqueeSource
+    participant P as PacketPump
+    participant MF as Media Foundation
+
+    U->>MS: SetAudioOffset(Δ) (each press)
+    MS->>P: SetAudioOffset(Δ): wanted, under the pump lock
+    Note over P: generation g still serves its own offset: nothing served changes
+    U->>D: Changed()
+    D-->>U: Settled (500 ms after the last press)
+    U->>C: Resync(position − 0.5 s), only when idle
+    C->>MF: Position = target
+    MF->>MS: Starting(target)
+    MS->>P: SeekToAsync → BeginSeek
+    Note over P: one lock section: generation g+1, in effect = wanted
+    P->>P: pump thread: snapshot (g+1, Δ), then Convert → Shift → SeekGate
+    MS->>MF: samples of g+1: audio at stream time + Δ
+    MS-->>U: log "sync: generation g+1: audio offset Δ ms in effect, …"
+```
+
+- **Binding.** `PacketPump` keeps the offset *wanted* (`SetAudioOffset`, any thread) and the one *in effect* for the current
+  generation. `BeginSeek` copies wanted into in effect in the lock section that bumps the generation, so `SeekToAsync`,
+  `TryRetarget` (a scrub moving a seek) and both Startings of an audio switch all bind it. A phantom recovery and a failed seek's
+  resume keep their generation, so they keep its offset. Any seek binds a pending change, so a skip or a scrub applies it for free.
+- **At open.** `MarqueeSource.Open(…, audioOffset)` gives the stored offset to the pump as both wanted and in effect, so generation 0
+  serves it from the first sample with no seek.
+- **No video, no offset.** Without a video lane there is nothing to sync against: the pump keeps 0 (`audio offset ignored: no video
+  lane`, once), and `MarqueeSource.CanSyncAudio` is false, so `SetAudioOffset` returns false.
+
+### The shift in the read loop
+
+```mermaid
+flowchart LR
+  R["read packet"] --> A["SeekGate.Admit<br/>(packet time)"]
+  A --> V["Arrived<br/>(lane's last time, demux position:<br/>packet time)"]
+  V --> CV["Convert<br/>(compressed as is, or PCM)"]
+  CV --> S{"audio lane<br/>and offset ≠ 0?"}
+  S -- yes --> SH["Shift: time and decode time + Δ<br/>StreamTimestamp = the old time"]
+  S -- no --> G
+  SH --> G["SeekGate.Accept<br/>(cut and PCM trim on shifted times)"]
+  G --> Q["Push to the lane's queue"]
+  DR["Drain at the end (PCM)"] --> S
+```
+
+- The pump thread snapshots the offset with the generation at the top of its loop. A sample whose generation goes stale is dropped
+  by `Push` anyway, and `ServeAsync`'s generation check means no sample of an old offset is ever served.
+- Shifting **before** the gate keeps the gate's rules as they are, on shifted times. After a seek, audio that ends at or before the
+  start is dropped, straddling PCM is trimmed to the start, and straddling compressed audio is kept whole. In stream time, the cut
+  moves to `start − Δa`.
+- The trim keeps `Timestamp − StreamTimestamp = Δa` (`TrimPcm` moves both).
+- **The open cut.** Before any seek the gate passes everything. So when Δa ≠ 0 (and there is video), the open generation's audio
+  is cut at `StartPosition`, 0 on the timeline. PCM straddling it is trimmed, and a compressed frame straddling it is **dropped**,
+  so no shifted audio is served below 0.
+- PCM drained at the end of the media gets the same shift, so its times don't go back.
+- Packet times never move: a lane's last timestamp, the demux position, the phantom skip marks and the subtitle read position.
+  `Snapshot` takes Δa off the audio lane's served time, so the stats' audio "ahead" figure stays in packet time.
+- **The proof line.** After serving a generation's first audio sample, `MarqueeSource` logs `sync: generation <g>: audio offset <±ms>
+  ms in effect, first audio sample stream <t> served <t> (start <t>)` when the offset isn't 0 or changed. All three times are on
+  the 0-based timeline, and served minus stream is Δa, so an agent can prove the shift in either direction.

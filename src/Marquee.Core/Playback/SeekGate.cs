@@ -20,6 +20,14 @@ namespace Marquee.Core.Playback;
 /// re-seeks to <see cref="ResumePoint"/> and <see cref="Recover"/> arms per-stream markers so packets up to and
 /// including the last one handed on are skipped again.
 /// </para>
+/// <para>
+/// The open cut (M9): audio comes here already shifted by the audio offset (see <see cref="PacketPump"/>'s class notes), so
+/// before any seek a negative offset would hand on audio before the start position. With an open cut C (given only for an
+/// offset that isn't 0, with video), until the first <see cref="Begin"/> an audio sample that ends at or before C is dropped,
+/// and one that straddles it is trimmed to start at C when its stream can trim (PCM), else <b>dropped</b>: unlike after a
+/// seek, where a straddling compressed sample is kept whole, nothing is served below the start of the 0-based timeline.
+/// Video is never cut. A phantom recovery before the first seek keeps the cut.
+/// </para>
 /// </summary>
 internal sealed class SeekGate
 {
@@ -33,11 +41,14 @@ internal sealed class SeekGate
     private readonly Dictionary<int, (TimeSpan Timestamp, int Size)> _skipThrough = [];
     private TimeSpan _target;
     private TimeSpan? _start;
+    private TimeSpan? _openCut; // until the first Begin (see the class notes)
 
-    public SeekGate(IReadOnlyList<PumpStream> streams, Action<string> log)
+    /// <param name="openAudioCut">The open cut (see the class notes), or null for none.</param>
+    public SeekGate(IReadOnlyList<PumpStream> streams, Action<string> log, TimeSpan? openAudioCut = null)
     {
         _anchor = streams.FirstOrDefault(s => s.IsVideo) ?? streams[0];
         _log = log;
+        _openCut = openAudioCut;
     }
 
     /// <summary>A seek ran and its actual start is not known yet.</summary>
@@ -64,6 +75,7 @@ internal sealed class SeekGate
     {
         _target = target;
         _start = null;
+        _openCut = null; // the open generation is over: a seek's start cuts from now on
         Awaiting = true;
         _held.Clear();
         _lastHanded.Clear();
@@ -198,10 +210,17 @@ internal sealed class SeekGate
         _held.Clear();
     }
 
-    /// <summary>A sample after the start is known: itself, trimmed, or null to drop it.</summary>
+    /// <summary>A sample after the start is known (or before any seek): itself, trimmed, or null to drop it.</summary>
     private PumpSample? Pass(PumpStream stream, PumpSample sample)
     {
-        if (_start is not { } start) return sample; // no seek yet: everything goes
+        if (_start is not { } start)
+        {
+            // No seek yet: everything goes, but for audio against the open cut (see the class notes).
+            if (_openCut is not { } cut || stream.IsVideo) return sample;
+            if (EndsBy(sample, cut)) return null;
+            if (sample.Timestamp >= cut) return sample;
+            return stream.TrimStart is { } trimAtCut ? trimAtCut(sample, cut) : null; // compressed below the cut: dropped
+        }
         if (stream.IsVideo) return sample.Timestamp >= start ? sample : null;
         if (EndsBy(sample, start)) return null;
         if (sample.Timestamp < start && stream.TrimStart is { } trim) return trim(sample, start);

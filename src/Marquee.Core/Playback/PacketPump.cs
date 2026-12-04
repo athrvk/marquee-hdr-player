@@ -23,6 +23,12 @@ internal sealed record PumpSample(byte[] Data, TimeSpan Timestamp, TimeSpan? Dec
     /// (see <see cref="PacketPump.ReplaceAudioLaneOnNextSeek"/>).
     /// </summary>
     public int StreamIndex { get; init; }
+
+    /// <summary>
+    /// The sample's own time, before the audio offset moved it (M9, see <see cref="PacketPump.Shift"/>); null when it was
+    /// not shifted (video, and audio while the offset in effect is 0). <see cref="Timestamp"/> minus this is the offset.
+    /// </summary>
+    public TimeSpan? StreamTimestamp { get; init; }
 }
 
 /// <summary>A read for a consumer of one generation: a sample, null at the end, or stale (a seek moved on).</summary>
@@ -177,6 +183,24 @@ internal sealed record PumpStream(int Index, int Capacity, Func<DemuxPacket, IEn
 /// packet in the generation it left, it is null. The app uses it to tell a landing past what was read (a picture
 /// subtitle's clear may lie in the unread gap).
 /// </para>
+/// <para>
+/// The audio offset (M9, docs/design/m9-sync-chapters.md A3): audio sample times are shifted by an offset bound to a
+/// generation, so no generation serves audio with two offsets. The pump keeps the offset <i>wanted</i>
+/// (<see cref="SetAudioOffset"/>, any thread, under the pump's lock) and the one <i>in effect</i> for the current generation.
+/// A requested seek's generation bump (<see cref="SeekAsync"/>, <see cref="TryRetarget"/>, and so both Startings of an audio
+/// switch) copies wanted into in effect in the same lock section; nothing else does. A phantom recovery and a failed seek's
+/// resume keep their generation, so they keep its offset. The constructor's offset is both wanted and in effect from the
+/// start, with no seek. The pump thread snapshots the offset in the lock section that reads the generation at the top of its
+/// loop, and shifts with that snapshot: a non-video lane's converted samples right after <see cref="PumpStream.Convert"/>
+/// and its drained samples right after <see cref="PumpStream.Drain"/>, both before the <see cref="SeekGate"/>, which then
+/// cuts and trims on shifted times (<see cref="Shift"/>: presentation and decode times move; the unshifted time stays in
+/// <see cref="PumpSample.StreamTimestamp"/>). Video and sinks are never shifted, and an offset of 0 shifts nothing. Packet
+/// times (a lane's last timestamp, the demux position, the phantom marks, the read position) are never shifted. Without a
+/// video lane there is nothing to sync against: the offset stays 0 (one log line, <c>audio offset ignored: no video lane</c>).
+/// With a non-zero offset and a video lane, the constructor's <c>openAudioCut</c> (the start position) cuts the open
+/// generation's audio as a seek's start would (see <see cref="SeekGate"/>), so shifted audio never lands before it.
+/// <see cref="Snapshot"/> reports the audio lane's read-ahead in packet time (the served time minus the offset in effect).
+/// </para>
 /// </summary>
 internal sealed class PacketPump : IDisposable
 {
@@ -239,6 +263,10 @@ internal sealed class PacketPump : IDisposable
     private long _wakes;       // guarded by _gate: every pulse of the gate (see IsIdle)
     private long _waitingFrom; // guarded by _gate: _wakes when the pump thread began its current wait
     private bool _inWait;      // guarded by _gate: the pump thread is inside Monitor.Wait
+    private readonly bool _hasVideo;     // the audio offset needs a video lane to sync against
+    private TimeSpan _audioOffsetWanted;   // guarded by _gate: set by SetAudioOffset, bound by the next BeginSeek
+    private TimeSpan _audioOffsetInEffect; // guarded by _gate: the current generation's, written only with its bump
+    private bool _offsetIgnoredLogged;     // guarded by _gate: "audio offset ignored" is logged once per pump
 
     /// <summary>
     /// A seek for the pump thread to run. A phantom recovery keeps the generation (see the class notes); so does a resume
@@ -272,6 +300,15 @@ internal sealed class PacketPump : IDisposable
     /// Runs on the pump thread when an audio-lane swap is applied, before that seek's callback (see the class notes): where
     /// the demuxer's active streams follow. An exception from it fails the pump.
     /// </param>
+    /// <param name="audioOffset">
+    /// The audio offset (M9) wanted and in effect from the start, with no seek (see the class notes). Ignored without a video
+    /// lane (logged once when not 0).
+    /// </param>
+    /// <param name="openAudioCut">
+    /// Where the open generation's audio is cut (in the streams' timestamps; the source's start position), so audio shifted
+    /// by a negative offset is never queued before it. Applied only when <paramref name="audioOffset"/> is not 0 and there is
+    /// a video lane (see <see cref="SeekGate"/>).
+    /// </param>
     public PacketPump(
         PacketReader reader,
         IReadOnlyList<PumpStream> streams,
@@ -283,7 +320,9 @@ internal sealed class PacketPump : IDisposable
         Action<TimeSpan>? seek = null,
         Action? interrupt = null,
         Action? clearInterrupt = null,
-        Action<PumpStream>? laneReplaced = null)
+        Action<PumpStream>? laneReplaced = null,
+        TimeSpan audioOffset = default,
+        TimeSpan? openAudioCut = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(streams);
@@ -306,7 +345,18 @@ internal sealed class PacketPump : IDisposable
         _interrupt = interrupt;
         _clearInterrupt = clearInterrupt;
         _laneReplaced = laneReplaced;
-        _seekGate = new SeekGate(lanes, Log); // sinks are not gated
+        _hasVideo = lanes.Any(s => s.IsVideo);
+        if (_hasVideo)
+        {
+            _audioOffsetWanted = _audioOffsetInEffect = audioOffset;
+        }
+        else if (audioOffset != TimeSpan.Zero)
+        {
+            _offsetIgnoredLogged = true;
+            Log(OffsetIgnored);
+        }
+        // Sinks are not gated. The open cut only for an offset that is in effect.
+        _seekGate = new SeekGate(lanes, Log, _audioOffsetInEffect != TimeSpan.Zero ? openAudioCut : null);
         _thread = new Thread(Run) { IsBackground = true, Name = "Marquee packet pump" };
     }
 
@@ -325,6 +375,46 @@ internal sealed class PacketPump : IDisposable
 
     /// <summary>The current generation: bumped by every <see cref="SeekAsync"/>. See <see cref="PumpSample.Generation"/>.</summary>
     public int Generation => Volatile.Read(ref _generation);
+
+    private const string OffsetIgnored = "audio offset ignored: no video lane";
+
+    /// <summary>
+    /// Sets the audio offset wanted (see the class notes): the next requested seek's generation binds it. It changes nothing
+    /// served before then. Callable from any thread. Ignored without a video lane (logged once per pump).
+    /// </summary>
+    public void SetAudioOffset(TimeSpan wanted)
+    {
+        bool log = false;
+        lock (_gate)
+        {
+            if (_hasVideo) _audioOffsetWanted = wanted;
+            else if (wanted != TimeSpan.Zero && !_offsetIgnoredLogged) log = _offsetIgnoredLogged = true;
+        }
+        if (log) Log(OffsetIgnored);
+    }
+
+    /// <summary>The audio offset wanted: the last <see cref="SetAudioOffset"/>, else the constructor's (0 without video).</summary>
+    public TimeSpan AudioOffsetWanted
+    {
+        get { lock (_gate) return _audioOffsetWanted; }
+    }
+
+    /// <summary>The audio offset of the current generation: what its audio samples are shifted by (see the class notes).</summary>
+    public TimeSpan AudioOffsetInEffect
+    {
+        get { lock (_gate) return _audioOffsetInEffect; }
+    }
+
+    /// <summary>
+    /// <paramref name="s"/> moved by <paramref name="offset"/>: its presentation and decode times, with the time it had kept in
+    /// <see cref="PumpSample.StreamTimestamp"/>. Its bytes, duration, generation and stream are unchanged.
+    /// </summary>
+    internal static PumpSample Shift(PumpSample s, TimeSpan offset) => s with
+    {
+        Timestamp = s.Timestamp + offset,
+        DecodeTimestamp = s.DecodeTimestamp + offset,
+        StreamTimestamp = s.Timestamp,
+    };
 
     /// <summary>
     /// Test hook: the pump thread is waiting (for room in a queue, or parked at the end) and nothing has woken it since
@@ -348,7 +438,8 @@ internal sealed class PacketPump : IDisposable
     /// <summary>
     /// What the stats panel shows of the pump: how far the video lane and the audio lane have read ahead of what was served
     /// (a lane's newest packet timestamp minus its newest served sample; null before either is known, for an ended lane,
-    /// and for a lane the pump doesn't have), and the overflow bytes queued. Sinks are not lanes, so never counted. Taken
+    /// and for a lane the pump doesn't have), and the overflow bytes queued. Sinks are not lanes, so never counted. Both are
+    /// in packet time: the audio lane's served time is shifted by the offset in effect (M9), which is taken off it here. Taken
     /// briefly under the pump's lock; safe from any thread, also after <see cref="Dispose"/>.
     /// </summary>
     internal PumpSnapshot Snapshot()
@@ -361,13 +452,15 @@ internal sealed class PacketPump : IDisposable
                 if (lane.Stream.IsVideo) video ??= lane;
                 else audio ??= lane;
             }
-            return new PumpSnapshot(Ahead(video), Ahead(audio), _overflowBytes);
+            return new PumpSnapshot(Ahead(video, TimeSpan.Zero), Ahead(audio, _audioOffsetInEffect), _overflowBytes);
         }
 
-        static TimeSpan? Ahead(Lane? lane) =>
-            lane is { Ended: false, LastTimestamp: { } last, Served: { } served }
-                ? (last > served ? last - served : TimeSpan.Zero) // a conversion can move a sample past its packet
-                : null;
+        static TimeSpan? Ahead(Lane? lane, TimeSpan offset)
+        {
+            if (lane is not { Ended: false, LastTimestamp: { } last, Served: { } shifted }) return null;
+            var served = shifted - offset;
+            return last > served ? last - served : TimeSpan.Zero; // a conversion can move a sample past its packet
+        }
     }
 
     public void Start()
@@ -446,8 +539,8 @@ internal sealed class PacketPump : IDisposable
 
     /// <summary>
     /// Starts a requested seek's generation (<see cref="SeekAsync"/>, <see cref="TryRetarget"/>): the queues emptied, the
-    /// lanes and the end reopened, the pending seek replaced and <c>interrupt</c> called, all in the caller's section of the
-    /// pump's lock. Returns the consumers' waiters, to release outside it. Called under the gate.
+    /// lanes and the end reopened, the audio offset wanted bound to it, the pending seek replaced and <c>interrupt</c> called,
+    /// all in the caller's section of the pump's lock. Returns the consumers' waiters, to release outside it. Called under the gate.
     /// </summary>
     private List<TaskCompletionSource> BeginSeek(TimeSpan target, bool swapBound)
     {
@@ -461,6 +554,7 @@ internal sealed class PacketPump : IDisposable
         _seekReadTo = readTo;
         _sinkReadTo = null;
         Volatile.Write(ref _generation, _generation + 1);
+        _audioOffsetInEffect = _audioOffsetWanted; // the new generation's offset, in the same step as its bump (M9)
         foreach (var lane in _lanes.Values) lane.Reset();
         _overflowBytes = 0;
         _softBudgetExceeded = false;
@@ -584,6 +678,7 @@ internal sealed class PacketPump : IDisposable
                 // Take a pending seek together with clearing its interrupt, or park at the end until one comes.
                 PendingSeek? seek;
                 int generation;
+                TimeSpan offset;
                 (PumpStream Old, Lane Lane)? swapped = null;
                 lock (_gate)
                 {
@@ -596,6 +691,7 @@ internal sealed class PacketPump : IDisposable
                         swapped = ApplyLaneSwap(); // with the seek it is bound to, in one step
                     }
                     generation = _generation;
+                    offset = _audioOffsetInEffect; // that generation's (see the class notes); stale only with it
                 }
                 if (swapped is { } swap) CompleteLaneSwap(swap.Old, swap.Lane);
                 if (seek is not null && !RunSeek(seek, generation)) continue;
@@ -607,12 +703,12 @@ internal sealed class PacketPump : IDisposable
                     {
                         if (_seek is null)
                         {
-                            if (DrainLanes(generation) == PushResult.Stopped) return;
+                            if (DrainLanes(generation, offset) == PushResult.Stopped) return;
                             Log("end of stream");
                             reason = EndReason.EndOfMedia;
                             return;
                         }
-                        if (ParkAtEnd(generation) == PushResult.Stopped) return;
+                        if (ParkAtEnd(generation, offset) == PushResult.Stopped) return;
                         continue;
                     }
                 }
@@ -643,6 +739,7 @@ internal sealed class PacketPump : IDisposable
                     Log($"skipped a bad packet on stream {packet.StreamIndex} at {packet.Timestamp}: {ex.Message}");
                     continue;
                 }
+                samples = ShiftAudio(lane.Stream, samples, offset); // before the gate, which cuts on shifted times
 
                 var ready = _seekGate.Accept(lane.Stream, packet, samples, out var start);
                 _seekGate.Handed(lane.Stream, packet);
@@ -821,8 +918,9 @@ internal sealed class PacketPump : IDisposable
     /// <summary>
     /// End of the media on a seekable pump: fixes a start still unknown (at the seek's target), ends the streams,
     /// records and announces the end, and parks (the loop then waits for a seek). Nothing ends if a seek came in first.
+    /// <paramref name="offset"/> is the generation's audio offset, for the drain (held samples were shifted when converted).
     /// </summary>
-    private PushResult ParkAtEnd(int generation)
+    private PushResult ParkAtEnd(int generation, TimeSpan offset)
     {
         if (_seekGate.Awaiting)
         {
@@ -831,7 +929,7 @@ internal sealed class PacketPump : IDisposable
             var pushed = PushAll(held, generation);
             if (pushed != PushResult.Added) return pushed;
         }
-        var drained = DrainLanes(generation);
+        var drained = DrainLanes(generation, offset);
         if (drained != PushResult.Added) return drained;
 
         List<TaskCompletionSource> waiters;
@@ -855,9 +953,10 @@ internal sealed class PacketPump : IDisposable
     /// <summary>
     /// The end of the media: queues what each open lane's decoder still holds (see <see cref="PumpStream.Drain"/>), after
     /// the start is known, through the seek gate like any other sample. Stale (nothing drained) when a seek came in first:
-    /// its callback resets the decoders, and the end after it drains again. Pump thread only.
+    /// its callback resets the decoders, and the end after it drains again. The drained audio is shifted by the generation's
+    /// <paramref name="offset"/> like converted audio, so its times don't go back at the end. Pump thread only.
     /// </summary>
-    private PushResult DrainLanes(int generation)
+    private PushResult DrainLanes(int generation, TimeSpan offset)
     {
         foreach (var lane in _routes.Values)
         {
@@ -881,11 +980,18 @@ internal sealed class PacketPump : IDisposable
             }
             if (samples.Count == 0) continue;
 
-            var pushed = PushAll(_seekGate.AtEnd(lane.Stream, samples), generation);
+            var pushed = PushAll(_seekGate.AtEnd(lane.Stream, ShiftAudio(lane.Stream, samples, offset)), generation);
             if (pushed != PushResult.Added) return pushed;
         }
         return PushResult.Added;
     }
+
+    /// <summary>
+    /// A lane's samples shifted by its generation's audio offset (see <see cref="Shift"/>): only for a non-video lane, and
+    /// only when the offset isn't 0 (without a video lane it always is). Pump thread only.
+    /// </summary>
+    private static List<PumpSample> ShiftAudio(PumpStream stream, List<PumpSample> samples, TimeSpan offset) =>
+        stream.IsVideo || offset == TimeSpan.Zero ? samples : samples.ConvertAll(s => Shift(s, offset));
 
     /// <summary>Completes the seeks waiting for this generation's start. Waiters of a newer generation stay waiting.</summary>
     private void CompleteStart(TimeSpan start, int generation)

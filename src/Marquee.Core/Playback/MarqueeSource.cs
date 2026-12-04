@@ -3,6 +3,7 @@ using Marquee.Core.Audio;
 using Marquee.Core.Demux;
 using Marquee.Core.IO;
 using Marquee.Core.Subtitles;
+using Marquee.Core.Sync;
 using Marquee.Core.Tracks;
 using Marquee.Core.Video;
 using AudioTrack = Marquee.Core.Tracks.AudioTrack;
@@ -93,6 +94,15 @@ public sealed class MarqueeSource : IDisposable
     // served before Media Foundation has the start position. Guarded by _serveGate.
     private Task _startReportedTask = Task.CompletedTask;
 
+    // The newest reported start (in the streams' timestamps) with its pump generation, for the sync log line (M9): written
+    // before that seek's samples may be served. Guarded by _serveGate.
+    private (int Generation, TimeSpan Start) _reportedStart;
+
+    // The sync log line (M9): the newest generation whose first audio sample was served, and the offset last logged.
+    private readonly object _syncLogGate = new();
+    private int _syncLogGeneration = -1;  // guarded by _syncLogGate
+    private TimeSpan _syncLoggedOffset;   // guarded by _syncLogGate
+
     /// <summary>
     /// A seek whose Starting deferral is open: the target (in the streams' timestamps) and pump generation its report uses,
     /// which <see cref="TryRetargetSeek"/> moves, and whether its start has been taken for the report. All fields are
@@ -181,7 +191,8 @@ public sealed class MarqueeSource : IDisposable
     private MarqueeSource(
         IByteSource source, MediaDemuxer demuxer, StreamInfo? video, VideoPlan? plan, TrackCatalog tracks,
         IReadOnlyList<AudioOption> audio, IReadOnlyList<SubtitleDecoder> subtitles, IReadOnlyList<PictureSubtitleDecoder> pictures,
-        IReadOnlyList<string> openNotes, long overflowLimitBytes, long overflowCeilingBytes, long pictureStoreCapBytes)
+        IReadOnlyList<string> openNotes, long overflowLimitBytes, long overflowCeilingBytes, long pictureStoreCapBytes,
+        TimeSpan audioOffset)
     {
         _source = source;
         _subtitleDecoders = subtitles;
@@ -203,6 +214,8 @@ public sealed class MarqueeSource : IDisposable
         var selected = audio.Count > 0 ? audio[0] : null;
         _selection = selected is null ? null : new AudioSelection(selected.Track, selected.Stream);
         StartPosition = FirstTimestamp(demuxer, video, selected?.Stream);
+        _reportedStart = (0, StartPosition); // the first Starting reports it without a seek
+        CanSyncAudio = video is not null && audio.Count > 0;
 
         var lanes = new List<PumpStream>();
         var descriptors = new List<IMediaStreamDescriptor>();
@@ -306,9 +319,37 @@ public sealed class MarqueeSource : IDisposable
                 foreach (var decoder in _subtitleDecoders) active.Add(decoder.StreamIndex); // the subtitles stay on
                 foreach (var decoder in _pictureDecoders) active.Add(decoder.StreamIndex);
                 demuxer.SetActiveStreams(active);
-            });
+            },
+            // M9: the stored audio offset is in effect from the first sample; the open cut keeps shifted audio at or after
+            // the start (0 on the timeline). With nothing to sync, the pump gets none.
+            audioOffset: CanSyncAudio ? audioOffset : TimeSpan.Zero,
+            openAudioCut: StartPosition);
         _pump.Start();
     }
+
+    /// <summary>
+    /// Whether the audio offset (M9) applies to this item: it has video, to sync against, and a playable audio track. When
+    /// false, <see cref="SetAudioOffset"/> changes nothing. Never changes.
+    /// </summary>
+    public bool CanSyncAudio { get; }
+
+    /// <summary>
+    /// Sets the audio offset wanted (positive: the sound later; negative: earlier). The next seek binds it: until then nothing
+    /// served changes (see <see cref="PacketPump"/>'s class notes; the app issues a resync seek). Callable from any thread.
+    /// False, changing nothing, when <see cref="CanSyncAudio"/> is false.
+    /// </summary>
+    public bool SetAudioOffset(TimeSpan wanted)
+    {
+        if (!CanSyncAudio) return false;
+        _pump.SetAudioOffset(wanted);
+        return true;
+    }
+
+    /// <summary>The audio offset wanted: the last <see cref="SetAudioOffset"/>, else the one opened with (0 when it can't sync).</summary>
+    public TimeSpan AudioOffsetWanted => _pump.AudioOffsetWanted;
+
+    /// <summary>The audio offset the current pump generation serves its audio with (see <see cref="SetAudioOffset"/>).</summary>
+    public TimeSpan AudioOffsetInEffect => _pump.AudioOffsetInEffect;
 
     public MediaStreamSource Mss { get; }
 
@@ -604,19 +645,24 @@ public sealed class MarqueeSource : IDisposable
 
     internal int AudioSamplesServed => Volatile.Read(ref _audioSamplesServed);
 
-    /// <summary>The timestamp (the stream's) of the latest audio sample handed to Media Foundation, or null before the first.</summary>
+    /// <summary>
+    /// The timestamp of the latest audio sample handed to Media Foundation, or null before the first: in the streams'
+    /// timestamps, shifted by the audio offset its generation served with (M9; <see cref="PumpSample.StreamTimestamp"/> has
+    /// the unshifted time).
+    /// </summary>
     internal TimeSpan? LastAudioTimestampServed =>
         Interlocked.Read(ref _lastAudioTimestampTicks) is var t and >= 0 ? TimeSpan.FromTicks(t) : null;
 
     /// <summary>
-    /// A sample as handed to Media Foundation (for the test seam): the streams' timestamps, and
-    /// <paramref name="MediaTimestamp"/>, the time the Media Foundation sample itself carries (its 0-based timeline).
+    /// A sample as handed to Media Foundation (for the test seam): the streams' timestamps (audio shifted by the audio offset,
+    /// M9), and <paramref name="MediaTimestamp"/>, the time the Media Foundation sample itself carries (its 0-based timeline).
     /// <paramref name="Stream"/> is the stream the sample was queued for, and <paramref name="Generation"/> the pump
     /// generation it was queued in: tests tell samples before and after a seek apart by it, never by when the seam ran.
+    /// <paramref name="StreamTimestamp"/> is the audio sample's unshifted time, or null when it wasn't shifted.
     /// </summary>
     internal readonly record struct ServedSample(
         int Stream, TimeSpan Timestamp, TimeSpan? DecodeTimestamp, TimeSpan Duration, bool IsKeyframe, TimeSpan MediaTimestamp = default,
-        int Generation = 0);
+        int Generation = 0, TimeSpan? StreamTimestamp = null);
 
     /// <summary>
     /// A seek's reported start (for the test seam): the actual start (in the streams' timestamps), the pump generation the
@@ -668,16 +714,25 @@ public sealed class MarqueeSource : IDisposable
         Open(source, env, audio => new PcmDecoder(audio), preferredAudioStream: preferredAudioStream);
 
     /// <summary>
-    /// <see cref="Open(IByteSource, PlaybackEnvironment, int?)"/> with the PCM decoder factory and the pump's overflow budget
-    /// and ceiling replaceable, for tests (a small clip needs a small budget to reproduce what 64 MB does to a large one), and
-    /// the picture store's cap (<see cref="Pictures"/>).
+    /// <see cref="Open(IByteSource, PlaybackEnvironment, int?)"/> with the audio offset (M9) the item starts with: wanted and
+    /// in effect from the first sample, with no seek (see <see cref="SetAudioOffset"/>). Ignored, as 0, when
+    /// <see cref="CanSyncAudio"/> is false.
+    /// </summary>
+    public static MarqueeSource Open(IByteSource source, PlaybackEnvironment env, int? preferredAudioStream, TimeSpan audioOffset) =>
+        Open(source, env, audio => new PcmDecoder(audio), preferredAudioStream: preferredAudioStream, audioOffset: audioOffset);
+
+    /// <summary>
+    /// <see cref="Open(IByteSource, PlaybackEnvironment, int?, TimeSpan)"/> with the PCM decoder factory and the pump's overflow
+    /// budget and ceiling replaceable, for tests (a small clip needs a small budget to reproduce what 64 MB does to a large one),
+    /// and the picture store's cap (<see cref="Pictures"/>).
     /// </summary>
     internal static MarqueeSource Open(
         IByteSource source, PlaybackEnvironment env, Func<StreamInfo, PcmDecoder> createPcmDecoder,
         long overflowLimitBytes = PacketPump.DefaultOverflowLimitBytes,
         long overflowCeilingBytes = PacketPump.DefaultOverflowCeilingBytes,
         int? preferredAudioStream = null,
-        long pictureStoreCapBytes = ImageStore.DefaultCapBytes)
+        long pictureStoreCapBytes = ImageStore.DefaultCapBytes,
+        TimeSpan audioOffset = default)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(env);
@@ -775,7 +830,7 @@ public sealed class MarqueeSource : IDisposable
             };
             return new MarqueeSource(
                 source, demuxer, video, plan, tracks, playable, subtitleDecoders, pictureDecoders, notes, overflowLimitBytes,
-                overflowCeilingBytes, pictureStoreCapBytes);
+                overflowCeilingBytes, pictureStoreCapBytes, audioOffset);
         }
         catch
         {
@@ -1066,7 +1121,8 @@ public sealed class MarqueeSource : IDisposable
 
     /// <summary>
     /// Cuts an interleaved 32-bit float PCM sample so it starts at <paramref name="start"/>: the frames before it are
-    /// dropped and the timestamp and duration follow. Null when nothing is left.
+    /// dropped and the timestamp and duration follow. A shifted sample's <see cref="PumpSample.StreamTimestamp"/> moves with
+    /// the timestamp (M9), so the two still differ by the audio offset. Null when nothing is left.
     /// </summary>
     internal static PumpSample? TrimPcm(PumpSample sample, TimeSpan start, int channels, int sampleRate)
     {
@@ -1078,10 +1134,12 @@ public sealed class MarqueeSource : IDisposable
         if (skip <= 0) return sample;
         if (skip >= frames) return null;
         int kept = frames - (int)skip;
+        var skipped = TimeSpan.FromTicks(skip * TimeSpan.TicksPerSecond / sampleRate);
         return sample with
         {
             Data = sample.Data.AsSpan((int)skip * frameBytes, kept * frameBytes).ToArray(),
-            Timestamp = sample.Timestamp + TimeSpan.FromTicks(skip * TimeSpan.TicksPerSecond / sampleRate),
+            Timestamp = sample.Timestamp + skipped,
+            StreamTimestamp = sample.StreamTimestamp + skipped, // null stays null
             Duration = TimeSpan.FromTicks(kept * TimeSpan.TicksPerSecond / sampleRate),
         };
     }
@@ -1267,6 +1325,12 @@ public sealed class MarqueeSource : IDisposable
             var (actual, readTo) = await seek.ConfigureAwait(false); // never faults (PacketPump.SeekToAsync)
             // The task has the start of the seek's latest target: a retarget that came too late found no start waiting.
             (target, int generation) = TakeOpenSeek(open);
+            lock (_serveGate)
+            {
+                // For the sync log line, before `reported` lets this generation's samples be served. A superseded seek's
+                // report (an older generation, with the newer start) never replaces a newer one's.
+                if (generation >= _reportedStart.Generation) _reportedStart = (generation, actual);
+            }
             var onTimeline = actual - StartPosition;
             request.SetActualStartPosition(onTimeline < TimeSpan.Zero ? TimeSpan.Zero : onTimeline);
             RaiseLog(switchedTo is null
@@ -1472,6 +1536,7 @@ public sealed class MarqueeSource : IDisposable
                     continue;
                 }
 
+                (int Generation, TimeSpan Start) reportedStart = default;
                 while (true)
                 {
                     Task startReported;
@@ -1489,6 +1554,7 @@ public sealed class MarqueeSource : IDisposable
                         {
                             request.Sample = converted;
                             answered = true;
+                            reportedStart = _reportedStart; // the sample's generation's, unless a seek reports nothing
                             break;
                         }
                     }
@@ -1498,12 +1564,13 @@ public sealed class MarqueeSource : IDisposable
 
                 Volatile.Read(ref _sampleServed)?.Invoke(new ServedSample(
                     sample.StreamIndex, sample.Timestamp, sample.DecodeTimestamp, sample.Duration, sample.IsKeyframe, mediaTime,
-                    sample.Generation));
+                    sample.Generation, sample.StreamTimestamp));
                 if (isVideo) Interlocked.Increment(ref _videoSamplesServed);
                 else
                 {
                     Interlocked.Increment(ref _audioSamplesServed);
                     Interlocked.Exchange(ref _lastAudioTimestampTicks, sample.Timestamp.Ticks);
+                    LogSyncOnFirstAudio(sample, reportedStart.Generation == sample.Generation ? reportedStart.Start : null);
                 }
             }
             if (stale) RaiseLog($"a stream {stream!.Index} request from before a seek was answered with no sample");
@@ -1545,6 +1612,30 @@ public sealed class MarqueeSource : IDisposable
         RaiseLog($"a sample request for audio stream {described.StreamIndex}, not the live audio lane (stream {live?.Stream.Index}), " +
             "was answered with no sample");
         return null;
+    }
+
+    /// <summary>
+    /// The sync log line (M9), after the first audio sample of a generation was answered, when its offset (its time minus its
+    /// stream time) isn't 0 or isn't the one last logged: <c>sync: generation 7: audio offset -150 ms in effect, first audio
+    /// sample stream 0:12:02.112 served 0:12:01.962 (start 0:12:01.960)</c>. All three times are on the 0-based timeline;
+    /// served minus stream is the offset. <paramref name="start"/> is the generation's reported start (in the streams'
+    /// timestamps), or null if it is unknown.
+    /// </summary>
+    private void LogSyncOnFirstAudio(PumpSample sample, TimeSpan? start)
+    {
+        var offset = sample.StreamTimestamp is { } streamTime ? sample.Timestamp - streamTime : TimeSpan.Zero;
+        lock (_syncLogGate)
+        {
+            if (sample.Generation <= _syncLogGeneration) return; // not the generation's first
+            _syncLogGeneration = sample.Generation;
+            if (offset == TimeSpan.Zero && offset == _syncLoggedOffset) return;
+            _syncLoggedOffset = offset;
+        }
+        var stream = (sample.StreamTimestamp ?? sample.Timestamp) - StartPosition;
+        var startText = start is { } s ? SyncText.Clock(s - StartPosition) : "unknown";
+        RaiseLog($"sync: generation {sample.Generation}: audio offset {SyncText.SignedMs(offset)} ms in effect, " +
+            $"first audio sample stream {SyncText.Clock(stream)} served {SyncText.Clock(sample.Timestamp - StartPosition)} " +
+            $"(start {startText})");
     }
 
     /// <summary>A Media Foundation sample, on its timeline: the streams' timestamps minus <see cref="StartPosition"/>.</summary>

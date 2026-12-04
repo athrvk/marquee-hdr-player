@@ -851,3 +851,31 @@ Tests: `MfBehaviourSpikeTests` (cue removal, in the spike's rig) and `ResyncSeek
   epochs, a late `CueEntered` of a removed cue.
 - 0.5 s is **confirmed** as the resync back-off: it is far enough from the position for Media Foundation to send a Starting with a
   position, and it lands in each state tested.
+
+### Task 2: the audio shift in the pump, bound to generations
+
+Tests: `AudioOffsetPumpTests` (exact timestamps on a fake reader) and `AudioOffsetSourceTests` (a real `MarqueeSource`, and a muted
+frame-server player for the served samples and the log line).
+
+- **`SeekLanded` keeps its signature (pre-flight F12).** The spec's A3 diagram and "The check…" rule have `SeekLanded` carry the
+  in-effect offset. Instead, `MarqueeSource.AudioOffsetInEffect` (and `AudioOffsetWanted`) are read when the check runs. The check
+  acts only when the coalescer is idle with no start pending, so no newer generation can exist between the landing and the read.
+- **`TrimPcm` moves `StreamTimestamp` with `Timestamp` (pre-flight F1).** The trim runs after the shift, so without this a trimmed
+  first PCM sample would break "served − stream = Δa", in the pump and in the `sync: generation` line. The invariant is
+  `Timestamp − StreamTimestamp == Δa` for every shifted sample. Pump tests trim with the real `TrimPcm` at a seek's start and at the
+  open cut. `Served_audio_carries_the_offset_and_the_log_says_so` plays E-AC-3 as PCM (no Dolby decoder) so the PCM route's open cut
+  runs end to end. The AAC fixtures route **compressed** (`AudioRouter.Decide`), so they exercise the compressed open-cut drop, not
+  the trim.
+- **"Ignored, logged once."** Without a video lane, the pump's wanted and in-effect offsets stay 0. One line, `audio offset ignored:
+  no video lane`, is logged per pump: by the constructor for a non-zero offset, else by the first non-zero `SetAudioOffset`.
+- **No audio, no offset.** `MarqueeSource` gives the pump an offset only when `CanSyncAudio` (video and a playable audio track);
+  otherwise 0. A video-only item's `AudioOffsetInEffect` is 0, as the model says ("ignored … for an item without audio").
+- **The open cut** reaches the gate only for a non-zero offset with a video lane, and the gate's first `Begin` clears it. A phantom
+  recovery before any seek keeps it.
+- **The `sync: generation` line** is written after answering a generation's first audio sample, when its offset isn't 0 or differs
+  from the offset last logged. "Start" is the generation's reported start, recorded under `_serveGate` before the seek releases its
+  samples. A superseded seek's report never replaces a newer generation's. Generation 0 uses `StartPosition`. If the start is
+  unknown, the line says `(start unknown)`; that should not happen.
+- **`SyncText.Clock` floors to the millisecond** (for a negative time too), so two times a whole number of milliseconds apart
+  print exactly that far apart: the parsed served − stream is exact.
+- **The `SyncText` test** is in `AudioOffsetSourceTests`, so the task's test filter runs it.

@@ -1,6 +1,6 @@
 # Open items
 
-Known gaps and deferred work, collected from the milestone reviews (M1 to M8). None of them blocked a milestone. Each line is one
+Known gaps and deferred work, collected from the milestone reviews (M1 to M9). None of them blocked a milestone. Each line is one
 item; the code names point into `src/` and `tests/`.
 
 ## M5 follow-ups (launch and identity)
@@ -78,7 +78,8 @@ keys driven from the play intent, plus the hardening list. Acceptance is in `doc
 - `OnRetargeted` after a later scrub is a no-op and leaves `InFlight` stale; the next scrub queues (safe).
 - Matroska files without Cues seek by FFmpeg's linear search, which is impractical over the network.
 - The read-ahead window is forward-only: every backward seek costs a reconnect and a re-download.
-- Pump queue caps count samples, not time: 400 TrueHD frames is only about 0.33 s.
+- Pump queue caps count samples, not time: 400 TrueHD frames is only about 0.33 s. A time-based audio queue would close it (see
+  M9 follow-ups).
 
 ### Resilience
 
@@ -241,6 +242,34 @@ engine sweep (D1 to D9). Owner acceptance is pending (see below). Left over:
 
 - `SyntheticClips` regenerates the clip cache in every test process, so parallel suite runs in several checkouts need a private
   `TEMP` each (otherwise the cache races: `UnauthorizedAccessException` on the file move).
+
+## M9 follow-ups (sync offsets and chapters)
+
+M9 adds an audio offset, applied by one resync seek per settled change, and a subtitle offset and chapters
+(`docs/design/m9-sync-chapters.md`, architecture section 14). Left over:
+
+### The audio offset
+
+- **A1, a live shift (a follow-up spike).** Shift the next audio sample served, with no seek, and let the renderer absorb the jump.
+  Nobody knows how the audio renderer, or Dolby's DD+ decoder behind it, handles a timestamp gap (later) or overlap (earlier). It
+  needs characterization tests and the owner's ears, and a stream with two offsets in one generation breaks M9's anti-goal 1.
+- **A2, a seamless splice (PCM first).** Keep served times contiguous: insert silence for later, drop samples for earlier. It is
+  sample-accurate on PCM. The compressed route would need whole-frame drops with a carried remainder, and filler frames that may
+  disturb Atmos objects. A follow-up if the owner finds the resync jump annoying (spec, Approaches).
+- **A time-based audio queue (at least 5 s).** The audio queue counts samples (400), not time. With one sized in time:
+  - ruling 17's −1 s clamp on embedded subtitle tracks could go (the cue lead would no longer be audio-bound);
+  - the TrueHD item under "Seeking and the pump" would close (400 TrueHD frames are only about 0.33 s);
+  - a positive audio offset on TrueHD would get video slack. Today `Push` overflows audio only while the video lane is empty, so
+    with Δa > 0 the video lane runs at 0 to 1 queued frames (spec A3 edges).
+- **The video queue sized in time.** 120 samples is 5 s at 24 fps but 2 s at 60 fps. So a negative audio offset at 60 fps runs about
+  1 s on overflow (about 12.5 MB at 100 Mbit/s, within the 64 MiB budget). A queue sized in time would cover −2 s without overflow.
+- **M8's read-ahead figure is wrong.** M8 says the pump reads "about half a minute ahead"
+  (`docs/design/m8-picture-subtitles-sweep.md`, The store). Subtitle packets reach their sinks only as the pump demuxes, and the
+  pump stops at the first full queue. So the cue lead is roughly the shorter queue plus Media Foundation's 1 s `BufferTime`: about
+  1.3 s on TrueHD, about 6 s on AAC or E-AC-3 at 24 fps, and about 3 s at 60 fps (spec, recon). The picture store's claim that its
+  64 MB cap "holds every track's upcoming events" was sized from that figure. The upcoming events are only the cue lead's worth,
+  not half a minute's, so the cap is ample; correct the M8 text and re-check the claim with the lead measured (the `sync: cue lead`
+  line).
 
 ## Docs
 
