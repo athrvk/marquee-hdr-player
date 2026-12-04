@@ -1,0 +1,198 @@
+namespace Marquee.Core.Screen;
+
+/// <summary>What the playback screen is, as far as OLED care cares (see <see cref="OledCare.SceneOf"/>).</summary>
+public enum Scene { None, Playing, Paused, Finished, Error, Ready }
+
+/// <summary>What kind of input woke the screen: a pointer move, a click or a key.</summary>
+public enum InputKind { Mouse, Click, Key }
+
+/// <summary>How the screen is dimmed: not at all, all black (a static scene idled), or only the stats panel faded.</summary>
+public enum OledDim { None, Black, Stats }
+
+/// <param name="WasBlack">The input woke a black screen.</param>
+/// <param name="Swallow">The input is not to act: a move or click that woke a black screen (a key still acts).</param>
+public readonly record struct OledWake(bool WasBlack, bool Swallow);
+
+/// <param name="X">The overlay's shift in DIPs (0 until the orbit lands).</param>
+/// <param name="Y">The overlay's shift in DIPs (0 until the orbit lands).</param>
+public sealed record OledState(OledDim Dim, int X, int Y);
+
+/// <summary>
+/// OLED care's state machine (design: <c>docs/design/oled-care.md</c>): a static scene (paused, finished, error, the ready screen)
+/// that sits idle for <see cref="IdleToDim"/> goes black, and the stats panel over playback fades after <see cref="StatsIdle"/>.
+/// Any input wakes it. Pure logic with no UI types.
+/// <para>
+/// Thread-safe like <see cref="ScreenModel"/>: one lock, a timer from the injected clock, and an epoch so a stale callback does
+/// nothing. <see cref="Changed"/> is raised outside the lock, only when <see cref="State"/> actually changed (log lines are
+/// written there too, just before it); handlers must be quick and marshal to the UI themselves.
+/// </para>
+/// </summary>
+public sealed class OledCare : IDisposable
+{
+    public static readonly TimeSpan IdleToDim = TimeSpan.FromMinutes(3);
+    public static readonly TimeSpan StatsIdle = TimeSpan.FromMinutes(3);
+    public static readonly TimeSpan OrbitStep = TimeSpan.FromMinutes(2);
+    public const int RingHalf = 3;
+
+    private readonly TimeProvider _clock;
+    private readonly Action<string>? _log;
+    private readonly TimeSpan _idleToDim, _statsIdle;
+    private readonly object _gate = new();
+    private bool _enabled, _statsOpen, _menuOpen, _disposed;
+    private Scene _scene = Scene.None;
+    private OledDim _dim = OledDim.None;
+    private ITimer? _timer;
+    private int _epoch;
+
+    /// <param name="idle">Overrides both idle times (a Debug aid); null uses <see cref="IdleToDim"/> and <see cref="StatsIdle"/>.</param>
+    public OledCare(TimeProvider clock, Action<string>? log = null, bool enabled = true, TimeSpan? idle = null)
+    {
+        _clock = clock;
+        _log = log;
+        _enabled = enabled;
+        _idleToDim = idle ?? IdleToDim;
+        _statsIdle = idle ?? StatsIdle;
+    }
+
+    public OledState State { get { lock (_gate) return Compute(); } }
+
+    public bool Enabled { get { lock (_gate) return _enabled; } }
+
+    public event Action? Changed;
+
+    /// <summary>Care on or off. Off: nothing dims, a dim clears (no wake line) and the count stops. On: a fresh count.</summary>
+    public void SetEnabled(bool on) => Update(logs =>
+    {
+        if (_enabled == on) return;
+        _enabled = on;
+        if (!on) _dim = OledDim.None;
+        logs.Add(on ? "oled: care on" : "oled: care off");
+        Restart();
+    });
+
+    /// <summary>The scene changed (a changed value restarts the count). A black screen wakes when playback starts.</summary>
+    public void SetScene(Scene scene) => Update(logs =>
+    {
+        if (_scene == scene) return;
+        _scene = scene;
+        // A static scene to another stays black; a faded stats panel stays faded until input or black.
+        if (_enabled && _dim == OledDim.Black && !IsStatic(scene))
+        {
+            _dim = OledDim.None;
+            logs.Add("oled: woke (playback)");
+        }
+        Restart();
+    });
+
+    /// <summary>The stats panel opened or closed. Closing clears a stats fade.</summary>
+    public void SetStatsOpen(bool open) => Update(_ =>
+    {
+        if (_statsOpen == open) return;
+        _statsOpen = open;
+        if (!open && _dim == OledDim.Stats) _dim = OledDim.None;
+        Restart();
+    });
+
+    /// <summary>The context menu opened or closed. An open menu blocks the fade.</summary>
+    public void SetMenuOpen(bool open) => Update(_ =>
+    {
+        if (_menuOpen == open) return;
+        _menuOpen = open;
+        Restart();
+    });
+
+    /// <summary>
+    /// Any input: it restarts the count and wakes a black screen or a faded stats panel. A move or click that woke a black
+    /// screen is swallowed (<see cref="OledWake.Swallow"/>); a key is not.
+    /// </summary>
+    public OledWake Input(InputKind kind)
+    {
+        var wake = new OledWake(false, false);
+        Update(logs =>
+        {
+            if (!_enabled) return;
+            if (_dim != OledDim.None)
+            {
+                bool black = _dim == OledDim.Black;
+                wake = new OledWake(black, black && kind != InputKind.Key);
+                _dim = OledDim.None;
+                logs.Add($"oled: woke ({kind.ToString().ToLowerInvariant()})");
+            }
+            Restart();
+        });
+        return wake;
+    }
+
+    /// <summary>
+    /// The scene the screen shows: an error card (not a Retry's "Reconnecting…", which counts as playing) is <see cref="Scene.Error"/>,
+    /// then Finished, Paused, the ready screen, playing (an item is open or opening) and none.
+    /// </summary>
+    public static Scene SceneOf(ScreenState state, bool ready, bool hasItem) =>
+        state.Card == Card.Error ? state.Retrying ? Scene.Playing : Scene.Error
+        : state.Card == Card.Finished ? Scene.Finished
+        : state.Card == Card.Paused ? Scene.Paused
+        : ready ? Scene.Ready
+        : hasItem ? Scene.Playing
+        : Scene.None;
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+            _epoch++;
+            _timer?.Dispose();
+            _timer = null;
+        }
+    }
+
+    private static bool IsStatic(Scene scene) => scene is Scene.Paused or Scene.Finished or Scene.Error or Scene.Ready;
+
+    private OledState Compute() => new(_dim, 0, 0);
+
+    /// <summary>Does the idle count run now: care on, menu closed, not black, and a static scene or a playing one with the stats panel up.</summary>
+    private bool Counting() =>
+        _enabled && !_menuOpen && _dim != OledDim.Black
+        && (IsStatic(_scene) || (_scene == Scene.Playing && _statsOpen && _dim == OledDim.None));
+
+    /// <summary>Restarts the idle count (or stops it when nothing counts). Call under the lock.</summary>
+    private void Restart()
+    {
+        _timer?.Dispose();
+        _timer = null;
+        int mine = ++_epoch;
+        if (!Counting()) return;
+        var due = IsStatic(_scene) ? _idleToDim : _statsIdle;
+        _timer = _clock.CreateTimer(_ => OnElapsed(mine), null, due, Timeout.InfiniteTimeSpan);
+    }
+
+    private void OnElapsed(int epoch) => Update(logs =>
+    {
+        if (epoch != _epoch || !Counting()) return;
+        if (IsStatic(_scene))
+        {
+            _dim = OledDim.Black;
+            logs.Add($"oled: faded ({_scene.ToString().ToLowerInvariant()})");
+        }
+        else
+        {
+            _dim = OledDim.Stats;
+            logs.Add("oled: faded (stats)");
+        }
+    });
+
+    private void Update(Action<List<string>> apply)
+    {
+        var logs = new List<string>();
+        bool changed;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            var before = Compute();
+            apply(logs);
+            changed = before != Compute();
+        }
+        foreach (var line in logs) _log?.Invoke(line);
+        if (changed) Changed?.Invoke();
+    }
+}
