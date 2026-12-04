@@ -3,6 +3,7 @@ using System.Text;
 using Marquee.Core.Demux;
 using Marquee.Core.Logging;
 using Marquee.Core.Screen;
+using Marquee.Core.Sync;
 
 namespace Marquee.Core.Stats;
 
@@ -84,11 +85,13 @@ public sealed class StatsModel(TimeProvider clock)
                 ? string.Create(Inv, $"{input.VolumePercent} % · muted")
                 : string.Create(Inv, $"{input.VolumePercent} % · not muted")),
             new("Subtitles", SubtitleRow(input)),
+            new("Sync", SyncRow(input.Sync)),
             new("Source", SourceRow(kind, input.Retries)),
             new("Speed", speedText),
             new("Read-ahead", kind == "File" ? Dash : ReadAheadRow(input)),
             new("Buffer", videoAhead is TimeSpan b ? string.Create(Inv, $"{b.TotalSeconds:0.0} s") : Dash),
             new("Position", PositionRow(input)),
+            new("Chapter", input.Chapter is { } c ? string.Create(Inv, $"{c.Number} / {c.Count} · {c.Title}") : Dash),
         ];
     }
 
@@ -127,6 +130,22 @@ public sealed class StatsModel(TimeProvider clock)
         var text = CardModel.Elapsed(i.Position, total);
         if (CardModel.Total(total) is string t) text += " / " + t;
         return string.Create(Inv, $"{text} · seeks {i.Seeks}");
+    }
+
+    /// <summary>"audio −150 ms · subtitles +1.3 s": "—" for no audio offset, "off" for no subtitles, a state in brackets while it waits.</summary>
+    private static string SyncRow(SyncStats? s)
+    {
+        if (s is null) return Dash;
+        string audio = s.Audio is not { } a ? Dash
+            : SyncText.AudioDisplay(a) + s.AudioState switch
+            {
+                AudioSyncState.Applying => " (applying)",
+                AudioSyncState.OnPlay => " (on Play)",
+                AudioSyncState.NextSeek => " (next seek)",
+                AudioSyncState.NextItem => " (next item)",
+                _ => "",
+            };
+        return $"audio {audio} · subtitles {(s.Subtitle is { } t ? SyncText.SubtitleDisplay(t) : "off")}";
     }
 
     private static string SubtitleRow(StatsInput i)

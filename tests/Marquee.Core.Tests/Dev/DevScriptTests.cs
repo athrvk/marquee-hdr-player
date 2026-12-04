@@ -307,4 +307,112 @@ public class DevScriptTests
         var error = Fails("state\nseek\njump\n");
         Assert.Equal(2, error.Line);
     }
+
+    // ---- M9: the sync offsets and chapters (signs only where allowed) ----
+
+    [Fact]
+    public void Offsets_parse_moves_and_signed_values()
+    {
+        Assert.Equal(new DevStep(1, null, DevStepKind.AudioOffset, "audio-offset -150", Move: DevMove.Set, Value: -150),
+            One("audio-offset -150"));
+        Assert.Equal(new DevStep(1, null, DevStepKind.AudioOffset, "audio-offset +0", Move: DevMove.Set, Value: 0),
+            One("audio-offset +0"));
+        Assert.Equal(new DevStep(1, null, DevStepKind.SubtitleOffset, "subtitle-offset +2000", Move: DevMove.Set, Value: 2000),
+            One("subtitle-offset +2000"));
+        Assert.Equal(new DevStep(1, null, DevStepKind.AudioOffset, "audio-offset earlier", Move: DevMove.Earlier),
+            One("audio-offset earlier"));
+        Assert.Equal(DevMove.Later, One("audio-offset LATER").Move);
+        Assert.Equal(DevMove.Reset, One("subtitle-offset reset").Move);
+        Assert.Equal(DevMove.Earlier, One("subtitle-offset earlier").Move);
+        Assert.Equal(-5000, One("subtitle-offset -5000").Value);
+        Assert.Equal(0, One("audio-offset -0").Value);
+    }
+
+    [Theory]
+    [InlineData("audio-offset 150", "150")]
+    [InlineData("subtitle-offset 2000", "2000")]
+    [InlineData("audio-offset 0", "0")]
+    public void An_unsigned_offset_is_an_error(string line, string arg)
+    {
+        Assert.Equal($"bad offset \"{arg}\": a set value needs its sign (+0, -150)", Fails(line).Reason);
+    }
+
+    [Theory]
+    [InlineData("audio-offset +1.5")]
+    [InlineData("audio-offset +-5")]
+    [InlineData("audio-offset -")]
+    [InlineData("audio-offset +ten")]
+    [InlineData("subtitle-offset +99999999999")]
+    [InlineData("subtitle-offset sooner")]
+    public void A_bad_offset_is_an_error(string line)
+    {
+        Assert.Contains("bad offset", Fails(line).Reason);
+    }
+
+    [Fact]
+    public void Chapter_parses_next_prev_and_a_number()
+    {
+        Assert.Equal(new DevStep(1, null, DevStepKind.Chapter, "chapter next", Move: DevMove.Next), One("chapter next"));
+        Assert.Equal(new DevStep(1, null, DevStepKind.Chapter, "chapter prev", Move: DevMove.Prev), One("chapter prev"));
+        Assert.Equal(new DevStep(1, null, DevStepKind.Chapter, "chapter 3", Move: DevMove.Number, Value: 3), One("chapter 3"));
+        Assert.Equal(new DevStep(1, S(1), DevStepKind.Chapter, "at 1 chapter NEXT", Move: DevMove.Next), One("at 1 chapter NEXT"));
+        Assert.Equal(40, One("chapter 40").Value);
+    }
+
+    [Theory]
+    [InlineData("chapter 0", "0")]
+    [InlineData("chapter +3", "+3")]
+    [InlineData("chapter -1", "-1")]
+    [InlineData("chapter 1.5", "1.5")]
+    [InlineData("chapter first", "first")]
+    public void Chapter_zero_and_signed_numbers_are_errors(string line, string arg)
+    {
+        Assert.Contains($"bad chapter \"{arg}\"", Fails(line).Reason);
+    }
+
+    [Theory]
+    [InlineData("at -1 state")]
+    [InlineData("at +1 state")]
+    [InlineData("seek +3")]
+    [InlineData("wait -1")]
+    public void Times_still_take_no_sign(string line)
+    {
+        Assert.Contains("bad time", Fails(line).Reason);
+    }
+
+    [Theory]
+    [InlineData("audio-offset")]
+    [InlineData("subtitle-offset")]
+    [InlineData("chapter")]
+    [InlineData("audio-offset nowait")]
+    public void The_new_steps_need_their_argument(string line)
+    {
+        Assert.Contains("missing", Fails(line).Reason);
+    }
+
+    // ---- Pre-flight F2: a trailing nowait completes the step once it is issued or staged ----
+
+    [Fact]
+    public void Nowait_ends_seek_skip_and_the_offsets()
+    {
+        Assert.Equal(new DevStep(1, null, DevStepKind.Skip, "skip +10 nowait", Forward: true, NoWait: true), One("skip +10 nowait"));
+        Assert.Equal(new DevStep(1, null, DevStepKind.Seek, "seek 3 nowait", Time: S(3), NoWait: true), One("seek 3 nowait"));
+        Assert.Equal(new DevStep(1, null, DevStepKind.AudioOffset, "audio-offset earlier NoWait", Move: DevMove.Earlier, NoWait: true),
+            One("audio-offset earlier NoWait"));
+        Assert.Equal(new DevStep(1, null, DevStepKind.SubtitleOffset, "subtitle-offset -500 nowait", Move: DevMove.Set, Value: -500, NoWait: true),
+            One("subtitle-offset -500 nowait"));
+        Assert.False(One("skip -10").NoWait);
+        Assert.False(One("audio-offset +200").NoWait);
+    }
+
+    [Theory]
+    [InlineData("chapter next nowait")]
+    [InlineData("state nowait")]
+    [InlineData("play nowait")]
+    [InlineData("skip +10 nowait nowait")]
+    [InlineData("audio-offset -150 now")]
+    public void Nowait_goes_only_after_seek_skip_and_the_offsets(string line)
+    {
+        Assert.Contains("unexpected", Fails(line).Reason);
+    }
 }

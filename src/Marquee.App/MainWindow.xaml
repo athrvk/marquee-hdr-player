@@ -26,6 +26,19 @@
             <KeyboardAccelerator Key="Enter" Invoked="OnEnterKey" />
             <KeyboardAccelerator Key="Space" Invoked="OnPlayPause" />
             <KeyboardAccelerator Key="Home" Invoked="OnHomeKey" />
+            <!-- M9 audio sync: J earlier, K later; with Shift, the reset (its own accelerators: a plain one returns when Shift is down). -->
+            <KeyboardAccelerator Key="J" Invoked="OnAudioSyncKey" />
+            <KeyboardAccelerator Key="K" Invoked="OnAudioSyncKey" />
+            <KeyboardAccelerator Key="J" Modifiers="Shift" Invoked="OnAudioSyncKey" />
+            <KeyboardAccelerator Key="K" Modifiers="Shift" Invoked="OnAudioSyncKey" />
+            <!-- M9 subtitle sync, on the shown track: G earlier, H later; with Shift, the reset (as J / K). -->
+            <KeyboardAccelerator Key="G" Invoked="OnSubtitleSyncKey" />
+            <KeyboardAccelerator Key="H" Invoked="OnSubtitleSyncKey" />
+            <KeyboardAccelerator Key="G" Modifiers="Shift" Invoked="OnSubtitleSyncKey" />
+            <KeyboardAccelerator Key="H" Modifiers="Shift" Invoked="OnSubtitleSyncKey" />
+            <!-- M9 chapters: PgUp previous, PgDn next (mpv's keys). -->
+            <KeyboardAccelerator Key="PageUp" Invoked="OnChapterKey" />
+            <KeyboardAccelerator Key="PageDown" Invoked="OnChapterKey" />
             <KeyboardAccelerator Key="O" Modifiers="Control" Invoked="OnOpenKey" />
             <KeyboardAccelerator Key="F10" Modifiers="Shift" Invoked="OnMenuKey" />
             <KeyboardAccelerator Key="Application" Invoked="OnMenuKey" />

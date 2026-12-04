@@ -10,6 +10,7 @@ namespace Marquee.App;
 /// <param name="Titles">The title chain's local steps (one per process: it owns an <c>HttpClient</c>).</param>
 /// <param name="Cinemeta">The Cinemeta lookup, through the on-disk cache (one per process: it owns an <c>HttpClient</c>).</param>
 /// <param name="Resume">Where each file was left (<c>resume.json</c>); thread-safe, loaded on first use.</param>
+/// <param name="Settings">The global settings (<c>settings.json</c>: the audio sync offset); thread-safe, read at the first open.</param>
 sealed record AppServices(
     AppPaths Paths, FirstRunStore FirstRun, Registration Registration, string Version, TitleChain Titles, CinemetaClient Cinemeta,
-    ResumeStore Resume);
+    ResumeStore Resume, SettingsStore Settings);

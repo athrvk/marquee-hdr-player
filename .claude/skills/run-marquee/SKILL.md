@@ -61,6 +61,17 @@ What to look for in the log:
 | `picture: shown event …`, `picture: re-placed event …`, `picture: held event …`, `picture: images arrived …`, `picture: cleared (stream n)` | **Only with `--log`.** The picture on screen: the images' host rectangles (`[x,y,w,h; …]`), the host size and the bar's height (`bar 0` hidden); `re-placed … for the bar (shown\|hidden[, unmoved])` is the lift; `held` means no video size yet; `no images in the store` means the store dropped the event |
 | `dev pictures: <step>` | The `MARQUEE_DEV_PICTURES=1` script's steps (Debug only, see below) |
 | `dev script: …` | The `MARQUEE_DEV_SCRIPT` driver's steps, completions, `state` and `stats` lines (Debug only, see "Scripted runs") |
+| `sync: audio offset read: <ms> ms`, `sync: audio offset <ms> ms wanted (<key J\|key K\|key Shift+J\|menu\|script>)`, `sync: audio offset <ms> ms saved` | The audio offset: the stored value at the launch's first open (a scripted run or a check mode logs `… 0 ms (a scripted run reads no settings)` or `… 0 ms (a check mode reads no settings)` instead), each change, its save when it settles (a change still unsaved at the close, a replace or a Retry first logs `… change flushed at the close\|replace\|retry`) |
+| `sync: audio resync seek to <h:mm:ss.fff> for <ms> ms`, `sync: audio resync not needed (bound by seek\|switch)`, `… after the landing`, `… held (paused)`, `… on Play`, `… skipped (<why>)` | What happened once a change settled, or at the next landing, switch end or Play: the resync seek, or why none was made |
+| `sync: generation <g>: audio offset <ms> ms in effect, first audio sample stream <t> served <t> (start <t>)` | The core's proof of the shift: served − stream = the offset |
+| `sync: subtitle offset <ms> ms wanted (<key G\|key H\|key Shift+G\|menu\|script>), track <stream:n\|file:name>`, `sync: subtitle offset at the built-in limit (-1000 ms)` | A subtitle offset change on the shown track (each track keeps its own value); a built-in track stepped to its −1 s floor |
+| `sync: subtitle offset <ms> ms (<tag>), track <stream:n\|file:name>, epoch <e>: <n> cues re-timed in <ms> ms` | A track's cues moved to its offset, by the settle (`key …`, `menu`, `script`) or at an open, a Retry or a late resume key (`stored`); ends `(superseded)` when a newer change on the track took over. The time is for reading, never a check |
+| `sync: subtitle offset <ms> ms saved, track <key>`, `sync: subtitle offsets read: <key> <ms> ms, …`, `sync: subtitle offset changes flushed at the close\|replace\|retry`, `sync: subtitle offsets kept for this session (no resume key)` | Per-title storage in `resume.json`: a change saved once its re-time is done (or at the close, a replace or a Retry), the stored values at the open, and an item with no resume key (a scripted run logs `… (a scripted run reads and writes no store)`) |
+| `sync: subtitle offsets for the late key: <n> stored, <n> changed this session (kept, saved)` | The resume key arrived after the open: the session's changes are saved under it, the other tracks take their stored values |
+| `chapters: <n> (first "<title>" at <h:mm:ss.fff>)`, `chapters: none` | The chapters read at open (on the 0-based timeline) |
+| `chapter: <next\|prev\|menu\|script> -> <n> / <count> "<title>" at <t> (from <t>)`, `… (no seek: within 0.5 s)`, `chapter: last chapter`, `chapter: keys ignored (<why>)` | A chapter jump (PgUp/PgDn, a menu pick, the driver): where it went and from where; a start within 0.5 s of the position with nothing in flight seeks nothing; Next on the last chapter; a key or pick that does nothing (no chapters, the source can't seek, the duration is unknown, a card, before the first chapter, the panel is open), once per reason per item |
+| `sync: cue lead <s.f> s (sink read position - playback position)` | **Only with `--log`.** How far ahead of playback the latest subtitle packet was read, while playing: at the first bar tick, then every 10 s of playback; none until a subtitle packet is read after a seek |
+| `subtitle cue dropped: <id> (an older offset epoch)` | **Only with `--log`.** A cue a re-time removed or replaced entered or exited; the router ignores it |
 | `display: kept awake (playing)`, `display: released (<reason>)` | The display is held awake while playing (any window state, not minimised) and released on pause, the Finished or error card, no item, a minimised window and the close; transitions only, the reason is `paused`, `ended or failed`, `no item`, `minimised` or `closing` |
 | `display: screen saver blocked`, `display: keep awake failed (SetThreadExecutionState returned 0)` | A screen saver or monitor-power command swallowed while held (once per held period); a refused hold (retried at the next refresh) |
 | `activation:` | A redirected launch (the running instance logs it), or one kept for a relaunch while closing |
@@ -74,6 +85,11 @@ What to look for in the log:
 | `A` | Next audio track (wraps); queued while an audio switch or a skip is in flight |
 | `S` | Next subtitle track, then Off, then wraps |
 | `C` | Subtitles off, or back on (the last track shown, else the first) |
+| `J` / `K` | Audio sync 50 ms earlier / later (within ±2 s); a notice shows the value. Applied by one resync seek 500 ms after the last press (held while paused until Play), and saved to `settings.json` (never in a scripted run) |
+| Shift+`J` (or Shift+`K`) | Audio sync back to 0 |
+| `G` / `H` | The shown subtitle track 100 ms earlier / later (files ±30 s, built-in −1 s … +30 s); a notice shows the value, "No subtitles" when off. The track's cues are re-timed 500 ms after the last press, and the value is saved per title and track in `resume.json` (never in a scripted run) |
+| Shift+`G` (or Shift+`H`) | The shown subtitle track's sync back to 0 |
+| PgUp / PgDn | Previous / next chapter, with the notice `Chapter <n> / <count> · <title>` (`Last chapter` on the last). PgUp more than 3 s into a chapter goes to its start. A start within 0.5 s of the position seeks nothing. Ignored with no chapters, a source that can't seek, an unknown duration, and on the Finished or Error card |
 | `T`, or the bar's button | Opens and closes the audio & subtitles panel; ↑ / ↓ move and Enter picks while it's open |
 | `F`, or a double-click on the picture | Full screen on and off |
 | Esc | Closes the panel, else leaves full screen |
@@ -82,12 +98,12 @@ What to look for in the log:
 | Enter | Picks in the panel; else Retry (error card), or Play next / Watch again (Finished card; Play next when it is offered) |
 | `Ctrl+O` | Windows' file picker at any time; playback keeps going until a file is picked |
 | `I`, or the panel's `[×]` | Stats for nerds on and off (top-right, dim, takes no keys; stays across items) |
-| Right-click on the picture, Shift+F10, the Menu key | The menu: Play/Pause, Audio ▸, Subtitles ▸, Open file…, Full screen, Copy debug info, Stats for nerds. Not over the Error or Finished cards or the open track panel; while it is open the player's keys go to the menu |
+| Right-click on the picture, Shift+F10, the Menu key | The menu: Play/Pause, Audio ▸ (tracks, then Sync earlier / later / Reset sync), Subtitles ▸ (the same for the shown track), Chapters ▸ (Previous / Next chapter, then one row per chapter with its start, the current one ticked; absent with no chapters or no seeking), Open file…, Full screen, Copy debug info, Stats for nerds. Not over the Error or Finished cards or the open track panel; while it is open the player's keys go to the menu |
 | Home | Undoes a resume (back to 0) for a while |
 | Drop a file on the window | Opens the first video or playlist; anything else shows "Marquee can't open that file" |
 | Media keys, the Windows media flyout | Play and Pause follow the play intent (also during a held Play); Next is Play next on the Finished card |
 | Mouse move | Shows the bar and the cursor; both fade after 2 s still (the bar stays while paused or with the pointer on it) |
-| Hover / click / drag on the bar's line | Thicker line with a time label; a click seeks at once; a drag seeks on release |
+| Hover / click / drag on the bar's line | Thicker line with a time label (and, with chapters, the hovered chapter's title above it, trimmed at 320 px); a click seeks at once; a drag seeks on release. Chapter ticks (2 px, the track's colour) mark each chapter after 0; a click never snaps to them |
 | Click on the bar's right time | Remaining ↔ total |
 
 Unattended runs can't press keys or move the mouse (no input injection), so the stats panel has a Debug-only hook: set `MARQUEE_DEV_STATS=1` in the environment before launching a Debug build and it shows the panel at startup and copies the debug info once after the item opens (read the clipboard afterwards). It is not a flag and doesn't exist in Release. `MARQUEE_DEV_PICTURES=1` is the same kind of hook for picture subtitles (Debug only, not a flag): on the first item it holds the bar up from 2.5 s to 4.5 s, seeks back to 0.5 s, seeks forward to 3.2 s and presses `S` once, logging each step as `dev pictures: <step>` (run with `--log` to also get the `picture:` lines). Use it on an SDR clip with a picture subtitle track; it never runs in a check mode. Everything else is an owner check: hover, clicks, drags and keys are owner checks.
@@ -99,9 +115,10 @@ When checking a log entry from the owner's run, redact `DISPLAY#…` monitor pat
 `MARQUEE_DEV_SCRIPT=<script file>` makes a **Debug** build run a small step script on its first item, once it plays, so an agent can
 check playback on any file without the mouse or keyboard. It is read once at launch, never runs in a check mode, is not a flag and
 doesn't exist in Release. It is independent of `MARQUEE_DEV_STATS` and `MARQUEE_DEV_PICTURES`. Every step takes the path a person's
-input takes (the scrub, the skip key, the play intent, the panel's pick, the bar, `AppWindow`, the Esc toggle); nothing is sent as
-input. The bar's 250 ms tick drives it, and at most one step starts per tick, so a change on screen is drawn before the next step
-reads it.
+input takes (the scrub, the skip key, the play intent, the panel's pick, the bar, `AppWindow`, the Esc toggle, the J / K and G / H
+presses or their setters, PgUp / PgDn and the menu's chapter pick); nothing is sent as input. The bar's 250 ms tick drives it, and at most one step starts per tick, so a change on screen is drawn before the next step
+reads it. The one exception: the step after a `nowait` step starts in the same tick (a local seek lands well within a tick, so
+only then does the next step meet it in flight).
 
 One step per line; blank lines and `#` lines are skipped. `at <time> <step>` waits until the position (the bar's: a pending seek's
 target) is at least `<time>`; without `at`, a step runs once the previous one completed. `<time>` is seconds (`95`, `95.5`), `mm:ss`
@@ -111,6 +128,7 @@ or `hh:mm:ss[.fff]`.
 |---|---|---|
 | `seek <time>` | The bar's scrub path | The seek has landed (logs `dev script: <n> landed, position <s>`) |
 | `skip +10` / `skip -10` | One → / ← press (only these two spellings): back is the key's own 5 s | The seek has landed |
+| `seek …` / `skip …` / `audio-offset …` / `subtitle-offset …` with a trailing `nowait` | The same step | At once, once issued or staged (`dev script: <n> issued (nowait): in flight <s\|none>, queued <s\|none>`, `… audio offset <±ms> ms staged (nowait[, a seek to <s> in flight])`); the next step starts in the same tick |
 | `play` / `pause` | The play intent (as the media keys: never a second Play) | At once |
 | `audio <stream>` | The panel's pick of that audio track | At once (the switch may still be landing) |
 | `subtitle <stream>` / `subtitle off` | The panel's pick of that subtitle track, or Off | At once |
@@ -121,6 +139,10 @@ or `hh:mm:ss[.fff]`.
 | `stats` | `dev script: stats <Label>=<Value>` per stats row, then `dev script: stats track <SECTION> "<label>" stream <idx>` per panel row | At once |
 | `snap <name>` | Pauses if playing, logs `dev script: snap <name> ready`, waits for `<name>.done` next to the script (20 s at most), resumes, logs `… done` or `… timed out` | That line |
 | `wait <seconds>` | Real time | After the wait |
+| `audio-offset earlier` / `later` / `reset` | One J / K / Shift+J press (tag `script`) | The change is in effect: `dev script: <n> audio offset <±ms> ms in effect` (its resync landed, or a seek bound it); `… held (paused)` while paused (the resync follows `play`); `… not applied (<why>)` with no video, no audio, a source that can't seek, the Finished card, or no resync target |
+| `audio-offset <±ms>` (`+0`, `-150`, `+2000`: the sign is required) | The same setter, rounded to 50 ms and clamped to ±2 s | As above |
+| `subtitle-offset earlier` / `later` / `reset` / `<±ms>` | One G / H / Shift+G press, or the set value (100 ms steps; files ±30 s, built-in −1 s … +30 s), on the shown track | The shown track's re-time is done: `dev script: <n> subtitle offset <±ms> ms re-timed`; at once `… not applied (no subtitles)` with subtitles off |
+| `chapter next` / `prev` / `<n>` (n ≥ 1, no sign) | PgDn / PgUp, or the menu's pick of chapter n | A seek: its landing (`dev script: <n> landed, position <s>`). Otherwise at once: `dev script: <n> chapter: no seek (within 0.5 s\|last chapter\|<why ignored>)` |
 | `quit` | The window's normal close | — |
 
 Each step logs `dev script: <n> <step text>` as it starts. A parse error logs `dev script: line <n>: <reason>` and nothing runs; the
@@ -132,12 +154,17 @@ A scripted run never touches the owner's app data: there is no resume (nothing r
 Cinemeta lookup (the cards show the cleaned file name, and the cache is not written). The state line has a fixed form:
 
 ```
-dev script: state pos=<s.fff> playing=<bool> picture=<none|event <id> stream <s> start <s.fff>> overlay=<none|<id> [x,y,w,h; …]> text=<none|"…"> bar=<bool> fullscreen=<bool> host=<w>x<h> video=<x,y,w,h|none> audio=<idx|none> subtitle=<idx|off> awake=<bool>
+dev script: state pos=<s.fff> playing=<bool> picture=<none|event <id> stream <s> start <s.fff>> overlay=<none|<id> [x,y,w,h; …]> text=<none|"…"> bar=<bool> fullscreen=<bool> host=<w>x<h> video=<x,y,w,h|none> audio=<idx|none> subtitle=<idx|off> awake=<bool> audio_offset=<±ms> audio_offset_in_effect=<±ms> subtitle_offset=<±ms|off> chapter=<n>/<count>|none
 ```
 
 `picture` is the router's current picture, `overlay` what `PictureOverlay` draws (host rectangles), `text` the subtitle line (60
 characters at most, quotes escaped), `video` the picture's rectangle (`PicturePlacement.PictureRect`), `awake` whether the display is held awake (`DisplayAwake`), `playing` the play intent (no
-card up).
+card up). `audio_offset` is the wanted audio offset and `audio_offset_in_effect` the one the item's audio is served with; both are
+always signed (`+0` for zero). `subtitle_offset` is the shown track's (`off` with subtitles off). `chapter` is the current chapter
+(the landing hint counts), `0/<count>` before the first one, `none` without chapters shown.
+
+A scripted run reads and writes no settings: the audio offset starts at 0 (`sync: audio offset 0 ms (a scripted run reads no
+settings)`) and subtitle offsets live for the session only.
 
 Run it with `dev-run.ps1` (next to this file). It launches the exe with `--log` and the variable set for that process only, tails
 the log, captures each snap with `PrintWindow` into `<OutDir>\<name>.png`, writes the `.done` file, copies the log to `OutDir` at
@@ -162,6 +189,30 @@ quit
 "@ | Set-Content $script
 .\.claude\skills\run-marquee\dev-run.ps1 -Exe $exe -Source $clip -Script $script
 ```
+
+An M9 check on the chapter fixture (`chapters-sync.mkv` from the test clips; its subtitles start off, so its embedded track is
+picked first; read the stream indexes from a first `stats`):
+
+```
+# chapters at 0, 4, 8, 12 s; a cue "Line two" from 5.0 to 7.0 s
+subtitle 2
+at 1 chapter next
+state
+chapter next
+chapter prev
+at 5.5 state
+subtitle-offset +2000
+state
+at 7.5 state
+audio-offset -150
+stats
+quit
+```
+
+Expect `chapter=2/4` after the first jump, `text="Line two"` at 5.5 s, `text=none` after the re-time (the cue moved to 7–9 s) and
+`"Line two"` again at 7.5 s, then `sync: audio resync seek to …` and `sync: generation <g>: audio offset -150 ms in effect, first
+audio sample stream <t> served <t> …` with served − stream = −0.150 s, and the stats row `Sync=audio −150 ms · subtitles +2.0 s`.
+For one resync per burst: `audio-offset earlier nowait` three times, then `audio-offset earlier`.
 
 If the run ends any other way than by the app exiting (the timeout, an error, Ctrl+C), `dev-run.ps1` closes the window; a Marquee
 that still won't exit is reported as `dev-run: WARNING Marquee pid <n> is still running`. Delete the PNGs and logs afterwards; never

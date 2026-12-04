@@ -48,6 +48,7 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
     private TimeSpan? _inFlight, _queued;
     private long _issuedAt;
     private bool _switching, _switchClockRunning;
+    private bool _resync; // the seek in flight is the audio resync's (meaningful only while _inFlight is set; Issue clears it)
     private long _switchStartedAt;
 
     /// <summary>The target in flight, or null when idle.</summary>
@@ -55,6 +56,91 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
 
     /// <summary>The target queued behind the one in flight, or null.</summary>
     public TimeSpan? Queued { get { lock (_gate) return _queued; } }
+
+    /// <summary>
+    /// True while the seek in flight is an audio resync (<see cref="Resync"/>). Cleared by its landing, by a scrub taking it
+    /// over (<see cref="OnRetargeted"/>), by <see cref="EndAudioSwitch"/>, <see cref="Release"/> and the landing timeout.
+    /// </summary>
+    public bool InFlightIsResync
+    {
+        get
+        {
+            (string? Message, bool EndedSwitch) released;
+            bool resync;
+            lock (_gate)
+            {
+                released = ExpireStale();
+                resync = _inFlight is not null && _resync;
+            }
+            Finish(released);
+            return resync;
+        }
+    }
+
+    /// <summary>Nothing in flight, nothing queued and no audio switch: the player is not mid-seek (a stale seek or switch expires first).</summary>
+    public bool IsIdle
+    {
+        get
+        {
+            (string? Message, bool EndedSwitch) released;
+            bool idle;
+            lock (_gate)
+            {
+                released = ExpireStale();
+                idle = _inFlight is null && _queued is null && !_switching;
+            }
+            Finish(released);
+            return idle;
+        }
+    }
+
+    /// <summary>
+    /// The late resume jump (a title looked up after the open) may be set now: nothing is queued, and what is in flight, if
+    /// anything, is only an audio resync. The jump then goes through <see cref="Scrub"/>, which takes the resync's seek over, so
+    /// the jump is not lost behind a resync the user never asked for. Any other seek in flight, or a queued skip, means the
+    /// user came first and the jump is dropped.
+    /// </summary>
+    public bool LateJumpMayGo
+    {
+        get
+        {
+            (string? Message, bool EndedSwitch) released;
+            bool may;
+            lock (_gate)
+            {
+                released = ExpireStale();
+                may = (_inFlight is null || _resync) && _queued is null;
+            }
+            Finish(released);
+            return may;
+        }
+    }
+
+    /// <summary>
+    /// The audio resync (M9): the seek the app issues itself to make a new audio offset take effect. Only when idle (nothing in
+    /// flight or queued, no audio switch): <paramref name="target"/> is then in flight, marked (<see cref="InFlightIsResync"/>),
+    /// and used exactly as given (the caller chose it with <c>SeekClamp</c>; no clamp here). False, with nothing changed, when
+    /// not idle, or when <paramref name="duration"/> is zero or less (unknown). The caller sets the position and, as for a
+    /// press, reports the landing through <see cref="OnLanded"/>.
+    /// </summary>
+    public bool Resync(TimeSpan target, TimeSpan duration)
+    {
+        if (duration <= TimeSpan.Zero) return false;
+        (string? Message, bool EndedSwitch) released;
+        bool issued = false;
+        lock (_gate)
+        {
+            released = ExpireStale();
+            if (_inFlight is null && _queued is null && !_switching)
+            {
+                Issue(target);
+                _resync = true;
+                issued = true;
+            }
+        }
+        Finish(released);
+        return issued;
+    }
 
     /// <summary>A press of <paramref name="delta"/>: the position to set now, or null (queued, or nothing to do).</summary>
     public TimeSpan? Press(TimeSpan delta, TimeSpan position, TimeSpan duration)
@@ -278,12 +364,22 @@ public sealed class SkipCoalescer(TimeProvider clock, Action<string>? log = null
     private void Issue(TimeSpan target)
     {
         _inFlight = target;
+        _resync = false;
         _issuedAt = clock.GetTimestamp();
     }
 
     /// <summary>Under the lock: the hold is on, its clock is running, and the timeout has passed since the clock started.</summary>
     private bool SwitchExpired() =>
         _switching && _switchClockRunning && clock.GetElapsedTime(_switchStartedAt) >= LandingTimeout;
+
+    /// <summary>Under the lock: releases a switch or a seek in flight that is past its timeout (as a press does).</summary>
+    private (string? Message, bool EndedSwitch) ExpireStale()
+    {
+        if (SwitchExpired()) return ClearExpiredSwitch();
+        if (_inFlight is not null && clock.GetElapsedTime(_issuedAt) >= LandingTimeout)
+            return Clear($"no landing within {LandingTimeout.TotalSeconds:0} s");
+        return default;
+    }
 
     private (string? Message, bool EndedSwitch) ClearExpiredSwitch() =>
         Clear($"the audio switch was not in effect within {LandingTimeout.TotalSeconds:0} s");

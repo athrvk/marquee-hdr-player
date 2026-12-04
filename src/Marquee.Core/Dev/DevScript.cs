@@ -3,7 +3,23 @@ using System.Globalization;
 namespace Marquee.Core.Dev;
 
 /// <summary>What a dev script step does (see <see cref="DevScript"/>).</summary>
-public enum DevStepKind { Seek, Skip, Play, Pause, Audio, Subtitle, Bar, Window, Fullscreen, State, Stats, Snap, Wait, Quit }
+public enum DevStepKind
+{
+    Seek, Skip, Play, Pause, Audio, Subtitle, Bar, Window, Fullscreen, State, Stats, Snap, Wait, Quit,
+    /// <summary><c>audio-offset</c> (M9): a J / K / Shift+J press, or a set value.</summary>
+    AudioOffset,
+    /// <summary><c>subtitle-offset</c> (M9): a G / H / Shift+G press on the shown track, or a set value.</summary>
+    SubtitleOffset,
+    /// <summary><c>chapter</c> (M9): PgDn / PgUp, or the menu's pick of a chapter.</summary>
+    Chapter,
+}
+
+/// <summary>
+/// What an <c>audio-offset</c>, <c>subtitle-offset</c> or <c>chapter</c> step does: a step (<see cref="Earlier"/>,
+/// <see cref="Later"/>, <see cref="Reset"/>), a <see cref="Set"/> value, the <see cref="Next"/> or <see cref="Prev"/>
+/// chapter, or chapter <see cref="Number"/> n (1-based).
+/// </summary>
+public enum DevMove { None, Earlier, Later, Reset, Set, Next, Prev, Number }
 
 /// <summary>
 /// One step of a dev script: its line in the file, its <c>at</c> position (null: it runs once the previous step completed),
@@ -15,10 +31,16 @@ public enum DevStepKind { Seek, Skip, Play, Pause, Audio, Subtitle, Bar, Window,
 /// <item><see cref="On"/>: <c>bar hold</c>, <c>fullscreen on</c>.</item>
 /// <item><see cref="Width"/> x <see cref="Height"/>: <c>window</c>'s size in DIPs.</item>
 /// <item><see cref="Name"/>: <c>snap</c>'s name (a plain file name).</item>
+/// <item><see cref="Move"/> and <see cref="Value"/>: the offsets' and <c>chapter</c>'s move; for <see cref="DevMove.Set"/>
+/// the signed offset in milliseconds, for <see cref="DevMove.Number"/> the 1-based chapter.</item>
+/// <item><see cref="NoWait"/>: a trailing <c>nowait</c> on <c>seek</c>, <c>skip</c>, <c>audio-offset</c> and
+/// <c>subtitle-offset</c>: the step completes once issued or staged, without waiting for the landing, the resync or the
+/// re-time (pre-flight F2: so a burst, or a change during a skip in flight, can be scripted).</item>
 /// </list>
 /// </summary>
 public sealed record DevStep(int Line, TimeSpan? At, DevStepKind Kind, string Text, TimeSpan Time = default,
-    bool Forward = false, int? Stream = null, bool On = false, int Width = 0, int Height = 0, string? Name = null);
+    bool Forward = false, int? Stream = null, bool On = false, int Width = 0, int Height = 0, string? Name = null,
+    DevMove Move = DevMove.None, int Value = 0, bool NoWait = false);
 
 /// <summary>The first error in a dev script: its line (1-based) and why.</summary>
 public sealed record DevScriptError(int Line, string Reason);
@@ -34,7 +56,9 @@ public sealed record DevScriptParse(IReadOnlyList<DevStep> Steps, DevScriptError
 /// Steps: <c>seek &lt;time&gt;</c>, <c>skip +10</c> / <c>skip -10</c>, <c>play</c>, <c>pause</c>, <c>audio &lt;stream&gt;</c>,
 /// <c>subtitle &lt;stream&gt;</c> / <c>subtitle off</c>, <c>bar hold</c> / <c>bar release</c>, <c>window &lt;w&gt;x&lt;h&gt;</c>,
 /// <c>fullscreen on</c> / <c>fullscreen off</c>, <c>state</c>, <c>stats</c>, <c>snap &lt;name&gt;</c>, <c>wait &lt;seconds&gt;</c>,
-/// <c>quit</c>.
+/// <c>quit</c>; and (M9) <c>audio-offset</c> / <c>subtitle-offset</c> with <c>earlier</c>, <c>later</c>, <c>reset</c> or a
+/// signed whole number of milliseconds (<c>+0</c>, <c>-150</c>, <c>+2000</c>), and <c>chapter next</c> / <c>prev</c> /
+/// <c>&lt;n&gt;</c> (n ≥ 1, no sign). <c>seek</c>, <c>skip</c> and the offsets take a trailing <c>nowait</c>.
 /// </para>
 /// <para>
 /// A time is seconds (<c>95</c>, <c>95.5</c>), <c>mm:ss</c> or <c>hh:mm:ss[.fff]</c> (the last part may have a fraction;
@@ -81,6 +105,12 @@ public static class DevScript
         var keyword = words[next].ToLowerInvariant();
         var args = words[(next + 1)..];
         var step = new DevStep(number, at, default, line);
+        // A trailing nowait (F2), on the steps that wait for a landing, a resync or a re-time; anywhere else it is unexpected.
+        if (keyword is "seek" or "skip" or "audio-offset" or "subtitle-offset" && args.Length > 0 && Is(args[^1], "nowait"))
+        {
+            args = args[..^1];
+            step = step with { NoWait = true };
+        }
 
         // The arguments a step takes: exactly `count`, else a missing or an unexpected argument.
         LineResult? Arity(int count, string what)
@@ -153,6 +183,31 @@ public static class DevScript
                 if (Arity(1, "a name") is { } f) return f;
                 if (!IsPlainName(args[0])) return Fail($"bad snap name \"{args[0]}\" (letters, digits, '-', '_' and '.' only)");
                 return Ok(step with { Kind = DevStepKind.Snap, Name = args[0] });
+            }
+            case "audio-offset" or "subtitle-offset":
+            {
+                if (Arity(1, "earlier, later, reset or a signed value in ms") is { } f) return f;
+                var kind = keyword == "audio-offset" ? DevStepKind.AudioOffset : DevStepKind.SubtitleOffset;
+                var arg = args[0];
+                DevMove move = Is(arg, "earlier") ? DevMove.Earlier : Is(arg, "later") ? DevMove.Later : Is(arg, "reset") ? DevMove.Reset : DevMove.None;
+                if (move != DevMove.None) return Ok(step with { Kind = kind, Move = move });
+                // A set value needs its sign, so a bare number is never mistaken for a time or a step count.
+                if (AllDigits(arg)) return Fail($"bad offset \"{arg}\": a set value needs its sign (+0, -150)");
+                if (arg[0] is not ('+' or '-') || !AllDigits(arg[1..])
+                    || !int.TryParse(arg[1..], NumberStyles.None, CultureInfo.InvariantCulture, out var ms))
+                    return Fail($"bad offset \"{arg}\": {keyword} takes earlier, later, reset or a signed value in ms (+0, -150)");
+                return Ok(step with { Kind = kind, Move = DevMove.Set, Value = arg[0] == '-' ? -ms : ms });
+            }
+            case "chapter":
+            {
+                if (Arity(1, "next, prev or a chapter number") is { } f) return f;
+                var arg = args[0];
+                if (Is(arg, "next")) return Ok(step with { Kind = DevStepKind.Chapter, Move = DevMove.Next });
+                if (Is(arg, "prev")) return Ok(step with { Kind = DevStepKind.Chapter, Move = DevMove.Prev });
+                // A chapter number is 1-based, with no sign.
+                if (!AllDigits(arg) || !int.TryParse(arg, NumberStyles.None, CultureInfo.InvariantCulture, out var n) || n < 1)
+                    return Fail($"bad chapter \"{arg}\": chapter takes next, prev or a number from 1 (no sign)");
+                return Ok(step with { Kind = DevStepKind.Chapter, Move = DevMove.Number, Value = n });
             }
             default:
                 return Fail($"unknown step \"{words[next]}\"");

@@ -50,6 +50,7 @@ sealed class ScreenView
     readonly Func<IReadOnlyList<Chip>> _chips;
     readonly Func<TitleInfo?> _title;
     readonly Func<string?> _upNext;
+    readonly Func<TimeSpan, string?>? _chapterTitleAt;
     readonly IntermissionCard? _card;
     readonly Thickness _bufferingMargin;
     bool _bufferingBelowSetup;
@@ -83,10 +84,13 @@ sealed class ScreenView
     /// the card is drawn (UI thread). When it changes, the window calls <see cref="Refresh"/>.</param>
     /// <param name="canRetry">Read each time the error card is drawn (UI thread): false while there is nothing to reopen (no
     /// media was given, and none was handed over since), so the error card has no Retry.</param>
+    /// <param name="chapterTitleAt">M9: the title of the chapter at a time on the bar, or null (no chapters shown, before the
+    /// first): the hover label's line above the time (pre-flight F5). Null: no title line.</param>
     public ScreenView(CursorGrid root, ScreenModel model, DispatcherQueue queue, bool live,
         Func<(TimeSpan Position, TimeSpan Duration)?> times, Func<IReadOnlyList<Chip>> chips, Func<TitleInfo?> title,
-        Func<string?> upNext, Func<bool> canRetry)
+        Func<string?> upNext, Func<bool> canRetry, Func<TimeSpan, string?>? chapterTitleAt = null)
     {
+        _chapterTitleAt = chapterTitleAt;
         _root = root;
         _model = model;
         _queue = queue;
@@ -164,6 +168,12 @@ sealed class ScreenView
     /// </summary>
     public event Action? BarShownChanged;
 
+    /// <summary>
+    /// Every tick of the bar's times (250 ms, live only; UI thread), shown or not: the window's chapter hint reads the playback
+    /// position here (M9), so it clears soon after the position passes the chapter's start.
+    /// </summary>
+    public event Action? Tick;
+
 #if DEBUG
     /// <summary>
     /// Debug builds only: every tick of the bar's times (250 ms, live only; UI thread), shown or not, for the window's
@@ -208,6 +218,12 @@ sealed class ScreenView
 
     /// <summary>The window is (true) or isn't full screen: the bar's full-screen button follows.</summary>
     public void SetFullscreen(bool fullscreen) => _bar?.SetFullscreen(fullscreen);
+
+    /// <summary>
+    /// M9: the chapter ticks on the bar's line, as start / duration for each chapter after 0; empty hides them. Live only (no
+    /// bar otherwise). UI thread.
+    /// </summary>
+    public void SetChapters(IReadOnlyList<double> fractions) => _bar?.SetChapters(fractions);
     public event Action<Chip>? ChipClicked;
     public event Action? WatchAgainClicked;
     public event Action? PlayNextClicked;
@@ -411,7 +427,10 @@ sealed class ScreenView
 
     static TimeSpan At(double fraction, TimeSpan duration) => TimeSpan.FromTicks((long)(duration.Ticks * fraction));
 
-    /// <summary>The line thickens with a thumb and the hovered (or dragged-to) time above it; null ends the preview.</summary>
+    /// <summary>
+    /// The line thickens with a thumb and the hovered (or dragged-to) time above it, and the chapter's title above that (M9);
+    /// null ends the preview.
+    /// </summary>
     void OnScrubHover(double? fraction)
     {
         if (_closed || _bar is null) return;
@@ -420,7 +439,8 @@ sealed class ScreenView
             _bar.SetScrubPreview(null, null);
             return;
         }
-        _bar.SetScrubPreview(f, CardModel.Elapsed(At(f, duration), duration));
+        var at = At(f, duration);
+        _bar.SetScrubPreview(f, CardModel.Elapsed(at, duration), _chapterTitleAt?.Invoke(at));
     }
 
     void OnScrubCommit(double fraction)
@@ -434,6 +454,7 @@ sealed class ScreenView
     {
         if (_closed) return;
         if (_barShown) UpdateTimes();
+        Tick?.Invoke();
         if (++_ticks % TimelineTicks == 0) TimelineTick?.Invoke();
 #if DEBUG
         DevTick?.Invoke();

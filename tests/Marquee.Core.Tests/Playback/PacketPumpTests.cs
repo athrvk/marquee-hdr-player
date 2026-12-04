@@ -8,15 +8,15 @@ namespace Marquee.Core.Tests.Playback;
 
 public class PacketPumpTests
 {
-    private const int Video = 0;
-    private const int Audio = 1;
+    internal const int Video = 0;
+    internal const int Audio = 1;
     /// <summary>Every wait is only a hang guard.</summary>
     private static readonly TimeSpan Wait = Guard.HangGuard;
 
     private static DemuxPacket Packet(int stream, int n, int size = 16) =>
         new(stream, new byte[size], TimeSpan.FromMilliseconds(n), null, TimeSpan.Zero, true);
 
-    private static PumpStream Passthrough(int index, int capacity) =>
+    internal static PumpStream Passthrough(int index, int capacity) =>
         new(index, capacity, p => [PumpSample.From(p)]);
 
     /// <summary>A reader over a fixed packet list that counts reads and can be made to fail or block.</summary>
@@ -645,14 +645,14 @@ public class PacketPumpTests
         }
     }
 
-    private static PacketPump SeekablePump(
+    internal static PacketPump SeekablePump(
         TimelineReader reader, IReadOnlyList<PumpStream> streams, long overflowLimitBytes = PacketPump.DefaultOverflowLimitBytes,
         Action<string>? log = null, Action<EndReason, string?>? onEnded = null) =>
         new(reader.TryRead, streams, overflowLimitBytes, Math.Max(overflowLimitBytes, PacketPump.DefaultOverflowCeilingBytes),
             log: log, onEnded: onEnded, seek: reader.Seek, interrupt: reader.Interrupt, clearInterrupt: reader.ClearInterrupt);
 
     /// <summary>A packet at <paramref name="ms"/> with a duration and keyframe flag.</summary>
-    private static DemuxPacket Frame(int stream, int ms, int durationMs, bool keyframe, int size = 100) =>
+    internal static DemuxPacket Frame(int stream, int ms, int durationMs, bool keyframe, int size = 100) =>
         new(stream, new byte[size], TimeSpan.FromMilliseconds(ms), null, TimeSpan.FromMilliseconds(durationMs), keyframe);
 
     /// <summary>Video every 0.5 s (a keyframe every 2 s) interleaved with audio every 0.25 s, for <paramref name="seconds"/>.</summary>
@@ -667,13 +667,13 @@ public class PacketPumpTests
         return packets;
     }
 
-    private static PumpStream VideoLane(int capacity) => Passthrough(Video, capacity) with { IsVideo = true };
+    internal static PumpStream VideoLane(int capacity) => Passthrough(Video, capacity) with { IsVideo = true };
 
     /// <summary>
     /// An audio lane whose decoder holds one frame at the end: its drain yields a 250 ms sample at <paramref name="at"/>
     /// and records the thread it ran on; its conversion records its thread too.
     /// </summary>
-    private static PumpStream DrainingAudio(TimeSpan at, ConcurrentQueue<string> calls) =>
+    internal static PumpStream DrainingAudio(TimeSpan at, ConcurrentQueue<string> calls) =>
         new PumpStream(Audio, 100, p =>
         {
             calls.Enqueue($"convert {Environment.CurrentManagedThreadId}");
@@ -1231,7 +1231,7 @@ public class PacketPumpTests
         Assert.Equal(1, Volatile.Read(ref exited));
     }
 
-    private const int OtherAudio = 2;
+    internal const int OtherAudio = 2;
 
     /// <summary><see cref="Interleaved"/> with a second audio track (stream 2) beside the first, as a multi-language file.</summary>
     private static List<DemuxPacket> TwoAudioTracks(int seconds, bool withVideo = true)
@@ -1609,7 +1609,7 @@ public class PacketPumpTests
     /// interrupt is kept until <see cref="Clear"/>, like a sticky source's, so entered again after the pump cleared it, it
     /// holds again. The wait's own timeout is only a hang guard.
     /// </summary>
-    private sealed class SeekHold
+    internal sealed class SeekHold
     {
         private readonly object _gate = new();
         private bool _interrupted;
@@ -1671,7 +1671,7 @@ public class PacketPumpTests
     }
 
     /// <summary>A seekable pump whose interrupts reach both <paramref name="reader"/> and <paramref name="hold"/>.</summary>
-    private static PacketPump HeldSeekPump(
+    internal static PacketPump HeldSeekPump(
         TimelineReader reader, IReadOnlyList<PumpStream> streams, SeekHold hold, Action<TimeSpan> seek, Action<string>? log = null) =>
         new(reader.TryRead, streams, log: log, seek: seek,
             interrupt: () =>

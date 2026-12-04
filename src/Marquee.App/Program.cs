@@ -74,7 +74,9 @@ static class Program
             new CinemetaClient(new CinemetaCache(paths.CinemetaCache, TimeProvider.System, AppLog.Info), TimeProvider.System,
                 log: AppLog.Info),
             // Read on first use (on a worker, when an item opens), never at startup.
-            new ResumeStore(paths.ResumeStore, TimeProvider.System, AppLog.Info));
+            new ResumeStore(paths.ResumeStore, TimeProvider.System, AppLog.Info),
+            // Read at the first open of the launch (on a worker), written when an audio offset change settles.
+            new SettingsStore(paths.Settings, AppLog.Info));
 
         // Run and exit: no XAML, no window, never redirected. No log file unless --log.
         if (flags.Register || flags.Unregister)

@@ -20,6 +20,20 @@ namespace Marquee.Core.Playback;
 /// re-seeks to <see cref="ResumePoint"/> and <see cref="Recover"/> arms per-stream markers so packets up to and
 /// including the last one handed on are skipped again.
 /// </para>
+/// <para>
+/// The audio floor (M9): audio comes here already shifted by the audio offset (see <see cref="PacketPump"/>'s class notes),
+/// so a negative offset could hand on audio below the start of the 0-based timeline: the floor F, the source's start position.
+/// In a <i>shifted</i> generation (its offset isn't 0; never without video) audio below F is never handed on:
+/// <list type="bullet">
+/// <item>Before any seek (the open generation), F is the cut: an audio sample that ends at or before F is dropped, and one
+/// that straddles it is trimmed to start at F when its stream can trim (PCM), else <b>dropped</b>.</item>
+/// <item>After a seek, the seek's start cuts as usual (a straddling compressed sample is kept whole), except that a
+/// straddling compressed sample that starts below F is <b>dropped</b>: a seek to the very start would otherwise serve it at a
+/// negative time. That costs at most one frame at time 0.</item>
+/// </list>
+/// Video is never cut. A generation whose offset is 0 behaves exactly as before M9. A phantom recovery keeps its generation's
+/// rule (before the first seek, the open cut).
+/// </para>
 /// </summary>
 internal sealed class SeekGate
 {
@@ -33,11 +47,17 @@ internal sealed class SeekGate
     private readonly Dictionary<int, (TimeSpan Timestamp, int Size)> _skipThrough = [];
     private TimeSpan _target;
     private TimeSpan? _start;
+    private readonly TimeSpan? _floor; // see the class notes; null for none
+    private bool _shifted;             // the current generation's audio is shifted: the floor applies
 
-    public SeekGate(IReadOnlyList<PumpStream> streams, Action<string> log)
+    /// <param name="audioFloor">The audio floor (see the class notes), or null for none.</param>
+    /// <param name="shifted">Whether the open generation's audio is shifted (its offset isn't 0).</param>
+    public SeekGate(IReadOnlyList<PumpStream> streams, Action<string> log, TimeSpan? audioFloor = null, bool shifted = false)
     {
         _anchor = streams.FirstOrDefault(s => s.IsVideo) ?? streams[0];
         _log = log;
+        _floor = audioFloor;
+        _shifted = shifted;
     }
 
     /// <summary>A seek ran and its actual start is not known yet.</summary>
@@ -59,11 +79,15 @@ internal sealed class SeekGate
         _skipThrough.Remove(old.Index);
     }
 
-    /// <summary>A demuxer seek to <paramref name="target"/> succeeded: a new generation starts.</summary>
-    public void Begin(TimeSpan target)
+    /// <summary>
+    /// A demuxer seek to <paramref name="target"/> succeeded: a new generation starts. <paramref name="shifted"/>: its audio
+    /// is shifted (its offset isn't 0), so the audio floor applies (see the class notes).
+    /// </summary>
+    public void Begin(TimeSpan target, bool shifted)
     {
         _target = target;
         _start = null;
+        _shifted = shifted;
         Awaiting = true;
         _held.Clear();
         _lastHanded.Clear();
@@ -183,7 +207,7 @@ internal sealed class SeekGate
     {
         if (Awaiting)
         {
-            Begin(_target);
+            Begin(_target, _shifted); // the same generation, so the same offset
             return;
         }
         foreach (var (index, last) in _lastHanded) _skipThrough[index] = last;
@@ -198,13 +222,22 @@ internal sealed class SeekGate
         _held.Clear();
     }
 
-    /// <summary>A sample after the start is known: itself, trimmed, or null to drop it.</summary>
+    /// <summary>A sample after the start is known (or before any seek): itself, trimmed, or null to drop it.</summary>
     private PumpSample? Pass(PumpStream stream, PumpSample sample)
     {
-        if (_start is not { } start) return sample; // no seek yet: everything goes
+        var floor = _shifted && !stream.IsVideo ? _floor : null; // see the class notes
+        if (_start is not { } start)
+        {
+            // No seek yet: everything goes, but for shifted audio, cut at the floor.
+            if (floor is not { } cut) return sample;
+            if (EndsBy(sample, cut)) return null;
+            if (sample.Timestamp >= cut) return sample;
+            return stream.TrimStart is { } trimAtCut ? trimAtCut(sample, cut) : null; // compressed below the floor: dropped
+        }
         if (stream.IsVideo) return sample.Timestamp >= start ? sample : null;
         if (EndsBy(sample, start)) return null;
         if (sample.Timestamp < start && stream.TrimStart is { } trim) return trim(sample, start);
+        if (floor is { } f && sample.Timestamp < f) return null; // shifted compressed below the floor: dropped, not kept whole
         return sample;
     }
 

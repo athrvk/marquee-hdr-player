@@ -389,4 +389,23 @@ public class SubtitleCueTests
             .Select(c => c.StreamIndex).Order().ToArray());
         Assert.Contains(logs, l => l.Contains("a broken subscriber", StringComparison.Ordinal));
     }
+
+    [FfmpegFact]
+    public void SinkReadPosition_follows_the_latest_subtitle_packet()
+    {
+        // The cue lead's read side (M9). Not played: the pump reads ahead until its queues are full, then idles. Whether that
+        // read reaches the 5 s "Line two" packet depends on the muxer's interleaving at the queue cap (pre-flight F9), so the
+        // check is against the seam, not a fixed time: the read position is the latest subtitle packet handed on, and an SRT
+        // cue starts at its packet's time, on the same 0-based timeline. The raised cues are replayed to a late subscriber,
+        // so none read before this subscription is missed.
+        using var source = Open(SyntheticClips.ChaptersMkv());
+        var cues = new Cues(source);
+
+        Guard.WaitUntil(() => source.IsPumpIdle, "the pump filling its queues");
+        var raised = cues.Raised;
+        Assert.True(raised.Length > 0, $"no cue read before the pump idled: {cues}");
+        var latest = raised.Max(c => c.Start);
+        Assert.True(latest >= TimeSpan.FromSeconds(1) - Tick, $"the 1 s \"Line one\" packet was not read: {cues}");
+        Assert.Equal(latest, source.SinkReadPosition);
+    }
 }

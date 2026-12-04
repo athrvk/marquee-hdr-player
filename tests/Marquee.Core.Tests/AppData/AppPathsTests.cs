@@ -15,6 +15,7 @@ public class AppPathsTests
         Assert.Equal(Path.Combine(root, "cinemeta-cache.json"), p.CinemetaCache);
         Assert.Equal(Path.Combine(root, "hdr-restore.json"), p.HdrRestoreRecord);
         Assert.Equal(Path.Combine(root, "first-run.json"), p.FirstRunState);
+        Assert.Equal(Path.Combine(root, "settings.json"), p.Settings);
     }
 
     [Fact]

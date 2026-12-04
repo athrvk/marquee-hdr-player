@@ -96,6 +96,7 @@ public sealed unsafe class MediaDemuxer : IDisposable
             : null;
 
         Title = Tag(format->metadata, "title")?.Trim() is { Length: > 0 } title ? title : null;
+        Chapters = ReadChapters(format); // here, on the opening thread, before the pump exists: nothing else ever reads them
 
         FormatName = format->iformat == null ? "" : Marshal.PtrToStringAnsi((IntPtr)format->iformat->name) ?? "";
         LoadsIndexOnFirstSeek = FormatName.Split(',').Contains("matroska", StringComparer.Ordinal);
@@ -104,6 +105,29 @@ public sealed unsafe class MediaDemuxer : IDisposable
 
     /// <summary>The container's own title tag (e.g. Matroska's), trimmed; null when absent or blank. Set at <see cref="Open"/>, never changes.</summary>
     public string? Title { get; }
+
+    /// <summary>
+    /// The container's chapters in stream time (the packets' time domain), as written: unsorted if the file is, ends and titles
+    /// possibly missing. Read once in the constructor and immutable, so no thread reads the demuxer for them later.
+    /// </summary>
+    public IReadOnlyList<DemuxChapter> Chapters { get; }
+
+    private static DemuxChapter[] ReadChapters(AVFormatContext* format)
+    {
+        var count = (int)format->nb_chapters;
+        if (count <= 0 || format->chapters == null) return [];
+        var chapters = new DemuxChapter[count];
+        for (var i = 0; i < count; i++)
+        {
+            var chapter = format->chapters[i];
+            var title = Tag(chapter->metadata, "title")?.Trim();
+            chapters[i] = new DemuxChapter(
+                ToTime(chapter->start, chapter->time_base),
+                chapter->end != ffmpeg.AV_NOPTS_VALUE ? ToTime(chapter->end, chapter->time_base) : null,
+                string.IsNullOrEmpty(title) ? null : title);
+        }
+        return chapters;
+    }
 
     /// <summary>The FFmpeg input format's name, e.g. <c>matroska,webm</c> or <c>mov,mp4,m4a,3gp,3g2,mj2</c>.</summary>
     internal string FormatName { get; }
@@ -715,7 +739,8 @@ public sealed unsafe class MediaDemuxer : IDisposable
             IsAttachedPicture: (disposition & ffmpeg.AV_DISPOSITION_ATTACHED_PIC) != 0,
             StartTime: stream->start_time != ffmpeg.AV_NOPTS_VALUE ? ToTime(stream->start_time, stream->time_base) : null,
             Mastering: ReadMastering(par),
-            Light: ReadContentLight(par));
+            Light: ReadContentLight(par),
+            DiscardedAtOpen: stream->discard >= AVDiscard.AVDISCARD_ALL);
     }
 
     /// <summary>

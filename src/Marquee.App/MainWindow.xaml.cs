@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using Marquee.Core;
 using Marquee.Core.AppData;
+using Marquee.Core.Chapters;
 using Marquee.Core.Demux;
 using Marquee.Core.Display;
 using Marquee.Core.Identity;
@@ -12,6 +13,7 @@ using Marquee.Core.Resume;
 using Marquee.Core.Screen;
 using Marquee.Core.Stats;
 using Marquee.Core.Subtitles;
+using Marquee.Core.Sync;
 using Marquee.Core.Tracks;
 using Microsoft.Graphics.Display;
 using Microsoft.UI.Windowing;
@@ -196,7 +198,8 @@ public sealed partial class MainWindow : Window
         // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
         // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
-            () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !Volatile.Read(ref _noRetry));
+            () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !Volatile.Read(ref _noRetry),
+            chapterTitleAt: ChapterTitleAt);
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowPlaybackError);
         _panel = new TrackPanel(Root);
@@ -209,6 +212,7 @@ public sealed partial class MainWindow : Window
         _statsTimer.IsRepeating = true;
         _statsTimer.Tick += (_, _) => RenderStats();
         _skips.AudioSwitchEnded += OnAudioSwitchHoldEnded;
+        InitSync();
         _volume = new VolumeKeys(new PlayerVolume(_player));
         _view.PanelButtonClicked += () => TogglePanel("the bar's button");
         _view.FullscreenButtonClicked += () =>
@@ -278,6 +282,7 @@ public sealed partial class MainWindow : Window
         }
         _screen.Changed += QueueAwakeRefresh;
         _view.TimelineTick += RefreshAwake; // a safety net: a missed minimise or restore heals within a tick (transitions only)
+        _view.Tick += ChapterHintTick; // M9: the chapter hint clears once playback has passed the chapter's start
         _saverGuard = new ScreenSaverGuard(_hwnd, _awake.ShouldBlockScreenSaver);
         Closed += OnClosed;
         AppWindow.Changed += OnAppWindowChanged;
@@ -401,6 +406,10 @@ public sealed partial class MainWindow : Window
                 AppLog.Info(tracker.TrySaveNow() is { } saved ? $"resume: saved at {Clock(saved)} (replace)" : "resume: nothing to save (replace)");
                 tracker.Dispose();
             }
+            FlushAudioSync("replace"); // a change still settling is saved; the new item opens with the window's value
+            _pipeline?.StopRetimes(); // no re-time run ends after the flush (it would save nothing anyway: fix round 1)
+            FlushSubtitleSync("replace", _resume); // under the old item's key; then the new item's offsets start empty
+            ResetSubtitleSync();
 
             // 2. The old pipeline stops being current (its callbacks, and Media Foundation's failures for its item, are
             // ignored from here on), as in Retry.
@@ -436,6 +445,7 @@ public sealed partial class MainWindow : Window
             _subtitleOverlay.Show(null);
             HidePicture();
             _carry = null;
+            ResetChapters(); // no hint, and no ticks until the new item has opened
             _ = _retryPoint.Take(); // a new epoch: a capture the old pipeline still makes is ignored
             _retryPoint.StartLanded(); // the new item starts from its own start, not the old failure's
             _title = null;
@@ -984,6 +994,7 @@ public sealed partial class MainWindow : Window
                     _status.OnPlayRequested();
                     AppLog.Info($"{why} -> play");
                     _player.Play();
+                    CheckResync("play"); // an audio offset change held while paused goes now
                     break;
             }
         }
@@ -1003,6 +1014,7 @@ public sealed partial class MainWindow : Window
         _screen.PlayRequested();
         _status.OnPlayRequested();
         _player.Play();
+        CheckResync("play"); // an audio offset change held while paused goes now
     }
 
     /// <summary>A pause asked for outside the toggle (Windows' media keys): recorded first, as the toggle's Pause is.</summary>
@@ -1292,6 +1304,7 @@ public sealed partial class MainWindow : Window
         if (_resume.TryUndo())
         {
             AppLog.Info("key: home -> start over (the resume is undone)");
+            _chapterHint.Clear(); // Home is no UserSeek (the Home window), so it clears the chapter hint itself
             SeekTo(TimeSpan.Zero, "home: start over");
         }
         else AppLog.Info("key: home -> nothing (no resume to undo)");
@@ -1307,9 +1320,10 @@ public sealed partial class MainWindow : Window
     /// its index), the target stays queued and is set when the seek in flight lands.</item>
     /// <item>An audio switch: queued, and set once the switch is in effect.</item>
     /// </list>
-    /// The target is clamped to [0, duration − 1 s] first, the source's own clamp, so the target the source reports at the
-    /// landing is exactly the coalescer's (its "already landed" match). With an unknown duration the coalescer takes no
-    /// scrub; Watch again then sets the position as before, untracked, when nothing is in flight or held.
+    /// The target is clamped to [0, duration − 1 s] first (<see cref="SeekClamp.Target"/>, the source's own clamp), so the
+    /// target the source reports at the landing is exactly the coalescer's (its "already landed" match). With an unknown
+    /// duration the coalescer takes no scrub; Watch again then sets the position as before, untracked, when nothing is in
+    /// flight or held.
     /// </summary>
     internal void SeekTo(TimeSpan target, string why)
     {
@@ -1332,9 +1346,7 @@ public sealed partial class MainWindow : Window
                 else AppLog.Info($"{why}: seek to {Fmt(target)} ignored, unknown duration and a seek or an audio switch in flight");
                 return;
             }
-            var last = duration - TimeSpan.FromSeconds(1);
-            if (last < TimeSpan.Zero) last = TimeSpan.Zero;
-            target = target < TimeSpan.Zero ? TimeSpan.Zero : target > last ? last : target;
+            target = SeekClamp.Target(target, duration);
             switch (_skips.Scrub(target, duration))
             {
                 case ScrubAction.SetNow:
@@ -1364,6 +1376,7 @@ public sealed partial class MainWindow : Window
         {
             AppLog.Warn($"{why}: seek to {Fmt(target)} failed: {ex.Message}");
             _skips.Release("setting the position failed");
+            _chapterHint.OnSeekFailed(target); // a chapter jump whose seek never started was never reached (UI thread)
             _ui.TryEnqueue(AfterSeekIdle); // idle again: a queued A press goes now
         }
     }
@@ -1431,13 +1444,16 @@ public sealed partial class MainWindow : Window
         _retryPoint.StartLanded(); // the player's position shows where playback is again (a Retry's start seek, say)
         ResumeLanded(); // a resumed open's start (or the scrub that moved it) is where playback is: saves may begin
         // The picture store's eviction measures from here (thread-safe), before the router forgets the cues on the UI thread.
-        pipeline.Source.Pictures.SetPlayhead(actual);
+        // Its playhead is in content time: the landing less the presented track's subtitle offset (M9), read from the
+        // retimer, never the router, on this (the source's) thread (pre-flight F3).
+        pipeline.Source.Pictures.SetPlayhead(actual - pipeline.PresentedOffset);
         _ui.TryEnqueue(() =>
         {
             if (!IsCurrent(pipeline)) return;
             var router = pipeline.Router;
             bool showing = router.Text is not null;
             router.ClearCurrent(actual, readTo); // with the skip of a landing past the read position, in this one step
+            _chapterHint.OnLanded(target, actual); // only a chapter jump's own landing counts (its exact clamped target)
             bool past = readTo is { } read && actual > read;
             AppLog.Info($"subtitles: current cues cleared, the seek landed at {Fmt(actual)}" +
                 $"{(showing ? " (a line was showing)" : "")}{(past ? $", past the read position {Fmt(readTo!.Value)}" : "")}");
@@ -1451,13 +1467,15 @@ public sealed partial class MainWindow : Window
     /// <summary>
     /// No skip or scrub seek is in flight any more (it landed, or it was released: its start failed, setting the position
     /// failed). UI thread: a queued <c>A</c> press goes now, and an open panel's audio rows (disabled while the seek was in
-    /// flight) are refreshed.
+    /// flight) are refreshed. Then an armed audio resync is checked: after the A press, whose switch would bind the offset
+    /// itself (one jump, not two).
     /// </summary>
     void AfterSeekIdle()
     {
         if (_closed) return;
         ApplyPendingAudio();
         RefreshPanel();
+        CheckResync("seek");
     }
 
     /// <summary>Sets a skip the coalescer queued (from any thread; the position is set on the UI thread).</summary>
@@ -1490,7 +1508,7 @@ public sealed partial class MainWindow : Window
         var next = _skips.EndAudioSwitch();
         LogLater($"audio switched to stream {track.StreamIndex} ({track.Label})");
         if (next is { } target) SetQueuedSkip(target, "queued during the audio switch");
-        _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); });
+        _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); CheckResync("switch"); });
     }
 
     /// <summary>
@@ -1498,7 +1516,7 @@ public sealed partial class MainWindow : Window
     /// read of <see cref="SkipCoalescer.AudioSwitchInFlight"/>): an open panel's audio rows are refreshed, queued so it never
     /// re-enters a refresh in progress.
     /// </summary>
-    void OnAudioSwitchHoldEnded() => _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); });
+    void OnAudioSwitchHoldEnded() => _ui.TryEnqueue(() => { ApplyPendingAudio(); RefreshPanel(); CheckResync("switch"); });
 
     // ---- Stats for nerds (design M7 "The panel"): I, the panel's [×], and the menu (Task 5) ----
 
@@ -1675,7 +1693,8 @@ public sealed partial class MainWindow : Window
         bool hasItem = PlaybackReady;
         _menuPipeline = _pipeline;
         var items = ContextMenuModel.Build(hasItem, playing: hasItem && card != Card.Paused, PanelRows() ?? [], _stats.IsShown,
-            fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen);
+            fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen, sync: MenuSyncNow(),
+            chapters: hasItem ? MenuChaptersNow() : null);
         try
         {
             _menu.Show(items, Root, at);
@@ -1696,17 +1715,23 @@ public sealed partial class MainWindow : Window
     /// row as of now, so they act exactly as a pick in the panel: the current choice does nothing, the switch gate and a
     /// queued A press follow the panel's rules. A track pick for an item that is no longer current (a Retry or a new item
     /// since the menu opened) is dropped: track records match by value, and Off matches any item. Play/Pause and the track
-    /// picks are dropped too if the screen no longer lets the menu open (a card came up as it was picked).
+    /// picks are dropped too if the screen no longer lets the menu open (a card came up as it was picked). The audio sync
+    /// items (M9) take the J / K path (<see cref="AudioSyncPress"/>), and the subtitle sync items the G / H path
+    /// (<see cref="SubtitleSyncPress"/>), under the same two guards; so do the chapter items (<see cref="JumpChapter"/>).
     /// </summary>
     void OnMenuInvoked(MenuAction action, object? choice)
     {
         if (_closed) return;
-        if (action is MenuAction.PlayPause or MenuAction.Audio or MenuAction.Subtitle && !MenuMayOpen(out var why))
+        if (action is MenuAction.PlayPause or MenuAction.Audio or MenuAction.Subtitle or MenuAction.AudioSync
+                or MenuAction.SubtitleSync or MenuAction.Chapter
+            && !MenuMayOpen(out var why))
         {
             AppLog.Info($"menu: {action} ignored, {why}");
             return;
         }
-        if (action is MenuAction.Audio or MenuAction.Subtitle && (_menuPipeline is not { } built || !IsCurrent(built)))
+        if (action is MenuAction.Audio or MenuAction.Subtitle or MenuAction.AudioSync or MenuAction.SubtitleSync
+                or MenuAction.Chapter
+            && (_menuPipeline is not { } built || !IsCurrent(built)))
         {
             AppLog.Info($"menu: {action} ignored, the item changed since the menu opened");
             return;
@@ -1726,6 +1751,22 @@ public sealed partial class MainWindow : Window
                 }
                 AppLog.Info($"menu: {action} -> {row.Label}");
                 OnPanelPicked(row);
+                break;
+            case MenuAction.AudioSync when choice is SyncMove move:
+                AppLog.Info($"menu: audio sync {move.ToString().ToLowerInvariant()}");
+                AudioSyncPress(move, "menu");
+                break;
+            case MenuAction.SubtitleSync when choice is SyncMove move:
+                AppLog.Info($"menu: subtitle sync {move.ToString().ToLowerInvariant()}");
+                SubtitleSyncPress(move, "menu");
+                break;
+            case MenuAction.Chapter when choice is ChapterMove move:
+                AppLog.Info($"menu: {(move == ChapterMove.Next ? "next" : "previous")} chapter");
+                JumpChapter(move, null, "menu");
+                break;
+            case MenuAction.Chapter when choice is int index:
+                AppLog.Info($"menu: chapter {index + 1}");
+                JumpChapter(null, index, "menu");
                 break;
             case MenuAction.OpenFile:
                 AppLog.Info("menu: open file");
@@ -1808,7 +1849,9 @@ public sealed partial class MainWindow : Window
             VideoAhead: snapshot?.VideoAhead,
             Position: times?.Position ?? TimeSpan.Zero,
             Duration: times is { Duration: var d } && d > TimeSpan.Zero ? d : null,
-            Seeks: Volatile.Read(ref _seeksLanded));
+            Seeks: Volatile.Read(ref _seeksLanded),
+            Sync: SyncStatsNow(p),
+            Chapter: ChapterStatsNow(p));
     }
 
     /// <summary>
@@ -2159,7 +2202,11 @@ public sealed partial class MainWindow : Window
         _skips.Release($"the start request for {Fmt(requested)} failed");
         _ui.TryEnqueue(() =>
         {
-            if (IsCurrent(pipeline)) pipeline.Router.DisarmSkip();
+            if (IsCurrent(pipeline))
+            {
+                pipeline.Router.DisarmSkip();
+                _chapterHint.OnSeekFailed(requested); // a chapter jump's own seek failed: the chapter was never reached
+            }
             AfterSeekIdle();
         });
     }
@@ -2326,10 +2373,14 @@ public sealed partial class MainWindow : Window
             // Opening reads the container synchronously (a network source can block for a long time): keep it off the UI thread.
             // The subtitle cue tracks are made, and the cues subscribed, on the same worker (see MediaPipeline.Open). There too,
             // on the first open, the resume store is read when the item's identity is already known.
+            // The audio sync offset (M9): the stored one at the launch's first open, else the window's (Retry, replace).
+            if (!await ReadAudioOffsetOnce(ticket)) return;
+            var audioOffset = _audioWanted;
             ResumeDecision resume = default;
             var pipeline = await Task.Run(() =>
             {
-                var opened = MediaPipeline.Open(launch.Source!, env, carry, _ui, IsCurrent, state => OnOpenSourceState(state, ticket));
+                var opened = MediaPipeline.Open(launch.Source!, env, carry, audioOffset, _ui, IsCurrent,
+                    state => OnOpenSourceState(state, ticket));
                 if (firstOpen) resume = DecideResume(tracker, opened, localName);
                 return opened;
             });
@@ -2346,6 +2397,9 @@ public sealed partial class MainWindow : Window
             pipeline.RetryEpoch = epoch;
             Attach(pipeline, launch.OverlayCheck);
             IdentifyTitle(pipeline, launch, localName);
+            // M9: the item's subtitle offsets on the new pipeline, here on the UI thread and before the player gets the item
+            // (pre-flight F23): the entry's at a first open whose key was known, the window's book (carried) at a Retry.
+            ApplySubtitleOffsetsAtOpen(pipeline, firstOpen ? resume.SubtitleOffsets : null);
 
             if (!firstOpen)
             {
@@ -2465,11 +2519,19 @@ public sealed partial class MainWindow : Window
             // fails: opening a network source can take until the give-up while the server is still down. Never the buffering
             // line (it is for real starvation). After the old pipeline stopped being current, so none of its errors ends it.
             _screen.Retrying(true);
+            FlushAudioSync("retry"); // a change still settling is saved; the new item opens with the window's value
+            old?.StopRetimes(); // no re-time run ends after the flush (it would save nothing anyway: fix round 1)
+            FlushSubtitleSync("retry", _resume); // saved when the key is known; the book is carried either way
             var start = _retryPoint.Take() ?? TimeSpan.Zero;
-            // The choice carries over; after a Retry whose open failed (no pipeline), the one carried into it.
+            // The choice carries over; after a Retry whose open failed (no pipeline), the one carried into it. The subtitle
+            // offsets wanted (M9, F7) are carried by the book (the new pipeline re-times them once it has attached); the carry
+            // records them for this line, which names them whether or not there is a carry.
             if (old is not null) _carry = TrackCarry.From(old.Selection);
+            var carriedOffsets = _subtitleOffsets.NonZero();
+            if (_carry is not null) _carry = _carry with { SubtitleOffsets = carriedOffsets.Count > 0 ? carriedOffsets : null };
             AppLog.Info($"retry ({why}): from {Fmt(start)}, audio {_carry?.Audio?.Label ?? "ranked"}, subtitles " +
-                $"{(_carry is null ? "by the rule" : $"{_carry.Subtitle?.Label ?? "off"}{(_carry.SubtitleExplicit ? " (picked)" : " (the rule)")}")}");
+                $"{(_carry is null ? "by the rule" : $"{_carry.Subtitle?.Label ?? "off"}{(_carry.SubtitleExplicit ? " (picked)" : " (the rule)")}")}" +
+                $"{(carriedOffsets.Count > 0 ? $", subtitle offsets {string.Join(", ", carriedOffsets.Select(e => $"{e.Key} {SyncText.SignedMs(e.Value)} ms"))}" : "")}");
 
             ClosePanel("retry");
             _ = _audioCycle.TakePending(null); // a queued A press belonged to the old pipeline
@@ -2498,6 +2560,7 @@ public sealed partial class MainWindow : Window
             _playedOnce = false;
             _subtitleOverlay.Show(null);
             HidePicture();
+            ResetChapters(); // a new hint for the new pipeline; the ticks come back once its item has opened
             // 3. The new pipeline, from the start.
             await OpenAsync(launch, ticket, start, _carry);
         }
@@ -2564,8 +2627,11 @@ public sealed partial class MainWindow : Window
 
     // ---- Resume (design M5 "Resume") ----
 
-    /// <summary>On the first open: whether the identity was known in time (<see cref="Decided"/>) and where to start.</summary>
-    readonly record struct ResumeDecision(bool Decided, TimeSpan? Start);
+    /// <summary>
+    /// On the first open: whether the identity was known in time (<see cref="Decided"/>), where to start, and (M9) the
+    /// entry's subtitle offsets, which the UI thread loads and re-times after the pipeline attaches (pre-flight F23).
+    /// </summary>
+    readonly record struct ResumeDecision(bool Decided, TimeSpan? Start, IReadOnlyDictionary<string, TimeSpan>? SubtitleOffsets = null);
 
     /// <summary>
     /// On the worker that opened the item's first pipeline: if the local name has already arrived, the key (that name and the
@@ -2585,7 +2651,7 @@ public sealed partial class MainWindow : Window
             }
             var start = tracker.StartFor(key);
             AppLog.Info(start is { } s ? $"resume: opening at {Clock(s)}" : "resume: identity known, no saved point to resume");
-            return new(true, start);
+            return new(true, start, _services.Resume.Get(key)?.SubtitleOffsets);
         }
         catch (Exception ex)
         {
@@ -2620,6 +2686,10 @@ public sealed partial class MainWindow : Window
                     AppLog.Info("resume: no identity arrived (file name or length unknown); nothing is resumed or saved");
                     return;
                 }
+                // M9: the subtitle offsets need their own read, jump or not (spec B1); merged on the UI thread, into the item's
+                // book and the window's pipeline (a Retry may have replaced this one).
+                var storedOffsets = _services.Resume.Get(key)?.SubtitleOffsets ?? new Dictionary<string, TimeSpan>();
+                _ui.TryEnqueue(() => MergeLateSubtitleOffsets(tracker, key, storedOffsets));
                 if (!IsCurrent(pipeline))
                 {
                     tracker.StartFor(key); // a Retry replaced the item: the same media, so its saves use this key; no jump
@@ -2651,6 +2721,7 @@ public sealed partial class MainWindow : Window
     {
         Interlocked.Increment(ref _userSeeks);
         _resume?.OnUserSeek();
+        _chapterHint.Clear(); // M9: any other user seek ends a chapter jump's hint (a chapter jump sets its own after this)
     }
 
     /// <summary>The late identity's jump (UI thread): only if the item is still the window's and nothing else started.</summary>
@@ -2667,11 +2738,13 @@ public sealed partial class MainWindow : Window
             AppLog.Info("resume: the late jump is dropped (the item changed or can't seek)");
             return;
         }
-        if (_skips.InFlight is not null || _skips.Queued is not null)
+        // A resync in flight (M9) is no user seek: the jump retargets it, or queues behind it once its start is taken.
+        if (!_skips.LateJumpMayGo)
         {
             AppLog.Info("resume: the late jump is dropped (a seek is in flight)");
             return;
         }
+        _chapterHint.Clear(); // the late resume jump is no UserSeek: it clears the chapter hint itself
         SeekTo(start, "resume");
         Resumed(start);
     }
@@ -3196,6 +3269,7 @@ public sealed partial class MainWindow : Window
                     if (!IsCurrent(pipeline)) return;
                     _screen.Opened();
                     RefreshMediaControls();
+                    ShowChapterTicks(pipeline); // M9: the duration is known now
 #if DEBUG
                     DevCopyAtOpen();
 #endif
@@ -3360,13 +3434,25 @@ public sealed partial class MainWindow : Window
             _saverGuard?.Dispose();
             _awake.Close();
         });
-        // The final resume save (on the UI thread, the one store write that is), then no more timer saves; before the player
-        // goes. Nothing is saved if playback never started, or while a resumed open's start seek hadn't landed.
+        // The final resume save (on the UI thread, as the audio offset's save below is), then no more timer saves; before the
+        // player goes. Nothing is saved if playback never started, or while a resumed open's start seek hadn't landed.
         Teardown("resume save", () =>
         {
             if (_resume is null) return;
             _resume.SaveNow();
             _resume.Dispose();
+        });
+        // An audio offset change still settling (or settled with its UI step still queued) is saved now; no resync.
+        Teardown("audio sync save", () => FlushAudioSync("close"));
+        // The re-times stop first (a run in progress ends after its chunk, saving nothing), so none ends after the flush below.
+        Teardown("retime stop", () => _pipeline?.StopRetimes());
+        // A subtitle offset change still settling, or settled with its save not run yet, is saved now under the item's key.
+        Teardown("subtitle sync save", () => FlushSubtitleSync("close", _resume));
+        Teardown("sync settle dispose", () =>
+        {
+            _settle.Settled -= OnSettleFired;
+            _view.TimelineTick -= LogCueLead;
+            _settle.Dispose();
         });
         Teardown("title lookup cancel", _titleLookup.Cancel);
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
