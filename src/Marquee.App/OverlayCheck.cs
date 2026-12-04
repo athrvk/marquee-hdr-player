@@ -47,18 +47,20 @@ sealed class OverlayCheck
     readonly IntermissionCard _card;
     int _phase = -1;
 
+    /// <param name="root">The window's root: the card's dim goes on it, directly above the picture.</param>
+    /// <param name="layer">The overlay layer: the check's views go in it, as the screen's do.</param>
     /// <param name="subtitles">The window's subtitle overlay: in the overlay check it is never wired to the cue router.</param>
-    public OverlayCheck(Window window, Grid root, MediaPlayer player, DispatcherQueue queue, SubtitleOverlay subtitles)
+    public OverlayCheck(Window window, Grid root, Grid layer, MediaPlayer player, DispatcherQueue queue, SubtitleOverlay subtitles)
     {
         _window = window;
         _player = player;
         _subtitles = subtitles;
-        _card = new IntermissionCard(root); // first: its dim goes directly above the picture
+        _card = new IntermissionCard(root, layer); // its dim goes on the root, directly above the picture
         _bufferingLine = StatusOverlay.BuildBufferingLine();
         _bufferingLine.Visibility = Visibility.Collapsed;
-        root.Children.Add(_bufferingLine);
-        _notice = new NoticeLine(root);
-        _bar = new BottomBar(root);
+        layer.Children.Add(_bufferingLine);
+        _notice = new NoticeLine(layer);
+        _bar = new BottomBar(layer);
 
         double total = SampleTotal.TotalSeconds;
         _bar.SetTimes(CardModel.Elapsed(SamplePosition, SampleTotal), CardModel.Remaining(SamplePosition, SampleTotal),

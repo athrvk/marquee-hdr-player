@@ -4,10 +4,12 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="using:Marquee.App">
-    <!-- Everything over the video layer is added in code (ScreenView, then the panel), in this z-order from the bottom: the
-         card's dim (and the first-run card's), the buffering line, the subtitle line, the ready screen (no source), the notice
-         line, the bottom bar, the stats panel, the card, the first-run card, the panel. They lay out
-         against the window, not the scaled player. The root hides the cursor over the window only (CursorGrid). -->
+    <!-- The root's children, from the bottom: the video layer (VideoHost), the dims (the card's and the first-run card's,
+         inserted in code right after it, full-window and never shifted), then OverlayLayer. Every other overlay is added in
+         code (ScreenView, then the panel) to OverlayLayer, in this z-order from the bottom: the buffering line, the subtitle
+         line, the ready screen (no source), the notice line, the bottom bar, the stats panel, the card, the first-run card,
+         the panel. They lay out against the window, not the scaled player. The root hides the cursor over the window only
+         (CursorGrid). -->
     <!-- KeyboardAcceleratorPlacementMode Hidden: WinUI otherwise shows the first accelerator ("Esc") as a tooltip on hover. -->
     <local:CursorGrid x:Name="Root" Background="Black" KeyboardAcceleratorPlacementMode="Hidden">
         <local:CursorGrid.KeyboardAccelerators>
@@ -53,5 +55,13 @@
                 </MediaPlayerElement.RenderTransform>
             </MediaPlayerElement>
         </Canvas>
+        <!-- The overlay layer (OLED care): every overlay but the dims, so one translate (OverlayShift) moves them all, never
+             the video or the dims. It fills the window as the root does. No Background, not even Transparent: its empty areas
+             must pass the picture's click, double-click and right-click through to VideoHost. -->
+        <Grid x:Name="OverlayLayer">
+            <Grid.RenderTransform>
+                <TranslateTransform x:Name="OverlayShift" />
+            </Grid.RenderTransform>
+        </Grid>
     </local:CursorGrid>
 </Window>

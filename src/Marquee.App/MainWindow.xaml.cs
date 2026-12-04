@@ -194,17 +194,18 @@ public sealed partial class MainWindow : Window
         }
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1600, 900));
         Player.SetMediaPlayer(_player);
-        // The screen's views come first (the card's dim goes directly above the picture), then the panel above them all. In
-        // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
+        // The screen's views come first (the card's dim goes on the root, directly above the picture; the views go in the
+        // overlay layer), then the panel and the stats panel in the layer above them all. In the overlay check the view draws
+        // nothing of its own: the check's phases are the only overlays.
         // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
-        _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
+        _view = new ScreenView(Root, OverlayLayer, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
             () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !Volatile.Read(ref _noRetry),
             chapterTitleAt: ChapterTitleAt, updateLine: FinishedUpdateLine);
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowPlaybackError);
-        _panel = new TrackPanel(Root);
+        _panel = new TrackPanel(OverlayLayer);
         _panel.Picked += OnPanelPicked;
-        _stats = new StatsPanel(Root);
+        _stats = new StatsPanel(OverlayLayer);
         _stats.CloseClicked += () => ToggleStats("[×]");
         _stats.LeftEdgeChanged += KeepTextLeftOfStats;
         _statsTimer = DispatcherQueue.CreateTimer();
@@ -607,7 +608,7 @@ public sealed partial class MainWindow : Window
     /// <summary>A launch without a source: the ready screen. Closing the window exits, as always.</summary>
     void ShowReady()
     {
-        _ready = new ReadyScreen(Root);
+        _ready = new ReadyScreen(OverlayLayer);
         _ready.SetupClicked += () => ShowFirstRun("the Setup link");
         _ready.OpenClicked += () => OpenPicker("the Open file link");
         _ready.UpdateClicked += () => OpenUpdateCard("ready screen"); // M10: the offer line's link
@@ -2478,7 +2479,7 @@ public sealed partial class MainWindow : Window
             RequestPlay();
             if (launch.OverlayCheck)
             {
-                _overlayCheck = new OverlayCheck(this, Root, _player, DispatcherQueue, _subtitleOverlay);
+                _overlayCheck = new OverlayCheck(this, Root, OverlayLayer, _player, DispatcherQueue, _subtitleOverlay);
                 _overlayCheck.Start();
             }
         }
