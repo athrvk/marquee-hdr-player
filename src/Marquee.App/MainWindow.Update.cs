@@ -154,14 +154,23 @@ public sealed partial class MainWindow
 
     // ---- The first-run card's switch ----
 
-    /// <summary>The switch row's state for the first-run card: null hides the row; unreadable settings read off.</summary>
-    bool? UpdateSwitchState() => Updates is null ? null : _services.Settings.LoadUpdateCheck() ?? false;
+    /// <summary>
+    /// The switch row's state for the first-run card: what is in effect (unreadable settings read off, and an "off" that could
+    /// not be saved holds for this process), or null to hide the row.
+    /// </summary>
+    bool? UpdateSwitchState() => Updates is { } update ? update.Switch.InEffect() : null;
 
+    /// <summary>
+    /// A click on the switch: saved, or, when the save fails, the switch is redrawn to what is in effect, and an "off" holds for
+    /// the rest of the process (the checker reads it through <see cref="UpdateServices.Switch"/>). Privacy fails closed.
+    /// </summary>
     void OnUpdateCheckChanged(bool on)
     {
-        if (_closed || Updates is null) return;
-        if (_services.Settings.SaveUpdateCheck(on)) AppLog.Info($"update: check switched {(on ? "on" : "off")} (saved)");
-        else AppLog.Info("update: settings unreadable, switch not saved"); // the switch stays as drawn
+        if (_closed || Updates is not { } update) return;
+        var change = update.Switch.Toggle(on);
+        _firstRun.SetUpdateCheck(change.Shown);
+        AppLog.Info(change.Line);
+        if (change.HeldOff) AppLog.Info(UpdateSwitch.HeldOffLine);
     }
 
     // ---- The lines ----

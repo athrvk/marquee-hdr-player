@@ -13,7 +13,7 @@ sealed class UpdateServices
 {
     UpdateServices(
         UpdateKind kind, ReleaseVersion current, bool devSeam, string updatesDir, UpdateStore store, HandoffFile handoff,
-        IInstallProbe probe, UpdateChecker checker, UpdateDownloader downloader, bool disclosedAtStartup)
+        IInstallProbe probe, UpdateChecker checker, UpdateDownloader downloader, bool disclosedAtStartup, UpdateSwitch updateSwitch)
     {
         Kind = kind;
         Current = current;
@@ -25,6 +25,7 @@ sealed class UpdateServices
         Checker = checker;
         Downloader = downloader;
         DisclosedAtStartup = disclosedAtStartup;
+        Switch = updateSwitch;
     }
 
     public UpdateKind Kind { get; }
@@ -45,8 +46,14 @@ sealed class UpdateServices
     public UpdateDownloader Downloader { get; }
 
     /// <summary>
+    /// The first-run card's switch over the settings file. The checker reads its setting through it, so an "off" that could
+    /// not be saved holds for the rest of the process.
+    /// </summary>
+    public UpdateSwitch Switch { get; }
+
+    /// <summary>
     /// Whether the disclosure had been shown when this process started, read once and never again: the session that tells the
-    /// user never checks. The settings switch is not cached here (the checker reads it at every check).
+    /// user never checks. The settings switch is not cached here (the checker reads it through <see cref="Switch"/> at every check).
     /// </summary>
     public bool DisclosedAtStartup { get; }
 
@@ -89,14 +96,16 @@ sealed class UpdateServices
         var http = UpdateHttp.CreateClient(devHandler ?? UpdateHttp.CreateHandler());
         var store = new UpdateStore(paths.UpdateState, AppLog.Info);
         var feed = new GitHubReleaseFeed(http, clock, AppLog.Info);
+        var updateSwitch = new UpdateSwitch(settings.LoadUpdateCheck, settings.SaveUpdateCheck);
         var checker = new UpdateChecker(
-            feed, store, settings.LoadUpdateCheck, clock, kind, current, devSeam: seam is not null, paths.Updates, AppLog.Info);
+            feed, store, updateSwitch.Read, clock, kind, current, devSeam: seam is not null, paths.Updates, AppLog.Info);
         return new UpdateServices(
             kind, current, seam is not null, paths.Updates, store,
             new HandoffFile(paths.UpdateHandoff, AppLog.Info),
             new WindowsInstallProbe(ignoreMutex: seam is not null),
             checker,
             new UpdateDownloader(http, clock, store, paths.Updates, AppLog.Info),
-            store.Load().NoticeShown);
+            store.Load().NoticeShown,
+            updateSwitch);
     }
 }

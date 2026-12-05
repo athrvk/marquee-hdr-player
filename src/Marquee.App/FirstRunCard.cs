@@ -203,6 +203,9 @@ sealed class FirstRunCard
         if (updateCheck is { } on) _updateCheck.On = on;
     }
 
+    /// <summary>Redraws the update check's switch (the window's answer to a click: what is in effect, after a failed save too).</summary>
+    public void SetUpdateCheck(bool on) => _updateCheck.On = on;
+
     /// <summary>Whether the update check's row shows (set by <see cref="Prepare"/>).</summary>
     public bool UpdateRowShown => _updateCheck.Row.Visibility == Visibility.Visible;
 
