@@ -17,7 +17,9 @@ namespace Marquee.App;
 /// <para>
 /// The first-run card shows when the model says so (<see cref="ScreenState.SetupCard"/>: open, and no error card). While it
 /// shows, the Finished or Paused card is not drawn (it shares its corner), and the buffering line and the notice line move
-/// below it, so real starvation and a notice (the resume line, say) are still seen.
+/// below it, so real starvation and a notice (the resume line, say) are still seen. M10: the update card
+/// (<see cref="ScreenState.UpdateCard"/>) takes the same corner, precedence and placement rules, with its own dim; the app
+/// never opens both.
 /// </para>
 /// <para>
 /// <see cref="ScreenModel.Changed"/> arrives on any thread: a render is always queued to the UI thread and reads the state
@@ -51,6 +53,7 @@ sealed class ScreenView
     readonly Func<TitleInfo?> _title;
     readonly Func<string?> _upNext;
     readonly Func<TimeSpan, string?>? _chapterTitleAt;
+    readonly Func<(string Text, string Link)?>? _updateLine;
     readonly IntermissionCard? _card;
     readonly Thickness _bufferingMargin;
     bool _bufferingBelowSetup;
@@ -71,6 +74,7 @@ sealed class ScreenView
     IReadOnlyList<Chip> _cardChips = [];
     TitleInfo? _cardTitle;
     string? _cardUpNext;
+    (string Text, string Link)? _cardUpdate;
     string? _cardError;
     bool _cardRetrying, _cardCanRetry;
     (string? Text, NoticeSpot Spot) _shownNotice;
@@ -86,11 +90,16 @@ sealed class ScreenView
     /// media was given, and none was handed over since), so the error card has no Retry.</param>
     /// <param name="chapterTitleAt">M9: the title of the chapter at a time on the bar, or null (no chapters shown, before the
     /// first): the hover label's line above the time (pre-flight F5). Null: no title line.</param>
+    /// <param name="updateLine">M10: the Finished card's update line (the text and the link), or null when no offer line
+    /// shows; read each time the Finished card is drawn (UI thread). When it changes, the window calls <see cref="Refresh"/>.
+    /// A trailing optional argument, passed by name (pre-flight U19).</param>
     public ScreenView(CursorGrid root, ScreenModel model, DispatcherQueue queue, bool live,
         Func<(TimeSpan Position, TimeSpan Duration)?> times, Func<IReadOnlyList<Chip>> chips, Func<TitleInfo?> title,
-        Func<string?> upNext, Func<bool> canRetry, Func<TimeSpan, string?>? chapterTitleAt = null)
+        Func<string?> upNext, Func<bool> canRetry, Func<TimeSpan, string?>? chapterTitleAt = null,
+        Func<(string Text, string Link)?>? updateLine = null)
     {
         _chapterTitleAt = chapterTitleAt;
+        _updateLine = updateLine;
         _root = root;
         _model = model;
         _queue = queue;
@@ -114,11 +123,10 @@ sealed class ScreenView
         Pictures = new PictureOverlay(root); // the picture subtitles: the subtitle line's layer, never both showing
         // Made in every mode, so the window can wire it; drawn only when live (never shown in a check mode).
         FirstRun = new FirstRunCard(root);
-        FirstRun.SizeChanged += () =>
-        {
-            if (_bufferingBelowSetup) PlaceBufferingLine(belowSetup: true);
-            _notice?.MoveTo(NoticeTop()); // a notice under the card follows its laid-out height
-        };
+        FirstRun.SizeChanged += OnSetupCardSizeChanged;
+        // M10: the update card, made as the first-run card is (its dim right above the picture, its panel in the same corner).
+        Update = new UpdateCard(root);
+        Update.SizeChanged += OnSetupCardSizeChanged;
         if (live)
         {
             _notice = new NoticeLine(root);
@@ -134,6 +142,7 @@ sealed class ScreenView
             _card.PlayNextClicked += () => PlayNextClicked?.Invoke();
             _card.RetryClicked += () => RetryClicked?.Invoke();
             _card.CloseClicked += () => CloseClicked?.Invoke();
+            _card.UpdateClicked += () => UpdateClicked?.Invoke();
         }
 
         _tick = queue.CreateTimer();
@@ -149,6 +158,22 @@ sealed class ScreenView
 
     /// <summary>The first-run card (made here for its z-order; the window fills it and wires its actions, the model shows it).</summary>
     public FirstRunCard FirstRun { get; }
+
+    /// <summary>The update card (M10; made here as <see cref="FirstRun"/> is: the window fills it, the model shows it).</summary>
+    public UpdateCard Update { get; }
+
+    /// <summary>A card in the first-run card's corner changed height: the lines below it follow.</summary>
+    void OnSetupCardSizeChanged()
+    {
+        if (_bufferingBelowSetup) PlaceBufferingLine(belowSetup: true);
+        _notice?.MoveTo(NoticeTop()); // a notice under the card follows its laid-out height
+    }
+
+    /// <summary>
+    /// The bottom of the card open in the first-run card's corner: the update card while it shows (M10), else the first-run
+    /// card. The two never show together.
+    /// </summary>
+    double SetupCornerBottom => Update.IsShown ? Update.Bottom : FirstRun.Bottom;
 
     /// <summary>The subtitle line (made here for its z-order; the window wires it to the cue router or the overlay check).</summary>
     public SubtitleOverlay Subtitles { get; }
@@ -195,6 +220,7 @@ sealed class ScreenView
         _textRight = right;
         _card?.KeepLeftOf(right);
         FirstRun.KeepLeftOf(right);
+        Update.KeepLeftOf(right);
         _notice?.KeepLeftOf(right);
         LimitBufferingLine();
     }
@@ -229,6 +255,12 @@ sealed class ScreenView
     public event Action? PlayNextClicked;
     public event Action? RetryClicked;
     public event Action? CloseClicked;
+
+    /// <summary>The Finished card's update link was clicked (M10).</summary>
+    public event Action? UpdateClicked;
+
+    /// <summary>The Finished card was just drawn with its update line (M10; UI thread): the window logs the offer as shown.</summary>
+    public event Action? UpdateLineShown;
 
     /// <summary>A scrub on the bar's line (a click, or a drag's release): the position to seek to. Never for an unknown duration.</summary>
     public event Action<TimeSpan>? ScrubCommitted;
@@ -292,6 +324,7 @@ sealed class ScreenView
                 $"cursor={(state.CursorVisible ? "shown" : "hidden")} buffering={(state.BufferingLine ? "shown" : "hidden")}" +
                 $"{(state.Retrying ? " retrying (Retry disabled)" : "")}" +
                 $"{(state.SetupCard ? " first-run card up" : "")}" +
+                $"{(state.UpdateCard ? " update card up" : "")}" +
                 $"{(state.Notice is { } n ? $" notice=\"{n}\"" : "")}");
 
         // One card at a time (Error > the first-run card > Finished and Paused; the model hides the first-run card under an
@@ -301,10 +334,13 @@ sealed class ScreenView
             AppLog.Info($"opening line: {state.OpeningLine ?? "hidden"}");
 
         FirstRun.SetShown(state.SetupCard);
-        RenderCard(state.SetupCard ? state with { Card = Card.None } : state);
+        // M10: the update card takes the first-run card's corner and precedence (the app never opens both).
+        Update.SetShown(state.UpdateCard);
+        bool cornerCard = state.SetupCard || state.UpdateCard;
+        RenderCard(cornerCard ? state with { Card = Card.None } : state);
         // One line in that place: "Buffering…" (playback starved) or the opening line (an open waiting), never both.
         var waitLine = state.WaitLine;
-        PlaceBufferingLine(belowSetup: state.SetupCard && waitLine is not null);
+        PlaceBufferingLine(belowSetup: cornerCard && waitLine is not null);
         if (waitLine is not null) StatusOverlay.SetLineText(_bufferingLine!, waitLine);
         _bufferingLine!.Visibility = waitLine is not null ? Visibility.Visible : Visibility.Collapsed;
 
@@ -334,7 +370,7 @@ sealed class ScreenView
         if (_bufferingLine is null) return;
         _bufferingBelowSetup = belowSetup;
         _bufferingLine.Margin = belowSetup
-            ? new Thickness(FirstRunCard.Left, FirstRun.Bottom + 24, _bufferingMargin.Right, _bufferingMargin.Bottom)
+            ? new Thickness(FirstRunCard.Left, SetupCornerBottom + 24, _bufferingMargin.Right, _bufferingMargin.Bottom)
             : _bufferingMargin;
         LimitBufferingLine(); // its left moved
     }
@@ -352,7 +388,7 @@ sealed class ScreenView
     /// </summary>
     double NoticeTop()
     {
-        double belowSetup = Math.Ceiling(FirstRun.Bottom + NoticeGap);
+        double belowSetup = Math.Ceiling(SetupCornerBottom + NoticeGap);
         return _shownNotice.Spot switch
         {
             NoticeSpot.BelowCard => _cardKind == Card.Paused && _card is { } card
@@ -374,15 +410,18 @@ sealed class ScreenView
         var chips = state.Card == Card.Paused ? _chips() : [];
         var title = state.Card is Card.Paused or Card.Finished ? _title() : null;
         var upNext = state.Card == Card.Finished ? _upNext() : null;
+        var update = state.Card == Card.Finished ? _updateLine?.Invoke() : null;
         var error = state.Card == Card.Error ? state.ErrorMessage : null;
         bool retrying = state.Card == Card.Error && state.Retrying;
         bool canRetry = state.Card == Card.Error && _canRetry();
         if (state.Card == _cardKind && error == _cardError && retrying == _cardRetrying && canRetry == _cardCanRetry
-            && chips.SequenceEqual(_cardChips) && ReferenceEquals(title, _cardTitle) && upNext == _cardUpNext) return;
+            && chips.SequenceEqual(_cardChips) && ReferenceEquals(title, _cardTitle) && upNext == _cardUpNext
+            && update == _cardUpdate) return;
         _cardKind = state.Card;
         _cardChips = chips;
         _cardTitle = title;
         _cardUpNext = upNext;
+        _cardUpdate = update;
         _cardError = error;
         _cardRetrying = retrying;
         _cardCanRetry = canRetry;
@@ -395,9 +434,11 @@ sealed class ScreenView
                 break;
             case Card.Finished:
                 var line = CardModel.FinishedLine(title);
-                _card!.ShowFinished(line, upNext);
+                _card!.ShowFinished(line, upNext, update);
                 AppLog.Info($"screen: finished card \"{line}\"" +
-                    (upNext is null ? " [Watch again | Close]" : $", up next \"{upNext}\" [Play next | Watch again | Close]"));
+                    (upNext is null ? " [Watch again | Close]" : $", up next \"{upNext}\" [Play next | Watch again | Close]") +
+                    (update is { } u ? $", update line \"{u.Text} · {u.Link}\"" : ""));
+                if (update is not null) UpdateLineShown?.Invoke();
                 break;
             case Card.Error:
                 _card!.ShowError(error ?? "", !canRetry ? RetryButton.Hidden : retrying ? RetryButton.Disabled : RetryButton.Enabled);

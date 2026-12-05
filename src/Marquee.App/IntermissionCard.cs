@@ -43,6 +43,8 @@ sealed class IntermissionCard
     double? _textMax;
     /// <summary>The card's text lines, each with its own widest (900 px, or none) and whether it wraps to two while held.</summary>
     readonly List<(TextBlock Line, double Max, bool WrapsWhenHeld)> _lines = [];
+    /// <summary>The Finished card's update line (M10) while it shows, else null.</summary>
+    OfferLine? _updateLine;
 
     public IntermissionCard(Grid root)
     {
@@ -83,6 +85,9 @@ sealed class IntermissionCard
 
     public event Action? CloseClicked;
 
+    /// <summary>The Finished card's update link ("Update…" or "Install…", M10) was clicked.</summary>
+    public event Action? UpdateClicked;
+
     public bool IsShown => _card.Visibility == Visibility.Visible;
 
     /// <summary>The card's laid-out size changed (a title block arrived, a card was rebuilt): the view re-places the notice line.</summary>
@@ -104,6 +109,7 @@ sealed class IntermissionCard
     {
         _textMax = right is { } r ? Math.Max(0, r - _card.Margin.Left) : null;
         foreach (var line in _lines) Apply(line);
+        _updateLine?.KeepLeftOf(_textMax);
     }
 
     /// <summary>
@@ -215,9 +221,11 @@ sealed class IntermissionCard
     /// Close. M6 (design "Up next"): with <paramref name="upNext"/> (<see cref="CardModel.UpNextLine"/>: "Up next: S1 · E4 ·
     /// Episode name"), that line follows, quieter, and Play next leads the buttons as the primary (the outlined box), with
     /// Watch again and Close as secondaries (the same control without the outline, as the first-run card's Not now). The
-    /// buttons never take keyboard focus: the window's Enter, Space and media Play pick Play next while it shows.
+    /// buttons never take keyboard focus: the window's Enter, Space and media Play pick Play next while it shows. M10: with
+    /// <paramref name="update"/>, one quiet line under the buttons, "Marquee 0.10.1 is available · Update…"
+    /// (<see cref="UpdateLine"/>); its link raises <see cref="UpdateClicked"/>.
     /// </summary>
-    public void ShowFinished(string line, string? upNext)
+    public void ShowFinished(string line, string? upNext, (string Text, string Link)? update = null)
     {
         Begin();
         var heading = Heading(line);
@@ -227,6 +235,7 @@ sealed class IntermissionCard
         if (upNext is null)
         {
             _card.Children.Add(Actions(("Watch again", () => WatchAgainClicked?.Invoke()), ("Close", () => CloseClicked?.Invoke())));
+            AddUpdateLine(update);
             return;
         }
         _card.Children.Add(Text(new TextBlock
@@ -246,7 +255,78 @@ sealed class IntermissionCard
         row.Children.Add(QuietButton("Watch again", () => WatchAgainClicked?.Invoke()));
         row.Children.Add(QuietButton("Close", () => CloseClicked?.Invoke()));
         _card.Children.Add(row);
+        AddUpdateLine(update);
     }
+
+    /// <summary>The Finished card's update line, under the buttons, held left of the stats panel as the text lines are.</summary>
+    void AddUpdateLine((string Text, string Link)? update)
+    {
+        if (update is not { } u) return;
+        _updateLine = UpdateLine(u.Text, u.Link, () => UpdateClicked?.Invoke());
+        _updateLine.Row.Margin = new Thickness(0, 14, 0, 0); // a step below the buttons: a quiet line of its own
+        _card.Children.Add(_updateLine.Row);
+        _updateLine.KeepLeftOf(_textMax);
+    }
+
+    /// <summary>
+    /// The quiet update line (M10) of the ready screen and the Finished card: "Marquee 0.10.1 is available ·" at 14 px,
+    /// dimmer than the links, then the link ("Update…" or "Install…") in the screen's <see cref="HoverStyle"/>, as the ready
+    /// screen's links are drawn. The text wraps before the link while held left of the stats panel.
+    /// </summary>
+    internal sealed class OfferLine
+    {
+        readonly TextBlock _text;
+
+        public OfferLine(string text, string link, Action clicked)
+        {
+            Row = new Grid { HorizontalAlignment = HorizontalAlignment.Left };
+            // A star column for the text, so it wraps before the link when the row is held narrower; unheld it sizes to fit.
+            Row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            _text = new TextBlock
+            {
+                Text = text + " ·",
+                FontFamily = new FontFamily(TextFont),
+                FontSize = 14,
+                Foreground = White,
+                Opacity = 0.55, // under the links' 70% (0.8 inside the hover style's 88%)
+                VerticalAlignment = VerticalAlignment.Center,
+                TextWrapping = TextWrapping.NoWrap,
+            };
+            Row.Children.Add(_text);
+            var label = new TextBlock
+            {
+                Text = link,
+                FontFamily = new FontFamily(TextFont),
+                FontSize = 14,
+                FontWeight = FontWeights.SemiBold,
+                CharacterSpacing = 20,
+                Foreground = White,
+                Opacity = 0.8, // as the ready screen's links
+            };
+            var box = new Border
+            {
+                Padding = new Thickness(6, 3, 6, 3),
+                Margin = new Thickness(2, -3, 0, -3), // the tint's padding never moves the line's baseline
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new StackPanel { Children = { label } },
+            };
+            Clickable(box, clicked);
+            Grid.SetColumn(box, 1);
+            Row.Children.Add(box);
+        }
+
+        public Grid Row { get; }
+
+        /// <summary>Holds the line within <paramref name="width"/> (the text wraps), or lifts the limit for null.</summary>
+        public void KeepLeftOf(double? width)
+        {
+            Row.MaxWidth = width ?? double.PositiveInfinity;
+            _text.TextWrapping = width is null ? TextWrapping.NoWrap : TextWrapping.Wrap;
+        }
+    }
+
+    internal static OfferLine UpdateLine(string text, string link, Action clicked) => new(text, link, clicked);
 
     /// <summary>
     /// The friendly one-line cause (never an exception type name), with Retry and Close. While a Retry reconnects, the line
@@ -276,6 +356,7 @@ sealed class IntermissionCard
     {
         _card.Children.Clear();
         _lines.Clear();
+        _updateLine = null;
         _card.Visibility = Visibility.Collapsed;
         _dim.Visibility = Visibility.Collapsed;
     }
@@ -284,6 +365,7 @@ sealed class IntermissionCard
     {
         _card.Children.Clear();
         _lines.Clear();
+        _updateLine = null;
         _dim.Visibility = Visibility.Visible;
         _card.Visibility = Visibility.Visible;
     }

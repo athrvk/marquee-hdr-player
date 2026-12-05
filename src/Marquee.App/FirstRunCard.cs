@@ -1,4 +1,5 @@
 using System.Numerics;
+using Marquee.Core.Update;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -19,7 +20,8 @@ namespace Marquee.App;
 /// <item>the two steps as a list: light, dimmed numerals in their own column, a semi-bold lead-in ("In Stremio:") and the
 /// rest in the body weight; step 2 carries its "Open Default apps" action under the line, and its numeral becomes a ✓ once
 /// Marquee is the <c>.m3u</c> default;</item>
-/// <item>a hairline, then the auto-HDR consent as a monochrome switch at the row's right (on by default);</item>
+/// <item>a hairline, then the auto-HDR consent as a monochrome switch at the row's right (on by default), and (M10) the
+/// update check's switch in the same row control, shown only where a check exists;</item>
 /// <item>the "Continue watching" note, quieter;</item>
 /// <item>Done (the primary: the card buttons' outlined box) and Not now (secondary: the same control without the outline).</item>
 /// </list>
@@ -61,9 +63,8 @@ sealed class FirstRunCard
     /// </summary>
     readonly List<(FrameworkElement Row, Thickness Margin)> _textRows = [];
     readonly TextBlock _numeral2;
-    readonly Border _switch;
-    readonly Ellipse _knob;
-    bool _autoHdr;
+    readonly SwitchRow _autoHdr;
+    readonly SwitchRow _updateCheck;
 
     public FirstRunCard(Grid root)
     {
@@ -98,26 +99,12 @@ sealed class FirstRunCard
             Margin = new Thickness(0, 28, 0, 18),
         });
 
-        _knob = new Ellipse
-        {
-            Width = 12,
-            Height = 12,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(4, 0, 0, 0),
-            TranslationTransition = new Vector3Transition { Duration = HoverStyle.Ease },
-        };
-        _switch = new Border
-        {
-            Width = 40,
-            Height = 22,
-            CornerRadius = new CornerRadius(11),
-            BorderThickness = new Thickness(1),
-            BackgroundTransition = new BrushTransition { Duration = HoverStyle.Ease },
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = new Grid { Children = { _knob } },
-        };
-        content.Children.Add(TextRow(Consent()));
+        _autoHdr = new SwitchRow(AutoHdrText, on => AutoHdrChanged?.Invoke(on));
+        content.Children.Add(TextRow(_autoHdr.Row));
+        // M10: the update check's switch, right under auto-HDR in the same control (hidden where no check exists).
+        _updateCheck = new SwitchRow(UpdateText.SwitchLabel, on => UpdateCheckChanged?.Invoke(on));
+        _updateCheck.Row.Visibility = Visibility.Collapsed;
+        content.Children.Add(TextRow(_updateCheck.Row));
 
         content.Children.Add(TextRow(new TextBlock
         {
@@ -154,13 +141,16 @@ sealed class FirstRunCard
         _panel.SizeChanged += (_, _) => SizeChanged?.Invoke();
         Canvas.SetZIndex(_panel, ZIndex);
         root.Children.Add(_panel);
-        SetAutoHdr(true);
+        _autoHdr.On = true;
     }
 
     public event Action? DefaultAppsClicked;
 
     /// <summary>The auto-HDR switch changed (the new value); the card has already redrawn it.</summary>
     public event Action<bool>? AutoHdrChanged;
+
+    /// <summary>The update check's switch changed (the new value; M10); the card has already redrawn it.</summary>
+    public event Action<bool>? UpdateCheckChanged;
 
     public event Action? DoneClicked;
 
@@ -202,11 +192,19 @@ sealed class FirstRunCard
     /// <summary>Fills the card before it shows (its visibility is the screen model's, through the view).</summary>
     /// <param name="isDefault">Marquee is the user's <c>.m3u</c> default: step 2's numeral is a ✓.</param>
     /// <param name="autoHdr">The auto-HDR consent in effect.</param>
-    public void Prepare(bool isDefault, bool autoHdr)
+    /// <param name="updateCheck">
+    /// The update check's switch (M10), or null to hide its row: a packaged build, or a Debug build without the dev feed.
+    /// </param>
+    public void Prepare(bool isDefault, bool autoHdr, bool? updateCheck)
     {
         SetDefault(isDefault);
-        SetAutoHdr(autoHdr);
+        _autoHdr.On = autoHdr;
+        _updateCheck.Row.Visibility = updateCheck is null ? Visibility.Collapsed : Visibility.Visible;
+        if (updateCheck is { } on) _updateCheck.On = on;
     }
+
+    /// <summary>Whether the update check's row shows (set by <see cref="Prepare"/>).</summary>
+    public bool UpdateRowShown => _updateCheck.Row.Visibility == Visibility.Visible;
 
     /// <summary>From the view: shows or hides the card and its dim.</summary>
     public void SetShown(bool shown)
@@ -223,17 +221,6 @@ sealed class FirstRunCard
         _numeral2.FontSize = isDefault ? 16 : 18;
         _numeral2.Opacity = isDefault ? 0.9 : 0.42;
         _numeral2.Margin = new Thickness(0, isDefault ? 2 : 0, 0, 0); // the glyph sits on the line's centre
-    }
-
-    void SetAutoHdr(bool on)
-    {
-        _autoHdr = on;
-        // On: a soft white fill with a black knob at the right; off: an outline with a dimmed knob at the left. White no
-        // brighter than the cards' text (88% at rest, through the row's hover style).
-        _switch.Background = new SolidColorBrush(on ? Colors.White : Color.FromArgb(0x00, 255, 255, 255));
-        _switch.BorderBrush = on ? new SolidColorBrush(Colors.White) : IntermissionCard.Outline;
-        _knob.Fill = new SolidColorBrush(on ? Colors.Black : Color.FromArgb(0xB0, 255, 255, 255));
-        _knob.Translation = new Vector3(on ? 18 : 0, 0, 0);
     }
 
     /// <summary>The tracked caption, with "(once)" quietly at the right edge.</summary>
@@ -303,31 +290,80 @@ sealed class FirstRunCard
         return line;
     }
 
-    /// <summary>The consent: its line at the left and the switch at the right, the whole row one control in the hover style.</summary>
-    Border Consent()
+    /// <summary>
+    /// A consent row: its line at the left and a monochrome switch at the right, the whole row one control in the hover style
+    /// (a Border, never a ToggleSwitch, so it takes no focus). A click flips <see cref="On"/>, redraws the switch, then calls
+    /// the row's action with the new value. Used for auto-HDR and (M10) the update check.
+    /// </summary>
+    sealed class SwitchRow
     {
-        var row = new Grid { ColumnSpacing = 24 };
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        row.Children.Add(new TextBlock
+        readonly Border _switch;
+        readonly Ellipse _knob;
+        bool _on;
+
+        public SwitchRow(string text, Action<bool> changed)
         {
-            Text = AutoHdrText,
-            FontFamily = new FontFamily(IntermissionCard.TextFont),
-            FontSize = 16,
-            Foreground = IntermissionCard.White,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-        Grid.SetColumn(_switch, 1);
-        row.Children.Add(_switch);
-        // The padding is pulled back by a negative margin, so the text and the switch stay on the panel's edges.
-        var consent = new Border { Padding = new Thickness(10, 8, 10, 8), Margin = new Thickness(-10, 0, -10, 0), Child = row };
-        IntermissionCard.Clickable(consent, () =>
+            _knob = new Ellipse
+            {
+                Width = 12,
+                Height = 12,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 0, 0),
+                TranslationTransition = new Vector3Transition { Duration = HoverStyle.Ease },
+            };
+            _switch = new Border
+            {
+                Width = 40,
+                Height = 22,
+                CornerRadius = new CornerRadius(11),
+                BorderThickness = new Thickness(1),
+                BackgroundTransition = new BrushTransition { Duration = HoverStyle.Ease },
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new Grid { Children = { _knob } },
+            };
+            var row = new Grid { ColumnSpacing = 24 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.Children.Add(new TextBlock
+            {
+                Text = text,
+                FontFamily = new FontFamily(IntermissionCard.TextFont),
+                FontSize = 16,
+                Foreground = IntermissionCard.White,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            Grid.SetColumn(_switch, 1);
+            row.Children.Add(_switch);
+            // The padding is pulled back by a negative margin, so the text and the switch stay on the panel's edges.
+            Row = new Border { Padding = new Thickness(10, 8, 10, 8), Margin = new Thickness(-10, 0, -10, 0), Child = row };
+            IntermissionCard.Clickable(Row, () =>
+            {
+                On = !_on;
+                changed(_on);
+            });
+            On = false;
+        }
+
+        /// <summary>The row (the control).</summary>
+        public Border Row { get; }
+
+        /// <summary>The switch's state; setting it redraws the switch.</summary>
+        public bool On
         {
-            SetAutoHdr(!_autoHdr);
-            AutoHdrChanged?.Invoke(_autoHdr);
-        });
-        return consent;
+            get => _on;
+            set
+            {
+                _on = value;
+                // On: a soft white fill with a black knob at the right; off: an outline with a dimmed knob at the left. White
+                // no brighter than the cards' text (88% at rest, through the row's hover style).
+                _switch.Background = new SolidColorBrush(value ? Colors.White : Color.FromArgb(0x00, 255, 255, 255));
+                _switch.BorderBrush = value ? new SolidColorBrush(Colors.White) : IntermissionCard.Outline;
+                _knob.Fill = new SolidColorBrush(value ? Colors.Black : Color.FromArgb(0xB0, 255, 255, 255));
+                _knob.Translation = new Vector3(value ? 18 : 0, 0, 0);
+            }
+        }
     }
 
     /// <summary>The card buttons' outlined box with a trailing glyph (an action that leaves Marquee: it opens Settings).</summary>
