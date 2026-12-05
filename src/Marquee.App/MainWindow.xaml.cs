@@ -598,8 +598,11 @@ public sealed partial class MainWindow : Window
 
     // ---- The ready screen and the first-run card (design M5 "Launched with no source", "First-run card") ----
 
-    /// <summary>Marquee's own page in Settings → Default apps (its RegisteredApplications name).</summary>
-    const string DefaultAppsUri = "ms-settings:defaultapps?registeredAppUser=Marquee";
+    /// <summary>
+    /// Marquee's own page in Settings → Default apps: its RegisteredApplications name, or a Store copy's AUMID (the plain page
+    /// when that is unknown).
+    /// </summary>
+    string DefaultAppsUri => DefaultAppsLink.For(_services.Packaged, _services.Aumid);
 
     /// <summary>A launch without a source: the ready screen. Closing the window exits, as always.</summary>
     void ShowReady()
@@ -720,7 +723,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            return _services.Registration.IsM3uDefault();
+            return _services.Registration.IsM3uDefault(_services.Aumid);
         }
         catch (Exception ex)
         {
@@ -1602,10 +1605,12 @@ public sealed partial class MainWindow : Window
         try
         {
             var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            if (_stats.IsShown && _statsModel.Rows.Count > 0) return _statsModel.DebugText(_services.Version, profile);
+            // "X.Y.Z Store" for a Store copy (M11); the services keep the bare version, which the first-run dismissal compares.
+            var version = BuildLabel.Version(_services.Version, _services.Packaged);
+            if (_stats.IsShown && _statsModel.Rows.Count > 0) return _statsModel.DebugText(version, profile);
             var once = new StatsModel(TimeProvider.System);
             once.Tick(StatsNow());
-            return once.DebugText(_services.Version, profile);
+            return once.DebugText(version, profile);
         }
         catch (Exception ex)
         {
