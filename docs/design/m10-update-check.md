@@ -603,9 +603,10 @@ function WaitForSingleObject(Handle: THandle; Milliseconds: Cardinal): Cardinal;
 function CloseHandle(Handle: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
 
+{ Update mode is Marquee's own switch; the app only passes it together with /VERYSILENT. }
 function IsMarqueeUpdate: Boolean;
 begin
-  Result := WizardSilent and (ExpandConstant('{param:MARQUEEUPDATE|0}') = '1');
+  Result := ExpandConstant('{param:MARQUEEUPDATE|0}') = '1';
 end;
 
 { Update mode: wait for the Marquee that started this Setup to exit (bounded), then let Restart Manager handle the rest. }
@@ -630,8 +631,7 @@ end;
   "Launch Marquee" checkbox stands.
 - `SetupMutex` applies to every install, not just updates. A second installer started while one runs says Setup is already
   running, which is harmless. `MarqueeSetup` is not used anywhere else (recon).
-- That `WizardSilent` answers in `InitializeSetup` is a build task's first check *(inferred)*. If it doesn't, the update mode test
-  there reads only the parameter.
+- The update mode test reads only the parameter, not `WizardSilent` as well (Build decisions, 17).
 - **Old installers don't matter.** The installer that runs is always the new release's. An M10 copy never sees an older one.
 - A **manual, winget or Store-EXE install** never passes the switches, so it behaves exactly as today (`--register`, no launch,
   no wait).
@@ -666,7 +666,7 @@ stateDiagram-v2
 | After "verified", while the window closes, before the commit | The update is **cancelled**: the source is relaunched as today, the verified installer stays in `updates\`, and it is offered as "Marquee 0.10.1 is downloaded · Install…" at the next calm moment |
 | After the commit, while this process is still alive (it holds the key until it exits) | It is written to `update-handoff.json` |
 | After this process has exited, while Setup runs (no process holds the key) | `Program.Main` checks for an install in progress **before** taking the instance key: the `MarqueeSetup` mutex exists, or a process from the pending record (`marqueePid` or `setupPid`, matched by start time) is still running. If so, and the launch isn't `--after-update`, it writes its source to `update-handoff.json` and exits without a window and without taking the key |
-| After the reopened Marquee has taken the key | It redirects there as usual and replaces what's showing |
+| After the reopened Marquee has taken the key | It redirects there once Setup has exited, and replaces what's showing; until then it is handed off and played when Setup exits (Build decisions, 18) |
 
 - **The reopened Marquee** (`--after-update`) takes the key, then reads `update-handoff.json` and plays the newest source in it (the
   newest wins, as `KeepLocked` does). It reads the file once more after Setup has exited, so a source written in between is never
@@ -679,8 +679,9 @@ stateDiagram-v2
 - **The handoff file holds stream URLs or file paths** for a few seconds. It is local, under the app data root, and deleted once
   read. It is never logged except through `LogMasker`.
 - **The gap that remains** (open item, owner check 12): Windows may be unable to start a Marquee exe while Setup is copying it.
-  Such a launch never runs any Marquee code, so its source can't be handed over. The user presses Play again. The window is the
-  few seconds of the file copy.
+  Such a launch never runs any Marquee code, so its source can't be handed over. A launch that does start may load a mix of
+  replaced and not-yet-replaced files (the apphost, the runtime, `Marquee.dll`, `Marquee.Core.dll`) and fail before `Main` reaches
+  the gate. Either way the user presses Play again. The window is the few seconds of the file copy.
 
 ### Registration and the Stremio hand-off
 
@@ -837,17 +838,19 @@ update: kind=installed (HKCU uninstall entry matches this folder)
 update: off (packaged) | off (debug build) | off (turned off in settings) | off (settings unreadable)
 update: not disclosed yet, no check this session
 update: disclosure shown (first-run card | ready screen | paused card | finished card)
+update: disclosure not shown (the check is off)
 update: not due, last check 5 h ago
 update: checking GET https://api.github.com/repos/athrvk/marquee-hdr-player/releases/latest
 update: latest v0.10.1, running 0.10.0 → offered
 update: latest v0.10.0, running 0.10.0 → up to date
 update: latest v0.10.1 skipped by the user
 update: check failed: HTTP 403 (rate limited) | TaskCanceledException (timeout) | HttpRequestException: <message>
-update: release v0.10.1 rejected: no SHA256SUMS asset
+update: release v0.10.1 rejected: draft | pre-release | html_url is not this repository's release page | …
+update: latest v0.10.1, running 0.10.0 → nothing installable
 update: offer shown on ready screen | finished card | menu
 update: user chose update | install | skip 0.10.1 | not now | release page
 update: downloading Marquee-0.10.1-setup.exe (124.2 MB)
-update: download cancelled (user | new item | window closed)
+update: download cancelled (user | not now | skip | playback resumed | new item | window closed | unknown)
 update: download failed: stalled 30 s at 46 %
 update: verified sha256 3f9a…c21e (SHA256SUMS, digest)
 update: checksum mismatch, file deleted
@@ -863,6 +866,9 @@ update: swept 2 file(s), 1 left in use
 
 `--log` adds nothing beyond these. There is one check a day, so there is nothing to repeat. A launch that hands off its source
 during an install writes a file only with `--log`, as a launch that redirects does.
+
+A release with no `SHA256SUMS` asset passes the feed; the installed copy then logs `nothing installable`. This list is the shape
+of the log, not all of it: the full set of `update:` lines is the run-marquee skill's table (Build decisions, 21).
 
 ## The dev seam (Debug only)
 
@@ -1005,6 +1011,9 @@ Release builds, on the owner's PC. The real path can only be checked across two 
 
     Note any Play that is lost. That is the remaining gap.
 
+`docs/acceptance/m10.md` keeps these numbers and adds 13 (a launch during a manual or winget install) and 14 (`--after-update`
+and the "Updated to" notice). The owner gate is checks 3 to 7 and 11 to 14.
+
 ## Rulings for the owner to review
 
 Orchestrator rulings on the builder check (2026-12-04). **Orchestrator, owner may override.**
@@ -1088,14 +1097,17 @@ rulings (R-A to R-H, U13), accepted in the pre-flight; the second group are deci
 
 **Decisions during the build**
 
-1. **Atomic writes.** `update.json` and the hand-off file are replaced with `File.Replace` and a `.bak` that is then deleted,
-   through a shared `AtomicFile`. Why: `File.Move(overwrite)` was refused with access denied against a reader opened with
-   `FileShare.Delete`, and the hand-off gate reads the file from another process during the commit. `AtomicFile` retries a bounded
-   number of times when the target appears or vanishes mid-replace.
-2. **Hand-off temp files.** The sweep matches the file's own name (`<name>.*.tmp`), so the Debug file's temps stay apart. A temp
-   file counts as in flight only when its pid is alive and that process started at or before the file's last write; otherwise it
-   is swept. Why: a stream URL must never survive under a reused pid. `Take` moves the file aside to `<name>.<pid>.take.tmp`, so
-   two takers never read the same file.
+1. **Atomic writes.** `update.json` and the hand-off file are replaced with `File.Replace` and a per-process backup
+   (`<name>.<pid>.bak`) that is then deleted, through a shared `AtomicFile`. Why: `File.Move(overwrite)` was refused with access
+   denied against a reader opened with `FileShare.Delete`, and the hand-off gate reads the file from another process during the
+   commit. The backup is per process because two launches writing the hand-off file at once would otherwise delete or replace each
+   other's backup, and a failed write counts as "no install in progress" (decision 8). `AtomicFile` retries a bounded number of
+   times when the target appears or vanishes mid-replace.
+2. **Hand-off temp and backup files.** The sweep matches the file's own name (`<name>.*.tmp`, `<name>.*.bak`), so the Debug file's
+   stay apart. Another process's temp or backup counts as in flight only when its pid is alive and that process started at or
+   before the file's last write; otherwise it is swept (a `.bak` of `update.json` too, after each change). Why: a stream URL must
+   never survive under a reused pid. `Take` moves the file aside to `<name>.<pid>.take.tmp`, so two takers never read the same
+   file.
 3. **Download size.** A body longer than the size the API reports is cut off and treated as a checksum mismatch; nothing past that
    size is written. Why: the size is part of the verified contract, and a longer body is a wrong file.
 4. **Redirects are never logged by target.** Only the hop count is written. Why: redirect URLs carry signed query strings, and a
@@ -1128,6 +1140,31 @@ rulings (R-A to R-H, U13), accepted in the pre-flight; the second group are deci
     decision.
 14. **Dev checks.** The scripted checks (the run-marquee skill, "The fake update feed") force `installed` or `portable` with
     `-UpdateKind`. Why: without it a Debug run classifies by reading HKCU, and a machine with no matching entry is portable.
+15. **A redirect that fails runs the install gate again.** If an install is now in progress, the source is handed off and the
+    launch exits 0; and `Main` takes the single-instance lock once before it returns after an update
+    (`SingleInstance.FinishUpdate`). Why: a launch can read `update.json` just before the pending record is written, then redirect
+    to a Marquee that commits and exits before the activation lands; and a hand-off write on an activation thread must finish
+    before the process exits. Both windows are milliseconds wide, but each would lose a film (O1).
+16. **The cached release is checked again on load.** `latestRelease` is kept only when `htmlUrl` is this release's page and every
+    asset URL is its download URL, as the feed requires; otherwise it reads as absent. Why: "What's new" and "Open the release
+    page" launch `htmlUrl`, so a hand-edited or corrupted `update.json` must not choose what opens.
+17. **`IsMarqueeUpdate` reads only `/MARQUEEUPDATE=1`, not `WizardSilent and …`.** Why: the app passes the switch only together
+    with `/VERYSILENT`, and whether `WizardSilent` answers inside `InitializeSetup` was never confirmed; a test that might always
+    read false would quietly turn update mode off (no wait for Marquee, `--register` run, no `--after-update`).
+18. **A Play while Setup is finishing is handed off, not redirected.** The table above said a launch after the reopened Marquee
+    has taken the key redirects there. The reopened copy starts from `[Run] nowait` while Setup still holds its mutex, and the
+    launch gate hands off whenever the mutex exists. So until Setup exits, such a launch writes the hand-off file and exits, and the
+    reopened copy plays it at its second read, after Setup's exit. Why: the gate stays one rule (any sign of a running install
+    hands off), nothing is lost, and the extra wait is Setup's last seconds.
+19. **The one-time disclosure never shows while the check is off.** At a calm moment the switch is read once; if it is off, the
+    notice is skipped for the session and its flag stays unset, so it shows once the check is on. Why: it says Marquee checks
+    GitHub, which isn't true then. Turning the check on is done on the setup card, which is a disclosure in itself.
+20. **A cancelled update whose instance key can't be released** writes the kept source (and any later one) to the hand-off file
+    instead of dropping it; the next launch with no source of its own plays it. Why: O1. The same drop in the ordinary close path
+    (M6, `FinishClosing`) is unchanged: it has no hand-off file to write to.
+21. **The log section above is the shape, not the full list.** The run-marquee skill's table lists every `update:` line. Why: the
+    build added lines (the card, the hand-off, the store and the switch) that the design never named, and one list is easier to
+    keep right than two.
 
 ## Open questions for the owner
 
@@ -1144,12 +1181,14 @@ are.
 **Adds:**
 - Signing, then an Authenticode check: once releases are signed, the updater requires the installer's signer to match the running
   exe's.
-- A Stremio launch whose exe Windows can't start while Setup copies it is lost; the user presses Play again (owner check 12).
+- A Stremio launch whose exe Windows can't start while Setup copies it, or that starts on a mix of old and new files and fails
+  before `Main` reaches the gate, is lost; the user presses Play again (owner check 12).
 - The repository name `athrvk/marquee-hdr-player` is hard-coded in the feed's validation. A rename or transfer would quietly stop
   every update until a release with the new name is installed by hand.
 - Deltas and background installs (Velopack) if the full-installer update ever proves too heavy.
 - The zip copy can't update itself. Turning a zip copy into an installed one is not offered.
-- The first M10 release can't be checked end to end until the next one is published (owner checks 3 to 7, 12).
+- The first M10 release can't be checked end to end until the next one is published (owner checks 3 to 7 and 11 to 14 in
+  `docs/acceptance/m10.md`; the end-to-end check is 3).
 - The relaunch's foreground behaviour (owner check 5).
 - A Debug build's M9 audio offset now lives in `settings-dev.json`, apart from the installed copy's (a side effect of O2).
 

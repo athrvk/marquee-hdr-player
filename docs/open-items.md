@@ -336,16 +336,23 @@ architecture section 15). winget submission and the Store are unchanged. Left ov
   launch without a source.
 - **The abandon race.** If an update is abandoned while another launch has already read the pending record, that launch's source
   waits in the hand-off file until the next launch without a source. This is inherent to the file-based gate.
-- **Real-world checks.** `WindowsInstallProbe.WaitForExitAsync` waiting on a real Setup that Marquee didn't start is verified only in
-  owner check 11 (the real update).
+- **Real-world checks.** `WindowsInstallProbe.WaitForExitAsync` waiting on a real Setup that the reopened copy didn't start is
+  verified only in owner checks 3 and 14 (the real update: the old Marquee starts Setup, and the reopened copy waits on it).
+- **When the installer's pid can't be recorded** (the second `update.json` write fails right after the first succeeded), the
+  reopened copy doesn't wait for Setup: no "Updated to" notice that session, a Play handed off during Setup's tail waits for the
+  next launch without a source, and a launch between Marquee's exit and Setup creating its mutex can play from the install
+  folder. The fix would be to wait on the `MarqueeSetup` mutex itself when `setupPid` is missing.
 - **Signing, then an Authenticode check.** Once releases are signed, the updater should require the installer's signer to match the
   running exe's.
 - **A Stremio launch whose exe Windows can't start while Setup copies it is lost;** the user presses Play again (owner check 12).
+  So is one that does start, on a mix of replaced and not-yet-replaced files of the self-contained app (the apphost, the runtime,
+  `Marquee.dll`, `Marquee.Core.dll`), and fails before `Main` reaches the hand-off gate. The outcome is the same: Play again.
 - **The repository name `athrvk/marquee-hdr-player` is hard-coded** in the feed's validation. A rename or transfer would quietly stop
   every update until a release with the new name is installed by hand.
 - **Deltas and background installs** (Velopack), if the full-installer update ever proves too heavy.
 - **The zip copy can't update itself.** Turning a zip copy into an installed one is not offered.
-- **The first M10 release can't be checked end to end** until the next one is published (owner checks 3 to 7 and 12).
+- **The first M10 release can't be checked end to end** until the next one is published (owner checks 3 to 7 and 11 to 14; the
+  end-to-end check is 3).
 - **The relaunch's foreground behaviour** after an update (owner check 5).
 - **A Debug build's M9 audio offset now lives in `settings-dev.json`,** apart from the installed copy's (a side effect of keeping
   every Debug file separate).

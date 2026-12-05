@@ -1255,6 +1255,7 @@ Only the installed and portable kinds ever send a request. A Debug build never c
 `InstallLocation` against the exe's folder). The check runs at most once a day, and only after the user has been told: the
 disclosure (first-run card, or a notice at a calm moment) comes first, and checking starts at the next launch. The setup card's
 "Check GitHub for a new version" switch (`updateCheck` in `settings.json`) turns it off. An unreadable `settings.json` reads as off.
+While the check is off, the calm-moment notice isn't shown and its flag stays unset.
 
 ### The installed flow
 
@@ -1316,7 +1317,7 @@ stateDiagram-v2
 | After "verified", before the commit | The update is cancelled, the source relaunches, the installer stays and is offered again |
 | After the commit, while this process still holds the key | It is written to `update-handoff.json` |
 | After this process exited, while Setup runs | `Program.Main` sees the install in progress (the `MarqueeSetup` mutex, or a live process from the pending record, matched by start time) before taking the key, writes the source to the hand-off file and exits |
-| After the reopened Marquee took the key | It redirects there as usual |
+| After the reopened Marquee took the key | It redirects there once Setup has exited; until then it is handed off and played when Setup exits |
 
 One gap is accepted: a Play during a manual or winget install (the Setup mutex held, no pending record) is handed off and plays
 only at the next launch without a source (`docs/open-items.md`, "M10 follow-ups").

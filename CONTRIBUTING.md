@@ -48,7 +48,7 @@ Releases are cut from a tag. The `Release` workflow builds the zip, the per-user
    - Never re-upload or rename an asset after publishing: the checksum and the download URLs are a contract the update check relies on.
    - To stop a bad release, unpublish it (back to a draft or delete it). `/releases/latest` falls back to the previous release.
    - The `Release` workflow's install check (a silent install and uninstall on the runner, checking the uninstall entry and the files) now
-     runs on every PR as well as on a tag, so a broken installer is caught before a release. Update mode is not run there; it is owner check 11.
+     runs on every PR as well as on a tag, so a broken installer is caught before a release. Update mode is not run there; it is owner check 3.
 6. After the first release, submit to winget with `wingetcreate new` (owner).
 
 ## Where the docs live
