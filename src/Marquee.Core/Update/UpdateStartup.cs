@@ -1,5 +1,8 @@
 namespace Marquee.Core.Update;
 
+/// <summary>What the launch brought: a source of its own, none, or arguments that failed to parse (the error card shows).</summary>
+public enum StartupLaunch { WithSource, NoSource, ArgumentError }
+
 /// <summary>
 /// The startup work of a process that plays (design "Afterwards: the verdict", "A Stremio Play during an update"), run once on a
 /// worker before any check: the reopened copy's hand-off reads, the verdict on the last install, the sweep of the updates folder,
@@ -15,14 +18,16 @@ public static class UpdateStartup
     /// hand-off file and the updates folder belong to the install: nothing is taken, deleted or swept.</item>
     /// <item>The sweep, on the state read again after the verdict (so a failure just counted keeps its installer log). Skipped
     /// when the state can't be read: the defaults would delete a ready installer. A sweep that throws is logged.</item>
-    /// <item>Any other launch: with no source of its own it plays the newest handed-off source (an update that never reopened
-    /// Marquee, or one abandoned with the key held); with one, the file is deleted. Either way the file goes.</item>
+    /// <item>Any other launch (<paramref name="launch"/>): with no source of its own it plays the newest handed-off source (an
+    /// update that never reopened Marquee, or one abandoned with the key held), which deletes the file; with one, the file is
+    /// deleted. A launch whose arguments failed neither takes nor deletes it: its error card shows, and the film handed over
+    /// during the install waits for the next launch with no source (O1: a film is never lost to an update).</item>
     /// </list>
     /// Returns the verdict (null with none). <paramref name="delete"/> is a seam for tests (the sweep's file delete).
     /// </summary>
     public static async Task<VerdictResult?> RunAsync(
         UpdateStore store, IInstallProbe probe, HandoffFile handoff, ReleaseVersion running, string updatesDir, bool afterUpdate,
-        bool hasSource, Action<string> play, Action<string>? log, CancellationToken ct, Action<string>? delete = null)
+        StartupLaunch launch, Action<string> play, Action<string>? log, CancellationToken ct, Action<string>? delete = null)
     {
         if (afterUpdate)
         {
@@ -52,8 +57,16 @@ public static class UpdateStartup
 
         if (!afterUpdate)
         {
-            if (hasSource) handoff.Delete();
-            else if (handoff.Take() is { } source) play(source);
+            switch (launch)
+            {
+                case StartupLaunch.WithSource:
+                    handoff.Delete();
+                    break;
+                case StartupLaunch.NoSource:
+                    if (handoff.Take() is { } source) play(source);
+                    break;
+                // ArgumentError: the error card shows; the file stays for the next launch with no source of its own (O1).
+            }
         }
         return verdict;
     }

@@ -39,9 +39,9 @@ public sealed class UpdateStartupTests : IDisposable
 
     private void Put(string name) => File.WriteAllText(InUpdates(name), "x");
 
-    private Task<VerdictResult?> Run(string running, bool afterUpdate = false, bool hasSource = false, UpdateStore? store = null,
+    private Task<VerdictResult?> Run(string running, bool afterUpdate = false, StartupLaunch launch = StartupLaunch.NoSource, UpdateStore? store = null,
         Action<string>? delete = null, CancellationToken ct = default)
-        => UpdateStartup.RunAsync(store ?? _store, _probe, _handoff, V(running), Updates, afterUpdate, hasSource, _played.Add, _log.Add,
+        => UpdateStartup.RunAsync(store ?? _store, _probe, _handoff, V(running), Updates, afterUpdate, launch, _played.Add, _log.Add,
             ct, delete);
 
     [Fact]
@@ -70,7 +70,7 @@ public sealed class UpdateStartupTests : IDisposable
         Assert.True(_handoff.Write("https://example.invalid/film"));
         _probe.Mutex = true;
 
-        await Guard.ResultAsync(Run("0.10.0", hasSource: true), "startup");
+        await Guard.ResultAsync(Run("0.10.0", launch: StartupLaunch.WithSource), "startup");
 
         Assert.True(File.Exists(HandoffPath));
     }
@@ -183,9 +183,28 @@ public sealed class UpdateStartupTests : IDisposable
     {
         Assert.True(_handoff.Write("https://example.invalid/film"));
 
-        await Guard.ResultAsync(Run("0.10.0", hasSource: true), "startup");
+        await Guard.ResultAsync(Run("0.10.0", launch: StartupLaunch.WithSource), "startup");
 
         Assert.Empty(_played);
+        Assert.False(File.Exists(HandoffPath));
+    }
+
+    [Fact]
+    public async Task A_launch_whose_arguments_failed_keeps_the_hand_off_for_the_next_sourceless_launch()
+    {
+        Assert.True(_handoff.Write("https://example.invalid/film"));
+        var before = File.ReadAllBytes(HandoffPath);
+
+        await Guard.ResultAsync(Run("0.10.0", launch: StartupLaunch.ArgumentError), "error launch");
+
+        // Neither taken nor deleted: the film pressed Play on during the install is never lost (O1).
+        Assert.Empty(_played);
+        Assert.True(File.Exists(HandoffPath));
+        Assert.Equal(before, File.ReadAllBytes(HandoffPath));
+
+        await Guard.ResultAsync(Run("0.10.0"), "sourceless launch");
+
+        Assert.Equal(["https://example.invalid/film"], _played);
         Assert.False(File.Exists(HandoffPath));
     }
 

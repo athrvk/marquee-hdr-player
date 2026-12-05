@@ -65,20 +65,23 @@ public sealed partial class MainWindow
     /// The constructor's step, before the ready screen's check can start: the reopened copy's hand-off reads (<c>--after-update</c>),
     /// the verdict on the last install, the sweep, and the hand-off file for a launch with no source of its own, all on a worker
     /// (<see cref="UpdateStartup.RunAsync"/>). Every check waits for it. An install verdict queues "Updated to Marquee X" for the
-    /// next calm moment. A launch whose arguments failed counts as one with a source: the error card stays, and the file goes.
+    /// next calm moment. A launch whose arguments failed leaves the file alone: its error card shows, and the next launch with no
+    /// source of its own plays the handed-off film.
     /// </summary>
     void StartUpdateStartup(LaunchArgs? launch, string? error)
     {
         if (Updates is not { } update) return;
         bool afterUpdate = launch is { AfterUpdate: true };
-        bool hasSource = launch?.Source is not null || error is not null;
+        var kind = error is not null ? StartupLaunch.ArgumentError
+            : launch?.Source is not null ? StartupLaunch.WithSource
+            : StartupLaunch.NoSource;
         var token = _updateCts.Token;
         _updateStartup = Task.Run(async () =>
         {
             try
             {
                 var verdict = await UpdateStartup.RunAsync(update.Store, update.Probe, update.Handoff, update.Current, update.UpdatesDir,
-                    afterUpdate, hasSource, PlayHandedOver, AppLog.Info, token).ConfigureAwait(false);
+                    afterUpdate, kind, PlayHandedOver, AppLog.Info, token).ConfigureAwait(false);
                 if (verdict is { Kind: VerdictKind.Installed } v && ReleaseVersion.TryParse(v.Version, out var installed))
                     _ui.TryEnqueue(() => QueueUpdatedNotice(installed));
             }
