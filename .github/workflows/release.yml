@@ -270,8 +270,17 @@ jobs:
             -ExpectName $env:EXPECT_NAME -ExpectPublisher $env:EXPECT_PUBLISHER
           if ($LASTEXITCODE -ne 0) { throw "The package check failed (exit $LASTEXITCODE)" }
 
+      # Uploaded before WACK, so a slow or hung WACK step never blocks the Store package.
+      - name: Upload the Store package
+        uses: actions/upload-artifact@v7
+        with:
+          name: Marquee-${{ env.VERSION }}-store-x64${{ env.MSIX_SUFFIX }}
+          path: ${{ runner.temp }}/msix/*.msixupload
+          retention-days: 30
+          if-no-files-found: error
+
       # Best effort (S17): a self-signed copy is installed, tested and removed. The uploaded package itself is never signed.
-      # The step timeout keeps a hung appcert from eating the job's timeout before the upload below.
+      # The step timeout keeps a hung appcert from eating the job's timeout before the WACK report upload.
       - name: WACK (best effort)
         continue-on-error: true
         timeout-minutes: 30
@@ -282,14 +291,6 @@ jobs:
           $global:LASTEXITCODE = 0
           ./installer/msix/Invoke-Wack.ps1 -Upload $upload[0].FullName -Publisher $env:EXPECT_PUBLISHER -Out (Join-Path $env:RUNNER_TEMP 'wack')
           if ($LASTEXITCODE -ne 0) { throw "WACK reported a problem (exit $LASTEXITCODE)" }
-
-      - name: Upload the Store package
-        uses: actions/upload-artifact@v7
-        with:
-          name: Marquee-${{ env.VERSION }}-store-x64${{ env.MSIX_SUFFIX }}
-          path: ${{ runner.temp }}/msix/*.msixupload
-          retention-days: 30
-          if-no-files-found: error
 
       - name: Upload the WACK report
         if: always()

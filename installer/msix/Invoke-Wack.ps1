@@ -15,7 +15,9 @@
     7. finally removes any package it installed, the certificate from both stores, and the work folder.
 
     It parses the report's OVERALL_RESULT and writes a summary to GITHUB_STEP_SUMMARY: every failed test, the two known optional
-    failures marked as known, and any other failure called out. The known ones are matched by name.
+    failures marked as known, and any other failure called out. The known ones are matched by name and must be marked optional.
+    The script never prints an identity value: errors print their type name only, and signtool and appcert write their output to files
+    in the work folder (removed at the end), so only exit codes and the pass or fail result reach the log.
     Exit 0: the report passed with no failure but the known ones, or the kit is not on the runner. Exit 1: anything else.
 
     Outside GitHub Actions it refuses to run (exit 2), because it installs a package and trusts a certificate.
@@ -99,11 +101,13 @@ $work = Join-Path $tempRoot ('marquee-wack-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 
 $exitCode = 1
+$stage = 'start'
 $thumbprint = $null
 $packageName = $null
 $before = @()
 try {
     # 2. Copy the .msix out of the upload (one top-level entry).
+    $stage = 'copy'
     $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Upload).ProviderPath)
     try {
         $entries = @($zip.Entries | Where-Object { $_.FullName -like '*.msix' -and $_.FullName -notmatch '[\\/]' })
@@ -124,6 +128,7 @@ try {
     $before = @(Get-AppxPackage -Name $packageName | ForEach-Object { $_.PackageFullName })
 
     # 3. A throwaway code-signing certificate, subject = Publisher, and a password made here.
+    $stage = 'certificate'
     $cert = New-SelfSignedCertificate -Type Custom -Subject $Publisher -KeyUsage DigitalSignature `
         -FriendlyName 'Marquee WACK throwaway' -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1) `
         -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
@@ -138,19 +143,24 @@ try {
     Export-Certificate -Cert $cert -FilePath $cer | Out-Null
 
     # 4. Trust it.
+    $stage = 'trust'
     Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
 
-    # 5. Sign the copy only.
-    & $signtool sign /fd SHA256 /f $pfx /p $password $copy
+    # 5. Sign the copy only. The native tools' output goes to files in the work folder, never the step log: it can carry the
+    # package full name and both publisher strings (S6: no script echoes an identity value).
+    $stage = 'sign'
+    & $signtool sign /fd SHA256 /f $pfx /p $password $copy *> (Join-Path $work 'signtool.log')
     if ($LASTEXITCODE -ne 0) { throw "signtool failed (exit $LASTEXITCODE)" }
 
     # 6. WACK.
-    & $appcert reset
+    $stage = 'appcert'
+    & $appcert reset *> (Join-Path $work 'appcert-reset.log')
     if ($LASTEXITCODE -ne 0) { throw "appcert reset failed (exit $LASTEXITCODE)" }
-    & $appcert test -appxpackagepath $copy -reportoutputpath $report
+    & $appcert test -appxpackagepath $copy -reportoutputpath $report *> (Join-Path $work 'appcert.log')
     $appcertExit = $LASTEXITCODE
     if (-not (Test-Path -LiteralPath $report)) { throw "appcert wrote no report (exit $appcertExit)" }
 
+    $stage = 'report'
     # The report: OVERALL_RESULT on the root, one TEST element per test with its RESULT (child or attribute).
     $doc = [xml]::new()
     $doc.Load($report)
@@ -170,12 +180,18 @@ try {
             $node = $test.SelectSingleNode('OPTIONAL')
             if ($node) { $optional = $node.InnerText }
         }
-        $known = switch -Regex ($name) {
-            'blocked executables' { 'known: the "cmd"/"reg" string scan in third-party DLLs'; break }
-            'winmd|metadata|GUID' { 'known: WinUI winmd GUIDs shared with Windows.UI.Xaml'; break }
-            default { '' }
+        $isOptional = ("$optional".Trim() -eq 'TRUE')
+        # Known only when the report marks the test optional and its name matches. A report with no OPTIONAL data, or an
+        # unexpected shape, therefore never hides a failure. Narrow the names once a first report shows them.
+        $known = ''
+        if ($isOptional) {
+            $known = switch -Regex ($name) {
+                'blocked executables' { 'known: the "cmd"/"reg" string scan in third-party DLLs'; break }
+                'winmd|metadata|GUID' { 'known: WinUI winmd GUIDs shared with Windows.UI.Xaml'; break }
+                default { '' }
+            }
         }
-        $failed += [pscustomobject]@{ Name = $name; Optional = ("$optional".Trim() -eq 'TRUE'); Known = $known }
+        $failed += [pscustomobject]@{ Name = $name; Optional = $isOptional; Known = $known }
     }
     $other = @($failed | Where-Object { -not $_.Known })
 
@@ -197,8 +213,9 @@ try {
     else { Write-Output "::warning::WACK: $(if ($overall) { $overall } else { 'no result' }), $($other.Count) failure(s) not known" }
 }
 catch {
-    Write-Output "WACK: error: $($_.Exception.Message)"
-    Add-Summary @('### WACK', '', "WACK did not finish: $($_.Exception.Message)", '')
+    # The type name only: a message can carry the package full name or the publisher strings.
+    Write-Output "WACK: error at ${stage}: $($_.Exception.GetType().Name)"
+    Add-Summary @('### WACK', '', "WACK did not finish: error at $stage ($($_.Exception.GetType().Name)).", '')
     $exitCode = 1
 }
 finally {
@@ -207,7 +224,7 @@ finally {
         try {
             Get-AppxPackage -Name $packageName | Where-Object { $before -notcontains $_.PackageFullName } |
                 ForEach-Object { Remove-AppxPackage -Package $_.PackageFullName }
-        } catch { Write-Output "WACK: could not remove the test package: $($_.Exception.Message)" }
+        } catch { Write-Output "WACK: could not remove the test package: $($_.Exception.GetType().Name)" }
     }
     if ($thumbprint) {
         foreach ($store in 'Cert:\CurrentUser\My', 'Cert:\LocalMachine\TrustedPeople') {
@@ -215,7 +232,7 @@ finally {
                 Get-ChildItem -Path $store | Where-Object { $_.Thumbprint -eq $thumbprint } | ForEach-Object {
                     if ($_.HasPrivateKey) { Remove-Item -LiteralPath $_.PSPath -DeleteKey -Force } else { Remove-Item -LiteralPath $_.PSPath -Force }
                 }
-            } catch { Write-Output "WACK: could not remove the certificate from ${store}: $($_.Exception.Message)" }
+            } catch { Write-Output "WACK: could not remove the certificate from ${store}: $($_.Exception.GetType().Name)" }
         }
     }
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
