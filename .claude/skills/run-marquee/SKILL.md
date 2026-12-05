@@ -235,7 +235,7 @@ For one resync per burst: `audio-offset earlier nowait` three times, then `audio
 
 OLED care fades a static screen to black after 3 min without input, so a script shortens the wait with
 `dev-run.ps1 -OledIdle 5s` (and `-OledStep 10s` for the orbit). A scripted run starts with care on and never reads or writes
-`settings.json`; a check mode builds the model off. `wake click` stands in for the real click or key (no input is sent). A fade
+the settings file (`settings-dev.json` in a Debug build); a check mode builds the model off. `wake click` stands in for the real click or key (no input is sent). A fade
 or a wake also brings a `screen: … cursor=hidden|shown` line: the cursor hides while the screen is black. Check A, fade, wake and
 playback wake (the snap is taken while already paused, as a snap on a playing item pauses it and restarts the count):
 

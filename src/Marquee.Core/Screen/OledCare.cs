@@ -240,7 +240,16 @@ public sealed class OledCare : IDisposable
 
     private void OnElapsed(int epoch) => Update(logs =>
     {
-        if (epoch != _epoch || !Counting() || _clock.GetUtcNow() < _dueAt) return;
+        if (epoch != _epoch || !Counting()) return;
+        var remaining = _dueAt - _clock.GetUtcNow();
+        if (remaining > TimeSpan.Zero)
+        {
+            // Not due yet: an input moved the deadline after this callback was dispatched, the timer fired a little early
+            // against the wall clock, or the wall clock stepped back. The one-shot has fired, so re-arm it for what is left
+            // (never more than the configured length, so a backward step cannot park the fade for long).
+            _timer?.Change(remaining < _timerDue ? remaining : _timerDue, Timeout.InfiniteTimeSpan);
+            return;
+        }
         if (IsStatic(_scene))
         {
             _dim = OledDim.Black;

@@ -10,7 +10,7 @@ namespace Marquee.App;
 /// <param name="Titles">The title chain's local steps (one per process: it owns an <c>HttpClient</c>).</param>
 /// <param name="Cinemeta">The Cinemeta lookup, through the on-disk cache (one per process: it owns an <c>HttpClient</c>).</param>
 /// <param name="Resume">Where each file was left (<c>resume.json</c>); thread-safe, loaded on first use.</param>
-/// <param name="Settings">The global settings (<c>settings.json</c>: the audio sync offset and OLED care); thread-safe, read at launch (OLED care) and at the first open (the audio offset).</param>
+/// <param name="Settings">The global settings (<c>settings.json</c>, <c>settings-dev.json</c> in a Debug build: the audio sync offset and OLED care); thread-safe, read at launch (OLED care) and at the first open (the audio offset).</param>
 /// <param name="Packaged">Whether the process runs with package identity (a Store copy), read once by <c>Main</c> (M11).</param>
 /// <param name="Aumid">
 /// A packaged build's application user model id (<c>&lt;family&gt;!App</c>), or null when unpackaged or when the family name could

@@ -35,6 +35,14 @@ public class OledCareTests
         }
     }
 
+    /// <summary>A fake clock whose wall clock (<see cref="GetUtcNow"/>) can read behind its timers.</summary>
+    private sealed class SkewedClock : FakeTimeProvider
+    {
+        public TimeSpan Behind { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() - Behind;
+    }
+
     public static TheoryData<ScreenState, bool, bool, Scene> SceneCases()
     {
         ScreenState S(Card card, bool retrying = false, bool setup = false, bool buffering = false, string? opening = null, bool update = false) =>
@@ -414,6 +422,36 @@ public class OledCareTests
         care.SetScene(Scene.Paused);
         clock.Advance(TimeSpan.FromMinutes(1));
         care.Input(InputKind.Mouse);
+        clock.Advance(OledCare.IdleToDim - Tick);
+        Assert.Equal(OledDim.None, Dim(care));
+        clock.Advance(Tick);
+        Assert.Equal(OledDim.Black, Dim(care));
+    }
+
+    [Fact]
+    public void A_timer_that_fires_early_against_the_wall_clock_still_fades_the_screen()
+    {
+        var clock = new SkewedClock();
+        var care = new OledCare(clock);
+        care.SetScene(Scene.Paused);
+        clock.Behind = Tick; // the callback reads the wall clock one tick short of the deadline
+        clock.Advance(OledCare.IdleToDim);
+        Assert.Equal(OledDim.None, Dim(care));
+        clock.Behind = TimeSpan.Zero;
+        clock.Advance(Tick); // the re-armed timer fires for the tick that was left
+        Assert.Equal(OledDim.Black, Dim(care));
+    }
+
+    [Fact]
+    public void A_wall_clock_stepped_back_re_arms_for_at_most_the_configured_length()
+    {
+        var clock = new SkewedClock();
+        var care = new OledCare(clock);
+        care.SetScene(Scene.Paused);
+        clock.Behind = TimeSpan.FromHours(1);
+        clock.Advance(OledCare.IdleToDim);
+        Assert.Equal(OledDim.None, Dim(care));
+        clock.Behind = TimeSpan.Zero;
         clock.Advance(OledCare.IdleToDim - Tick);
         Assert.Equal(OledDim.None, Dim(care));
         clock.Advance(Tick);
