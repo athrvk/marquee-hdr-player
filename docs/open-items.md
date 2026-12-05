@@ -342,6 +342,9 @@ architecture section 15). winget submission and the Store are unchanged. Left ov
   reopened copy doesn't wait for Setup: no "Updated to" notice that session, a Play handed off during Setup's tail waits for the
   next launch without a source, and a launch between Marquee's exit and Setup creating its mutex can play from the install
   folder. The fix would be to wait on the `MarqueeSetup` mutex itself when `setupPid` is missing.
+- **An activation after `FinishUpdate`.** A source that reaches the committed Marquee after `FinishUpdate` has released the
+  single-instance lock, as the process exits, can still be lost. Whether the launcher's redirect then fails, so that it hands
+  off instead, depends on the Windows App SDK and is unverified. It has the shape of the pre-M10 close race.
 - **Signing, then an Authenticode check.** Once releases are signed, the updater should require the installer's signer to match the
   running exe's.
 - **A Stremio launch whose exe Windows can't start while Setup copies it is lost;** the user presses Play again (owner check 12).

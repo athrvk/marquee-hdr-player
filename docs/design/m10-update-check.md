@@ -1144,7 +1144,8 @@ rulings (R-A to R-H, U13), accepted in the pre-flight; the second group are deci
     launch exits 0; and `Main` takes the single-instance lock once before it returns after an update
     (`SingleInstance.FinishUpdate`). Why: a launch can read `update.json` just before the pending record is written, then redirect
     to a Marquee that commits and exits before the activation lands; and a hand-off write on an activation thread must finish
-    before the process exits. Both windows are milliseconds wide, but each would lose a film (O1).
+    before the process exits. Both windows are milliseconds wide, but each would lose a film (O1). This narrows the race, it
+    doesn't close it: an activation that arrives after `FinishUpdate` has released the lock can still be lost (see open items).
 16. **The cached release is checked again on load.** `latestRelease` is kept only when `htmlUrl` is this release's page and every
     asset URL is its download URL, as the feed requires; otherwise it reads as absent. Why: "What's new" and "Open the release
     page" launch `htmlUrl`, so a hand-edited or corrupted `update.json` must not choose what opens.
