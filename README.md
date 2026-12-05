@@ -85,7 +85,7 @@ GitHub builds (the installer and the zip) check for a newer release. Nothing els
 - **What isn't sent:** anything else, unless you choose to update. Then the installer and `SHA256SUMS` are downloaded from the same
   release, and Marquee checks the installer against them before it runs it.
 - **How to turn it off:** the "Check GitHub for a new version once a day" switch on the setup card (the ready screen's Setup link), or
-  `"updateCheck": false` in `%LOCALAPPDATA%\Marquee\settings.json` (the GitHub copies' file; the Store copy has no switch and no file).
+  `"updateCheck": false` in `%LOCALAPPDATA%\Marquee\settings.json` (the GitHub copies' file; the Store copy has no update switch).
 - **Zip and Store copies:** the zip copy only tells you a new version exists and points to the release page; it never downloads or
   installs anything. The Store copy never checks and never downloads, because the Store updates it.
 
@@ -157,7 +157,7 @@ source to the running one, which replaces what's playing. `--register` and `--un
 registry entries and exit (the installer runs them).
 
 **The Store copy** answers to `Marquee.exe` through an app execution alias, so the commands above work from a terminal and from
-Run. `--register` and `--unregister` do nothing there: Windows registers the Store copy's file types itself.
+Run. `--register` does nothing there, and `--unregister` only puts back a display Marquee left in HDR. Windows registers the Store copy's file types itself.
 
 Other flags are for development checks: `--overlay-check`, `--seek-test` and `--volume-check`.
 

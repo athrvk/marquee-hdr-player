@@ -33,7 +33,8 @@
     The expected Identity/@Publisher. Never printed.
 
 .PARAMETER SourceManifest
-    The committed manifest. Default: the repo's src/Marquee.App/Packaging/Package.appxmanifest, found from the script's folder. The\r\n    package's file type lists must equal its lists. Pass an empty string to skip the comparison.
+    The committed manifest. Default: the repo's src/Marquee.App/Packaging/Package.appxmanifest, found from the script's folder. The
+    package's file type lists must equal its lists. Pass an empty string to skip the comparison.
 #>
 [CmdletBinding()]
 param(

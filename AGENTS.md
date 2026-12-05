@@ -124,7 +124,7 @@ dotnet test tests/Marquee.Core.Tests -c Debug
 - **The Store package:** agents may build an MSIX and inspect it (`Test-Package.ps1`, unzip, read the manifest). They never install or
   register a package, never trust or import a certificate, never enable Developer Mode or sideloading, never run anything in `_Test\`,
   and never run `Invoke-Wack.ps1` outside CI (it installs a package and trusts a certificate, and it refuses to run elsewhere). The
-  real identity values never go in the repo, a log, a doc or a report. Installing and submitting the package are owner steps.
+  real identity values never go in the repo, a session log, a doc or a report (the CI run's step headers show them by design, S6; don't move them to secrets). Installing and submitting the package are owner steps.
 - **Display safety:** never toggle the owner's Windows HDR setting from automated tests. Use SDR clips for unattended app launches. The
   auto-HDR session restores what it changes.
 - **Human-only checks:** some things can't be automated. Ask the owner:

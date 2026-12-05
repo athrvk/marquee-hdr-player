@@ -640,7 +640,7 @@ The version comes from the tag. The installer is per user (no administrator), ru
 Dolby codecs and no audio device, so tests that play media through Media Foundation carry `Category=Playback` and run locally
 before a tag instead (see "Releasing" in [CONTRIBUTING.md](../CONTRIBUTING.md)).
 
-The same tag also starts the `msix` job, which builds the Store upload as a workflow artifact and never touches the Release. See
+A `v*` tag (or a manual run) also starts the `msix` job, which builds the Store upload as a workflow artifact and never touches the Release. See
 "Packaged (Store)" below.
 
 ### Packaged (Store)
@@ -700,7 +700,7 @@ The "no source in args" step is `FirstLaunch.HasSource(args)`, and the fallback 
 turns a File activation into `-- <path>` through `ActivationArgs.FromFile`, the same conversion `SingleInstance.Read` uses for a warm
 launch. A Launch activation with no arguments (the Start menu) still opens the ready screen.
 
-**What differs when packaged.** Each row is a pure Core function, so each is unit-tested. The App only passes the flag.
+**What differs when packaged.** Each decision is a Core function where it can be (unit-tested), and the App only passes the flag. The rows that name an App symbol say so.
 
 | Area | GitHub build | Store build | Core function |
 |---|---|---|---|
