@@ -313,6 +313,14 @@ public class ContextMenuModelTests
     }
 
     [Fact]
+    public void OLED_care_follows_full_screen_and_the_update_item_stays_last_with_both()
+    {
+        var menu = ContextMenuModel.Build(true, true, TwoTrackRows(), false, false, oledCare: true, updateVersion: "0.10.1");
+        Assert.Equal(["Pause", "", "Audio", "Subtitles", "", "Open file…", "Full screen", "OLED care", "", "Copy debug info",
+            "Stats for nerds", "", "Update to Marquee 0.10.1…"], menu.Select(m => m.Label));
+    }
+
+    [Fact]
     public void No_update_item_without_a_version()
     {
         Assert.DoesNotContain(Menu(), i => i.Action == MenuAction.Update);

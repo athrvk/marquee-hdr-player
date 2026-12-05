@@ -44,6 +44,8 @@ public sealed class OledCare : IDisposable
     private OledDim _dim = OledDim.None;
     private ITimer? _timer, _orbitTimer;
     private int _epoch, _orbitEpoch;
+    private TimeSpan _timerDue;
+    private DateTimeOffset _dueAt;
     private long _step;
 
     /// <param name="idle">Overrides both idle times (a Debug aid); null uses <see cref="IdleToDim"/> and <see cref="StatsIdle"/>.</param>
@@ -184,14 +186,30 @@ public sealed class OledCare : IDisposable
         _enabled && !_menuOpen && _dim != OledDim.Black
         && (IsStatic(_scene) || (_scene == Scene.Playing && _statsOpen && _dim == OledDim.None));
 
-    /// <summary>Restarts the idle count (or stops it when nothing counts). Call under the lock.</summary>
+    /// <summary>
+    /// Restarts the idle count (or stops it when nothing counts). Call under the lock. A running timer of the same length is
+    /// moved (<see cref="ITimer.Change"/>), not re-created, so a stream of mouse moves makes no timers; the new deadline is
+    /// kept in <c>_dueAt</c>, so a callback already in flight for the old one finds it not yet reached and does nothing.
+    /// </summary>
     private void Restart()
     {
-        _timer?.Dispose();
-        _timer = null;
-        int mine = ++_epoch;
-        if (!Counting()) return;
+        if (!Counting())
+        {
+            _timer?.Dispose();
+            _timer = null;
+            _epoch++;
+            return;
+        }
         var due = IsStatic(_scene) ? _idleToDim : _statsIdle;
+        _dueAt = _clock.GetUtcNow() + due;
+        if (_timer is not null && _timerDue == due)
+        {
+            _timer.Change(due, Timeout.InfiniteTimeSpan);
+            return;
+        }
+        _timer?.Dispose();
+        int mine = ++_epoch;
+        _timerDue = due;
         _timer = _clock.CreateTimer(_ => OnElapsed(mine), null, due, Timeout.InfiniteTimeSpan);
     }
 
@@ -222,7 +240,7 @@ public sealed class OledCare : IDisposable
 
     private void OnElapsed(int epoch) => Update(logs =>
     {
-        if (epoch != _epoch || !Counting()) return;
+        if (epoch != _epoch || !Counting() || _clock.GetUtcNow() < _dueAt) return;
         if (IsStatic(_scene))
         {
             _dim = OledDim.Black;

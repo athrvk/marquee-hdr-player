@@ -1208,4 +1208,16 @@ public class ScreenModelTests
         m.SetDark(false);
         Assert.True(m.State.CursorVisible);
     }
+
+    [Fact]
+    public void A_dark_screen_hides_the_update_cards_cursor()
+    {
+        var (m, _, _) = Create();
+        m.SetUpdateCardOpen(true);
+        Assert.True(m.State.CursorVisible);
+        m.SetDark(true);
+        Assert.False(m.State.CursorVisible);
+        m.SetDark(false);
+        Assert.True(m.State.CursorVisible);
+    }
 }

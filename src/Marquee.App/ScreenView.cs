@@ -13,7 +13,7 @@ namespace Marquee.App;
 /// It also feeds the model the pointer moves and the pointer over the bar. The views are created here in their z-order: the
 /// dim directly above the picture (on the root), then, in the overlay layer, the buffering line, the subtitle line and the
 /// picture subtitles (z 0, in that order), the notice line (10), the bar (20), the card (30) and the first-run card (50, M5,
-/// with its own dim on the root); the panel (100) is added after. The pointer-move filter and the cursor stay on the root.
+/// with its own dim on the root) and the update card (50, M10, its dim on the root too); the panel (100) is added after. The pointer-move filter and the cursor stay on the root.
 /// <para>
 /// The first-run card shows when the model says so (<see cref="ScreenState.SetupCard"/>: open, and no error card). While it
 /// shows, the Finished or Paused card is not drawn (it shares its corner), and the buffering line and the notice line move

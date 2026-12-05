@@ -157,7 +157,7 @@ sealed class OverlayCheck
             default: _card.Hide(); break;
         }
 
-        // The paused and title-block phases run back to back, paused throughout.
+        // The paused and title-block phases run back to back, paused throughout; the three OLED phases (after Error) pause too.
         if (IsPausedPhase(phase)) _player.Pause();
         else if (wasPaused) _player.Play();
 

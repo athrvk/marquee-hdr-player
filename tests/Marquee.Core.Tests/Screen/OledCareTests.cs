@@ -37,8 +37,8 @@ public class OledCareTests
 
     public static TheoryData<ScreenState, bool, bool, Scene> SceneCases()
     {
-        ScreenState S(Card card, bool retrying = false, bool setup = false, bool buffering = false, string? opening = null) =>
-            new(card, card != Card.None, false, false, buffering, null, null, retrying, setup, opening);
+        ScreenState S(Card card, bool retrying = false, bool setup = false, bool buffering = false, string? opening = null, bool update = false) =>
+            new(card, card != Card.None, false, false, buffering, null, null, retrying, setup, opening, update);
         return new TheoryData<ScreenState, bool, bool, Scene>
         {
             { S(Card.Error), false, true, Scene.Error },
@@ -49,6 +49,8 @@ public class OledCareTests
             { S(Card.None, buffering: true), false, true, Scene.Playing },
             { S(Card.None, opening: ScreenModel.OpeningText), false, true, Scene.Playing },
             { S(Card.Paused, setup: true), false, true, Scene.Paused },
+            { S(Card.Paused, update: true), false, true, Scene.Paused },
+            { S(Card.None, setup: true), true, false, Scene.Ready },
             { S(Card.None), false, false, Scene.None },
         };
     }
@@ -405,14 +407,28 @@ public class OledCareTests
     }
 
     [Fact]
-    public void Input_while_a_count_runs_restarts_it()
+    public void Input_while_a_count_runs_restarts_it_from_the_input()
+    {
+        var clock = new CountingClock();
+        var care = new OledCare(clock);
+        care.SetScene(Scene.Paused);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        care.Input(InputKind.Mouse);
+        clock.Advance(OledCare.IdleToDim - Tick);
+        Assert.Equal(OledDim.None, Dim(care));
+        clock.Advance(Tick);
+        Assert.Equal(OledDim.Black, Dim(care));
+    }
+
+    [Fact]
+    public void Mouse_moves_while_a_count_runs_make_no_new_timers()
     {
         var clock = new CountingClock();
         var care = new OledCare(clock);
         care.SetScene(Scene.Paused);
         int timers = clock.Timers;
-        care.Input(InputKind.Mouse);
-        Assert.Equal(timers + 1, clock.Timers);
+        for (int i = 0; i < 1000; i++) care.Input(InputKind.Mouse);
+        Assert.Equal(timers, clock.Timers);
     }
 
     [Fact]
