@@ -227,8 +227,11 @@ and what the build found.
 - **One env var sets each time:** `MARQUEE_DEV_OLED_IDLE` sets both the static-scene idle and the stats idle; `MARQUEE_DEV_OLED_STEP`
   the orbit step.
 - **A key wakes through two hooks:** a root `PreviewKeyDown` (never handled), and each root accelerator's `Invoked` as a fallback
-  should `PreviewKeyDown` not reach the root with nothing focused. A second `Input(Key)` only restarts the count. If only the fallback
-  fires, a key that acts (Space) acts first and the log reads `woke (playback)` instead of `woke (key)`; the behaviour is the same.
+  should `PreviewKeyDown` not reach the root with nothing focused. A second `Input(Key)` only restarts the count. The log cannot tell
+  the two hooks apart: a key that acts (Space) changes the screen model first, but the scene change is only queued, so the
+  accelerator's `Input(Key)` still finds the screen black and the log reads `woke (key)` either way. The real gap, were
+  `PreviewKeyDown` not to reach the root, is a key with no accelerator (Shift, Ctrl, Alt, a letter): it would not wake the screen.
+  Owner check 7 therefore presses Shift on a dark paused screen with nothing clicked.
 - **Every press counts, handled or not** (`PointerPressed` with `handledEventsToo`); the press that wakes a black screen lands on the
   cover, which keeps it. A move that wakes still reaches the bar and the cursor.
 - **The dev driver:** `wake <mouse|click|key>`, the two env vars (`<n>s`, whole seconds, at least 1; Debug only, never in a check

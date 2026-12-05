@@ -1494,7 +1494,7 @@ flowchart LR
   B["Bar drag"] -->|"SetScrubbing"| M
   MN["Context menu open / close"] -->|"SetMenuOpen"| M
   ST["Stats panel shown / hidden"] -->|"SetStatsOpen"| M
-  S["settings.json oledCare, the menu item"] -->|"SetEnabled"| M
+  S["the settings file oledCare, the menu item"] -->|"SetEnabled"| M
   M -->|"OledState: Dim, X, Y"| A["MainWindow.ApplyOled"]
   A --> OV["OledView: the cover, the stats fade, the shift"]
   A -->|"SetDark(Dim = Black)"| SC
@@ -1536,7 +1536,7 @@ Each step moves exactly 1 DIP in one axis, 24 positions on the ring, one step ev
 | `oled: faded (paused\|finished\|error\|ready\|stats)` | The black cover starts (the reason is the scene), or the stats panel fades |
 | `oled: woke (mouse\|click\|key\|playback)` | Input lifted it, or the scene stopped being static (a Play, Watch again, a Retry, a dropped file) |
 | `oled: care on`, `oled: care off` | The setting changed; `care off` is also logged once at launch when the stored setting is off |
-| `settings: oledCare=<bool> saved` | The choice was written to `settings.json` |
+| `settings: oledCare=<bool> saved` | The choice was written to the settings file (`AppPaths.Settings`: `settings.json`, `settings-dev.json` in a Debug build, in `LocalState` in a Store build) |
 | `oled: shift <x>,<y>` | **Only with `--log`**, per orbit step |
 
 ### What is verified where

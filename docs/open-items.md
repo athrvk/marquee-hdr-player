@@ -411,8 +411,9 @@ a few DIPs (`docs/design/oled-care.md`, architecture section 16). Left over:
 - **A move that wakes still shows the bar and the cursor** as the cover lifts: a move has no target to press.
 - **An open update card fades with its scene** (even with a download under way, like the first-run card), and any input wakes it.
 - **The cover's held opacity** stays at full: the Dolby Vision check passed at 1.0, so the 0.98 fallback was never needed.
-- **Not yet run:** HDR10 under the cover (the owner had no title); a key press with nothing focused (whether `PreviewKeyDown`
-  reaches the root, with the accelerator fallback in place either way); a click on a black screen on real hardware.
+- **Not yet run:** HDR10 under the cover (the owner had no title); a key with no accelerator (Shift) on a dark paused screen with nothing
+  focused (whether `PreviewKeyDown` reaches the root; only keys with an accelerator wake the screen if it does not, and the log
+  reads `woke (key)` either way); a click on a black screen on real hardware.
 
 ## Docs
 
