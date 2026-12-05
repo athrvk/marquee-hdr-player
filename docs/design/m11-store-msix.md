@@ -736,7 +736,7 @@ After the first Store install (private audience). Results go in `docs/acceptance
 | 2 | **Atmos objects:** Dolby's JOC test file | Patterned noise (objects), not flat static (bed only); `dolbyDecoderPresent=True` |
 | 3 | **Auto-HDR, as on the GitHub copy:** with Windows HDR off, an HDR title from Stremio; then the toggle off on the card and the same title; then the toggle back on, kill the process mid-play, and relaunch | HDR on before the video and back off on close; with the toggle off, no switch; after the kill, the relaunch restores HDR off |
 | 4 | **The Stremio hand-off through the file association** | Set Marquee (Store) as the `.m3u` default through the card's "Open Default apps" (it opens Marquee's page). The card's step 2 shows ✓. A cold "Play" in Stremio opens and plays (note any Windows "How do you want to open" prompt). A local `.mkv` double-click plays |
-| 5 | **Single instance** | A second "Play" replaces the item in the same window; `Marquee.exe -- <file>` through the alias does the same; a "Play" while the window is closing starts a new Store Marquee (its log is in `LocalState`, with `(store)` on the first line) |
+| 5 | **Single instance** | A second "Play" replaces the item in the same window; `Marquee.exe -- <file>` through the alias does the same; a "Play" while the window is closing starts a new Store Marquee (its log is in `LocalState`, with `(store)` on the start line, the first line after the log's two-line header) |
 | 6 | **No update check** | No `update:` line except `off (packaged)`, no update row on the card, no `update*.json` anywhere |
 | 7 | **Log location** | Logs are in `%LOCALAPPDATA%\Packages\<family>\LocalState\logs`, and nothing new appears in `%LOCALAPPDATA%\Marquee` |
 | 8 | **Uninstall leaves nothing** | After uninstall: the package folder is gone, Marquee is gone from "Open with", Default apps and the alias list, HDR is off, and `%LOCALAPPDATA%\Marquee` is untouched |
@@ -887,7 +887,7 @@ One detail is adopted: the test "no path lies under `%LOCALAPPDATA%\Marquee`" co
 
 ```powershell
 dotnet publish src/Marquee.App/Marquee.App.csproj -c Release -r win-x64 -p:Platform=x64 -p:MarqueePackaging=Msix `
-  [-p:MarqueeManifest=<file>] [-p:MarqueeMsixOut=<folder>\] -p:Version=X.Y.Z -p:AssemblyVersion=X.Y.Z.0 -p:FileVersion=X.Y.Z.0
+  [-p:MarqueeManifest=<file>] [-p:MarqueeMsixOut=<folder>] -p:Version=X.Y.Z -p:AssemblyVersion=X.Y.Z.0 -p:FileVersion=X.Y.Z.0
 ```
 
 - `MarqueeMsixOut` needs no trailing `\`: since Task 4 the build adds one. Its default is `src/Marquee.App/bin/AppPackages/`.
@@ -1144,3 +1144,20 @@ The intro names the Store upload. The "must end in `\`" wording is corrected the
 | Release page opens in the browser | `MainWindow.Update.cs:574-585` | Missing in the spec | Added (N4) |
 | Hand-off file | `UpdateHandoff.cs:13-14` (a source for a few seconds, while an install runs) | Missing in the spec | Added under "On the PC" |
 | "Nothing else is sent" | Grep of `src` for `HttpClient` and `LaunchUriAsync` found only: `CinemetaClient`, `TitleChain` (the local stats), `ResilientHttpSource` (the stream), `GitHubReleaseFeed`, `UpdateDownloader`, `UpdateHttp`, the release page, and `MainWindow.xaml.cs:701` (opens the Windows Default apps page, nothing sent) | True | Kept |
+
+### Task 7: README, architecture, open items and AGENTS.md (2026-12-05)
+
+- **Docs only.** README (Install, Updates and privacy, the command line, Logs), `docs/architecture.md` (section 1's layout; section 9's
+  "Packaged (Store)" with the app-data, hand-off and build diagrams and the gating table, built from Task 2's Core names),
+  `docs/open-items.md` ("M11 follow-ups") and `AGENTS.md`.
+- **Two stale M10 statements, corrected here, not in the M10 design.**
+  - `m10-update-check.md` says "M11 builds the Store's own card". M11 builds none (decision 4): the update row is hidden on the
+    packaged card.
+  - `m10-update-check.md` gives the reason a packaged build avoids the update files as "the folder may be shared with an unpackaged
+    copy". Under S10 the folder is `LocalState`, private to the package. A packaged build never checks because the Store updates it.
+- **The start line.** `(store)` is on the start line, the first line after the log's two-line header (`log folder:`, `log started,
+  pid=`), not line 1 of the file. Owner check 5 and the docs say so.
+- **The output folder.** The command shows `-p:MarqueeMsixOut=<folder>` with no trailing `\`: since Task 4 the build normalises it.
+- **Task 6's wording nits** are fixed in `PRIVACY.md` and `docs/store/`: the title comes from Stremio's `streamName` for a stream; the
+  zip copy runs the daily check too; the driver's screenshot is the whole window, not exactly 16:9; the package folder has a
+  temporary-folder fallback.

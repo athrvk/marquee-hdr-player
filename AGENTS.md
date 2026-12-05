@@ -12,14 +12,15 @@ properly, and it must **never freeze** on a stalled network.
 |---|---|
 | `docs/architecture.md` | How Marquee works, with diagrams. Start here |
 | `docs/design/playback-design.md` | **The design. It is the binding authority**, and it outranks plans |
-| `docs/design/` | Milestone designs that refine it (`m3-tracks-subtitles.md`, `m4-ui-states.md`, `m5-launch-identity.md`, `m6-local-files.md`, `m7-context-menu-stats.md`, `m8-picture-subtitles-sweep.md`, `m9-sync-chapters.md`, with their owner rulings; M6, M8 and M9 also record their build decisions), the 0.8.1 fix release (`fix-0.8.1.md`: the MPEG-TS seek probe, the `Release` workflow and dev-driver fixes, with F1's build notes) and the M3 audio-switch spike notes (`m3-audio-switch-spike.md`) |
+| `docs/design/` | Milestone designs that refine it (`m3-tracks-subtitles.md`, `m4-ui-states.md`, `m5-launch-identity.md`, `m6-local-files.md`, `m7-context-menu-stats.md`, `m8-picture-subtitles-sweep.md`, `m9-sync-chapters.md`, `m10-update-check.md`, `m11-store-msix.md`, with their owner rulings; M6, M8, M9 and M11 also record their build decisions), the 0.8.1 fix release (`fix-0.8.1.md`: the MPEG-TS seek probe, the `Release` workflow and dev-driver fixes, with F1's build notes) and the M3 audio-switch spike notes (`m3-audio-switch-spike.md`) |
 | `docs/dolby-vision-and-atmos.md` | **The normative Dolby Vision and Atmos recipe** (codec string, RPU NAL type, Atmos routing). Follow it exactly |
-| `docs/acceptance/` | Owner check results per milestone (`m1-overlay-check.md`, `m2.md` … `m7.md`): DV, Atmos, overlays, auto-HDR, seek, stall, menu and stats |
+| `docs/acceptance/` | Owner check results per milestone (`m1-overlay-check.md`, `m2.md` … `m8.md`, `m10.md`): DV, Atmos, overlays, auto-HDR, seek, stall, menu and stats |
 | `docs/research/` | The Atmos-on-Windows research report and the notes behind it (`notes/`) |
+| `docs/store/`, `PRIVACY.md` | The Microsoft Store text: the listing draft, the certification notes and the screenshot plan, and the privacy policy (`PRIVACY.md` at the repo root, served at its GitHub URL). Keep `PRIVACY.md` in step with README's "Updates and privacy" |
 | `docs/open-items.md` | Deferred items and known gaps from every milestone |
-| `src/Marquee.Core/` | The engine: `IO` (resilient HTTP, read-ahead), `Demux` (FFmpeg + AVIO), `Video` (DV recipe), `Audio` (routing, PCM fallback), `Playback` (pump, `MarqueeSource`, status, skip, the media-controls model), `Tracks` (ranking, selection), `Subtitles` (decoding, the picture decoder, `ImageStore` and `PicturePlacement` for PGS and VobSub, plus the subtitle files next to a video), `Screen` (screen, card and menu models), `Stats` (the stats-for-nerds model), `Sync` (the audio and subtitle offsets: steps and clamps, the per-track subtitle book, the settle, the resync decision, the change and save bookkeeping), `Chapters` (the chapter list, the jump decision, the landing hint), `Display` (auto-HDR), `Native` (FFmpeg runtime), `AppData` (`AppPaths`, every path in one place; first-run state), `Identity` (title chain, release-name parsing, Cinemeta), `Resume` (store, policy, tracker), `Launch` (per-user `.m3u` and video-file registration behind `IRegistryWriter`, redirected arguments), `Update` (the update check for GitHub builds: kind, daily check, download and SHA-256, hand-off file, verdict, the Debug fake feed), `Logging` (masked session log, rotation) |
+| `src/Marquee.Core/` | The engine: `IO` (resilient HTTP, read-ahead), `Demux` (FFmpeg + AVIO), `Video` (DV recipe), `Audio` (routing, PCM fallback), `Playback` (pump, `MarqueeSource`, status, skip, the media-controls model), `Tracks` (ranking, selection), `Subtitles` (decoding, the picture decoder, `ImageStore` and `PicturePlacement` for PGS and VobSub, plus the subtitle files next to a video), `Screen` (screen, card and menu models), `Stats` (the stats-for-nerds model), `Sync` (the audio and subtitle offsets: steps and clamps, the per-track subtitle book, the settle, the resync decision, the change and save bookkeeping), `Chapters` (the chapter list, the jump decision, the landing hint), `Display` (auto-HDR), `Native` (FFmpeg runtime), `AppData` (`AppPaths`, every path in one place, and the Store copy's package data root; first-run state), `Identity` (title chain, release-name parsing, Cinemeta), `Resume` (store, policy, tracker), `Launch` (per-user `.m3u` and video-file registration behind `IRegistryWriter`, redirected arguments, and the Store copy's gates: `PackageIdentity`, `InstanceKeys`, `FirstLaunch`, `DefaultAppsLink`, `BuildLabel`), `Update` (the update check for GitHub builds: kind, daily check, download and SHA-256, hand-off file, verdict, the Debug fake feed), `Logging` (masked session log, rotation) |
 | `src/Marquee.App/` | The WinUI 3 window, `Program` (custom `Main`, register modes), `SingleInstance`, the ready screen and first-run card, plus check modes (`--overlay-check`, `--seek-test`, `--volume-check`) |
-| `installer/`, `.github/workflows/` | The per-user Inno Setup script and the `Release` workflow (a `v*` tag builds a zip, the installer and `SHA256SUMS` into a draft GitHub Release). The release checklist is in `CONTRIBUTING.md` |
+| `installer/`, `.github/workflows/` | The per-user Inno Setup script and the `Release` workflow (a `v*` tag builds a zip, the installer and `SHA256SUMS` into a draft GitHub Release). The `msix` job (a `v*` tag or a manual run) builds the Store upload as a workflow artifact only, never on the Release. `installer/msix/` holds its scripts (`Set-Identity.ps1`, `Test-Package.ps1`, `Invoke-Wack.ps1`, `New-PackageAssets.ps1`), and `src/Marquee.App/Packaging/` the manifest and logos. The release checklist is in `CONTRIBUTING.md` |
 | `tests/Marquee.Core.Tests/` | xUnit. Test media is generated by the ffmpeg CLI at test time (`Fixtures/SyntheticClips.cs`) |
 
 ## Build and test
@@ -40,11 +41,28 @@ dotnet test tests/Marquee.Core.Tests -c Debug
   hex or 24 or more base64url characters becomes `<id>`. `%USERPROFILE%` becomes `~`, any other local path keeps only its file name
   (also inside exception messages), and `DISPLAY#…` keeps its first segment. File names and titles stay, because bug reports need them.
   Read a log before attaching it to a public issue.
+- **Store package (MSIX):** the same project with one switch. Only `-p:MarqueePackaging=Msix` turns it on; every other build is unchanged.
+  Agents may build and inspect it, never install it:
+
+  ```powershell
+  dotnet publish src/Marquee.App/Marquee.App.csproj -c Release -r win-x64 -p:Platform=x64 -p:MarqueePackaging=Msix `
+    [-p:MarqueeManifest=<file>] [-p:MarqueeMsixOut=<folder>] -p:Version=X.Y.Z -p:AssemblyVersion=X.Y.Z.0 -p:FileVersion=X.Y.Z.0
+  ./installer/msix/Test-Package.ps1 -PackageDir <folder> -Version X.Y.Z -ExpectName <name> -ExpectPublisher <publisher>
+  ```
+
+  - **The output** is `Marquee.App_X.Y.Z.0_x64.msixupload` (unsigned; the Store signs it). The same build also writes a `_Test\` sideload
+    folder: **never run anything in it.**
+  - **The pinned output check** is `Test-Package.ps1`. It reads the upload and its `.msix` in memory (no install) and pins the
+    identity, the file associations, the logos, `resources.pri` (the package's PRI name; the zip's is `Marquee.pri`), the FFmpeg DLLs
+    and licences, and that no `.lib` or `.pdb` is in the package.
+  - **The identity** (name, publisher) is never in the repo: the committed manifest is a placeholder, and CI fills a copy from repo
+    variables with `Set-Identity.ps1`. Use invented values for local checks.
 - **Launch contract:**
   - `Marquee.exe -- <url>`: everything after `--` is the source. It, and the exe name, never change meaning (a native Stremio
     option may rely on them).
   - **Single instance:** a second launch hands its source to the running Marquee, which replaces the item (the instance key is
-    `Marquee` for Release, `Marquee-Dev` for Debug, so a dev build never swallows the installed player's launches). Check modes,
+    `Marquee` for Release, `Marquee-Dev` for Debug, so a dev build never swallows the installed player's launches; the Store copy uses
+    `Marquee-Store` and `Marquee-Store-Dev`, so a Store copy and a GitHub copy never redirect into each other). Check modes,
     `--register` and `--unregister` never redirect.
   - `--register` / `--unregister` write or remove the per-user (HKCU) registration and exit. It covers `.m3u` / `.m3u8` (ProgID `Marquee.m3u`) and the
     video types `.mkv .mp4 .m4v .mov .webm .ts .m2ts .avi` (ProgID `Marquee.video`, "Marquee video"), as Open with and Default apps entries only. A Release launch also writes
@@ -103,6 +121,10 @@ dotnet test tests/Marquee.Core.Tests -c Debug
 - **No torrent tooling:** don't build or point to torrent search, download or source tooling, or torrent-source add-ons. Choosing streams
   stays in Stremio. From Stremio's local server, only `stats.json` `streamName` may be read.
 - **Ask before installing** SDKs, tools or Store apps. NuGet references in projects are fine.
+- **The Store package:** agents may build an MSIX and inspect it (`Test-Package.ps1`, unzip, read the manifest). They never install or
+  register a package, never trust or import a certificate, never enable Developer Mode or sideloading, never run anything in `_Test\`,
+  and never run `Invoke-Wack.ps1` outside CI (it installs a package and trusts a certificate, and it refuses to run elsewhere). The
+  real identity values never go in the repo, a log, a doc or a report. Installing and submitting the package are owner steps.
 - **Display safety:** never toggle the owner's Windows HDR setting from automated tests. Use SDR clips for unattended app launches. The
   auto-HDR session restores what it changes.
 - **Human-only checks:** some things can't be automated. Ask the owner:

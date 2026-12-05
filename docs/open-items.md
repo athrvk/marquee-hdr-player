@@ -14,7 +14,7 @@ release pipeline. Left over:
   Marquee (or the other way round); check what the user sees.
 - Releases are unsigned (SmartScreen and Smart App Control warn). Options when the owner is ready: Certum's open-source certificate
   or SignPath; the workflow has an empty signing step waiting. See `docs/research/distribution.md`.
-- winget, once the first release is published (`wingetcreate new`, by the owner); the Microsoft Store is later. (Auto-update is closed by M10: GitHub builds get an update check and the installed copy an in-place update. See "M10 follow-ups".)
+- winget, once the first release is published (`wingetcreate new`, by the owner); the Microsoft Store is M11 (see "M11 follow-ups"). (Auto-update is closed by M10: GitHub builds get an update check and the installed copy an in-place update. See "M10 follow-ups".)
 - TMDB is the fallback title source if Cinemeta (Stremio's undocumented metadata add-on, with no stated terms or rate limits) ever changes or throttles. TMDB is a documented API, but it needs an API key (one shipped in an open-source binary, or per-user keys) and an attribution line. Owner decision 2026-12-01: keep Cinemeta for M5.
 - The give-up freeze (resume tracker, Retry's start point) runs at the first failure signal: `SourceState.Failed` for an HTTP
   source, which is strictly before the pump ends the streams. A source with no such state (a failed local file read) and a
@@ -359,6 +359,43 @@ architecture section 15). winget submission and the Store are unchanged. Left ov
 - **The relaunch's foreground behaviour** after an update (owner check 5).
 - **A Debug build's M9 audio offset now lives in `settings-dev.json`,** apart from the installed copy's (a side effect of keeping
   every Debug file separate).
+
+## M11 follow-ups (the Microsoft Store)
+
+M11 builds the Store edition: the same project, packaged as an MSIX with its own data folder, instance key, file associations and
+listing text (`docs/design/m11-store-msix.md`, architecture section 9 "Packaged (Store)"). The package is built by CI as a workflow
+artifact only; the owner submits it in Partner Center. Left over:
+
+- **Importing a GitHub copy's resume points** into the Store copy. The two copies keep separate data, and a user who moves over
+  starts with no resume points.
+- **Two copies playing at once** each switch and restore Windows HDR on their own record, so one can restore SDR under the other.
+  README says to run one copy at a time.
+- **An uninstall after a crash with HDR on** leaves HDR on, because an MSIX uninstall runs no code. README says to open Marquee once
+  before uninstalling, or to switch HDR off in Settings. Owner check 11 covers it.
+- **A vector or 1024 px icon master,** for scale-200 tiles and the listing's 300x300 logo. The logos are drawn from the 256 px frame
+  of the ICO (`installer/msix/New-PackageAssets.ps1`).
+- **WACK's 2 optional failures** (WinUI winmd GUIDs; "cmd" or "reg" strings in third-party DLLs). Nothing to fix unless the Store
+  flags them.
+- **ARM64 and a bundle.** The package is x64 only, with no bundle.
+- **WACK in CI is best effort** (`continue-on-error`). Drop it once a first real run shows the kit is on the `windows-2025` runner,
+  the report parses, and the two known failures are matched by name (that matching is unverified until then).
+- **The relaunch through the alias.** `SingleInstance.Relaunch` (a Play that arrives while the window closes) starts
+  `Environment.ProcessPath` as it always did. If owner check 5 shows that a child started from the package's exe path loses package
+  identity (no `LocalState`, no `Marquee-Store` key, no `(store)` on its start line), start it through the `Marquee.exe` alias when
+  packaged. Until then it is unchanged.
+- **The plain Settings link.** The "Open Default apps" link is `ms-settings:defaultapps?registeredAUMID=<AUMID>`. If owner check 4
+  shows it lands on a blank page, `DefaultAppsLink.For` should return the plain `ms-settings:defaultapps` for a packaged build.
+- **What a user sees without HEVC Video Extensions** has not been tested, so the listing and README state the requirement only. Test it
+  and word the listing's codec note to match.
+- **Screenshots are taken by hand.** Only the paused card (shot 3) comes from the dev driver, and its PNG isn't exactly 16:9; the
+  owner takes the rest (`docs/store/screenshots.md`). A scripted 16:9 capture and a driver step that opens the stats panel would
+  remove the hand work.
+- **A packaged default check that finds no `Application\AppUserModelID`** counts as "not the default". A probe of other apps' ProgIds
+  found 2 of 5 packaged defaults without that key. If the card's step 2 never shows a tick for Marquee after the user chose it,
+  fall back to `AssocQueryString` with `ASSOCSTR_APPID`.
+- **A packaged Launch activation with no file** (the Start menu) writes no `activation:` log line on the first launch, and
+  `GetActivatedEventArgs()` is read twice when a launch redirects. Both are expected to be harmless, and unverified until owner
+  check 4.
 
 ## Docs
 

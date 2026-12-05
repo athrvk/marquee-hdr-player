@@ -72,14 +72,15 @@ The rule of thumb: **every decision lives in Core and is unit-tested**; the app 
 | `src/Marquee.Core/Screen` | `ScreenModel`, `CardModel`, `Notices`, `VolumeCurve`, `ContextMenuModel` |
 | `src/Marquee.Core/Stats` | `StatsInput` (one snapshot of the probes), `StatsModel` (rows and graphs), `SampleRing` (60 one-second samples), `Sparkline` (the graphs' points) |
 | `src/Marquee.Core/Display` | Auto-HDR: `HdrSession`, `HdrContent`, `WindowsHdrDisplay` |
-| `src/Marquee.Core/AppData` | `AppPaths` (every path in one place), `FirstRunStore` (first-run state and the auto-HDR consent) |
+| `src/Marquee.Core/AppData` | `AppPaths` (every path in one place, and the Store copy's package data root: `ResolveRoot`, `ResolvePackageFolder`), `FirstRunStore` (first-run state and the auto-HDR consent) |
 | `src/Marquee.Core/Identity` | `TitleChain`, `ReleaseName`, `CinemetaClient` and its cache: what is playing; `NextEpisode`: the next file in the folder |
 | `src/Marquee.Core/Logging` | `SessionLog` (the always-on file), `LogMasker`, `LogRotation` |
 | `src/Marquee.Core/Resume` | `ResumeStore`, `ResumePolicy`, `ResumeTracker`: where you left off |
-| `src/Marquee.Core/Launch` | `Registration` and `RegistrationEntries` (per-user registry for `.m3u` and the video types, behind `IRegistryWriter`), `ActivationArgs` (a redirected launch's command line; `LaunchArgs` itself is in `Core`) |
+| `src/Marquee.Core/Launch` | `Registration` and `RegistrationEntries` (per-user registry for `.m3u` and the video types, behind `IRegistryWriter`), `ActivationArgs` (a redirected launch's command line; `LaunchArgs` itself is in `Core`); the Store copy's gates: `PackageIdentity`, `InstanceKeys`, `FirstLaunch`, `DefaultAppsLink`, `BuildLabel` |
 | `src/Marquee.Core/Native` | `FFmpegRuntime`: loads the FFmpeg 8 DLLs and refuses a non-LGPL build |
 | `src/Marquee.App` | The window, the views, `MediaPipeline`, `MediaControls`, `AwakeRequest` (the display-awake request), `AppLog`, `Program` and `SingleInstance`, the ready screen and first-run card, and the check modes (`OverlayCheck`, `SeekTest`, `VolumeCheck`) |
-| `installer/`, `.github/workflows/` | The per-user Inno Setup script and the `Release` workflow |
+| `installer/`, `.github/workflows/` | The per-user Inno Setup script and the `Release` workflow (the `package` and `release` jobs, and the `msix` job for the Store upload); `installer/msix/` holds the Store build's scripts (`Set-Identity.ps1`, `Test-Package.ps1`, `Invoke-Wack.ps1`, `New-PackageAssets.ps1`) |
+| `src/Marquee.App/Packaging` | The Store package's manifest (a placeholder identity) and its logos (`Images/`); inert unless the build is given `-p:MarqueePackaging=Msix` |
 | `tests/Marquee.Core.Tests` | xUnit tests; `Fixtures/SyntheticClips.cs` makes the test media with the ffmpeg CLI |
 | `docs/` | This document, the [designs](design/), the normative [DV and Atmos recipe](dolby-vision-and-atmos.md), [research](research/), [acceptance results](acceptance/) and [open items](open-items.md) |
 
@@ -638,6 +639,116 @@ The version comes from the tag. The installer is per user (no administrator), ru
 `--unregister` before removing them, and keeps `%LOCALAPPDATA%\Marquee` (resume, cache, logs). Hosted Windows runners have no HEVC or
 Dolby codecs and no audio device, so tests that play media through Media Foundation carry `Category=Playback` and run locally
 before a tag instead (see "Releasing" in [CONTRIBUTING.md](../CONTRIBUTING.md)).
+
+The same tag also starts the `msix` job, which builds the Store upload as a workflow artifact and never touches the Release. See
+"Packaged (Store)" below.
+
+### Packaged (Store)
+
+The Store copy is the same project with one build switch (`-p:MarqueePackaging=Msix`), built into an MSIX. It runs the same
+binaries (proved byte-identical: `Marquee.dll` and `Marquee.Core.dll`), and the differences are decided at run time from
+`PackageIdentity.HasIdentity()`, read once in `Program.Main` and passed down as a `packaged` flag. Core stays free of WinRT and
+testable without a package. [The design](design/m11-store-msix.md) is the authority.
+
+**Where the data goes.** `Main` asks the package for its folder before anything touches a path. The resolver
+(`AppPaths.ResolvePackageFolder`) never falls back to the shared GitHub folder.
+
+```mermaid
+flowchart TD
+  S["Marquee starts"] --> P{"PackageIdentity.HasIdentity()"}
+  P -->|"no (zip, Inno)"| U["%LOCALAPPDATA%\Marquee\<br/>logs, resume, settings, first-run,<br/>Cinemeta cache, hdr-restore, update*"]
+  P -->|"yes (Store)"| L["ApplicationData.Current.LocalFolder<br/>= %LOCALAPPDATA%\Packages\&lt;family&gt;\LocalState\<br/>the same files, the same names"]
+  U --> D1{"Debug?"}
+  L --> D2{"Debug?"}
+  D1 -->|"yes"| DV1["M10's dev variants<br/>(marquee-dev logs, settings-dev.json, …)"]
+  D2 -->|"yes"| DV2["the same dev variants,<br/>under LocalState"]
+  L --> X["deleted on uninstall"]
+```
+
+If `LocalFolder` throws, the folder comes from the family name (`Packages\<family>\LocalState`), and if that fails too, from a private
+temp folder. Each case logs one `paths:` line (the last two as warnings). The packaged build never reads or writes
+`%LOCALAPPDATA%\Marquee`, so a GitHub copy on the same PC keeps its data. The HDR record works as before: a crash that leaves HDR
+on is restored at the next Store launch. An MSIX uninstall runs no code, so an uninstall after such a crash leaves HDR on (README
+says so).
+
+**The Stremio hand-off.** The manifest declares `.m3u` and the video types, so Windows' file association activates the package
+instead of a registry entry written at launch.
+
+```mermaid
+sequenceDiagram
+  participant St as Stremio
+  participant W as Windows (shell)
+  participant M2 as Marquee (Store, new launch)
+  participant M1 as Marquee (Store, running)
+  St->>W: cmd /C start playlist.m3u
+  W->>W: .m3u UserChoice → AppX ProgId (manifest association)
+  W->>M2: activate the package: Marquee.exe "…\playlist.m3u"<br/>(File activation, path in argv via Parameters)
+  M2->>M2: identity → LocalState paths, key "Marquee-Store", no registration
+  alt args has no source
+    M2->>M2: GetActivatedEventArgs(): File → Files[0], after "--"
+  end
+  alt Marquee-Store is running
+    M2->>M1: RedirectActivationToAsync (File or Launch)
+    M2-->>W: exit
+    M1->>M1: SingleInstance.Read → save resume, replace the item
+  else first instance
+    M2->>M2: LaunchArgs.Parse → first http(s) entry → open
+  end
+```
+
+The "no source in args" step is `FirstLaunch.HasSource(args)`, and the fallback is `FirstLaunch.Argv(args, kind, files)`, which
+turns a File activation into `-- <path>` through `ActivationArgs.FromFile`, the same conversion `SingleInstance.Read` uses for a warm
+launch. A Launch activation with no arguments (the Start menu) still opens the ready screen.
+
+**What differs when packaged.** Each row is a pure Core function, so each is unit-tested. The App only passes the flag.
+
+| Area | GitHub build | Store build | Core function |
+|---|---|---|---|
+| Data folder | `%LOCALAPPDATA%\Marquee` | `LocalState` | `AppPaths.ResolvePackageFolder`, `AppPaths.ResolveRoot`, `AppPaths.ForCurrentUser(dev, packageFolder)` |
+| HKCU registration (on launch, `--register`) | Written (Release) | Nothing | `Registration` (the `packaged` flag) |
+| `.m3u` default check (the card's step 2) | UserChoice ProgId is `Marquee.m3u` or `Applications\Marquee.exe` | The UserChoice ProgId's `Application\AppUserModelID` equals this app's AUMID; with no AUMID, never the default | `Registration.IsM3uDefault(ownAumid)`, `PackageIdentity.Aumid(family)` |
+| "Open Default apps" | `ms-settings:defaultapps?registeredAppUser=Marquee` | `ms-settings:defaultapps?registeredAUMID=<AUMID>`, or plain `ms-settings:defaultapps` with no AUMID | `DefaultAppsLink.For(packaged, aumid)` |
+| Auto-HDR, the first-run card on a local-file launch | M5 ruling 5, M6 | The same (owner decision 4): no Store-only gate | `HdrSession`, `FirstRunStore`, `FirstRun.ShouldShow` (unchanged) |
+| Single-instance key | `Marquee` / `Marquee-Dev` | `Marquee-Store` / `Marquee-Store-Dev` | `InstanceKeys.For(debug, packaged)` |
+| First launch's source | `args` | `args`, else the File activation's path | `FirstLaunch.HasSource`, `FirstLaunch.Argv`, `ActivationArgs.FromFile` |
+| Relaunch for a source that arrived while closing | `Process.Start(Environment.ProcessPath, "--", source)` | The same, unchanged. Whether a child started from the package's exe path keeps identity is unverified (owner check 5) | `SingleInstance.Relaunch` (App) |
+| Update check | M10 (installed or portable) | Off, with no UI and no files | `UpdateServices.Create(paths, packaged, …)`, `UpdateGate` (logs `update: off (packaged)`); see [section 15](#15-the-update-check-m10) |
+| Update row on the first-run card | M10 | **Hidden, with no Store card** (decision 4) | `FirstRunCard` |
+| Start line, Copy debug info | `marquee X.Y.Z, args: …` | `marquee X.Y.Z (store), args: …`, and `X.Y.Z Store` in the debug text | `BuildLabel.StartLine`, `BuildLabel.Version` |
+
+The update row is hidden, not replaced: the Store updates the copy, so M11 builds no card for it. A packaged build never checks
+because the Store updates it, not because the data folder might be shared (it is `LocalState`, private to the package).
+
+**How it is built.** One commit, one codebase. The default build never sees the switch.
+
+```mermaid
+flowchart LR
+  subgraph SRC["One commit, one codebase"]
+    CS["Marquee.App.csproj<br/>(MSIX group off by default)"]
+    MF["Packaging/Package.appxmanifest<br/>placeholder identity"]
+  end
+  CS -->|"dotnet publish, no switch"| PUB["publish folder<br/>(unchanged)"]
+  PUB --> ZIP["Marquee-X.Y.Z-win-x64.zip"]
+  PUB --> INNO["Marquee-X.Y.Z-setup.exe"]
+  ZIP --> GHR["Draft GitHub Release<br/>+ SHA256SUMS"]
+  INNO --> GHR
+  MF --> SET["Set-Identity.ps1<br/>repo variables → filled copy in RUNNER_TEMP"]
+  SET --> BLD
+  CS -->|"-p:MarqueePackaging=Msix<br/>-p:MarqueeManifest=…"| BLD["single-project MSIX build<br/>self-contained WinAppSDK + .NET"]
+  BLD --> UP["Marquee.App_X.Y.Z.0_x64.msixupload<br/>(unsigned)"]
+  UP --> CHK["Test-Package.ps1:<br/>reads the package back, no install"]
+  UP --> W["Invoke-Wack.ps1, CI only:<br/>self-signed copy, appcert<br/>(best effort)"]
+  CHK --> ART["Workflow artifact, 30 days<br/>(never on the Release)"]
+  W --> REP["WACK report artifact"]
+  ART -.->|"owner downloads"| PC["Partner Center submission<br/>(the Store signs it)"]
+```
+
+The `msix` job runs on `v*` tags and manual runs, independent of `package` and `release`, so an MSIX failure never blocks the GitHub
+draft. It needs `needs: test` only. The identity (name, publisher) comes from repo variables and is never in the repo: with none set,
+the job builds a placeholder package and names the artifact `…-placeholder-not-for-upload`. `Test-Package.ps1` pins what the Store
+needs (the identity, the associations, the logos, `resources.pri`, the FFmpeg DLLs and licences, no `.lib` or `.pdb`) and installs
+nothing. `Invoke-Wack.ps1` refuses to run outside CI. The listing text, certification notes and screenshot plan are in
+`docs/store/`, and the privacy policy is `PRIVACY.md`.
 
 ## 10. Local files (M6)
 

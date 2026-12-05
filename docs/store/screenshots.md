@@ -37,3 +37,5 @@ quit
 ```
 
 The PNG is never committed. Open it and check that it shows the paused card with the invented title, then hand it to the owner with the others.
+
+The driver's PNG is the whole window (the title bar included) and has the clip's timecode burned in, so it is not exactly 16:9 (the first draft was 2902x1676). It meets the 1366x768 minimum. For a tidier listing, the owner may retake shot 3 by hand at 16:9.

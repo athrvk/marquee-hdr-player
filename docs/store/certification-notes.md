@@ -16,7 +16,7 @@ Marquee needs no sign-in, so there are no reviewer credentials.
 
 ## 2. runFullTrust justification
 
-Marquee is a Win32 desktop app (WinUI 3, Windows App SDK) packaged with MSIX. It needs full trust to run its media engine: FFmpeg libraries for demuxing and audio decoding, Windows Media Foundation for video and Dolby audio, and the Win32 display configuration API for HDR (below). It also opens playlist and video files passed to it by the shell. It installs no services or drivers, and it writes only inside its own package data folder.
+Marquee is a Win32 desktop app (WinUI 3, Windows App SDK) packaged with MSIX. It needs full trust to run its media engine: FFmpeg libraries for demuxing and audio decoding, Windows Media Foundation for video and Dolby audio, and the Win32 display configuration API for HDR (below). It also opens playlist and video files passed to it by the shell. It installs no services or drivers, and it writes only inside its own package data folder (or, if Windows can't give it that folder, a private temporary folder).
 
 ## 3. The display-settings justification (policy 10.2.8)
 

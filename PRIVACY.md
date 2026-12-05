@@ -6,11 +6,11 @@ This page covers both builds: the Store copy and the GitHub copy (installer and 
 
 ## What leaves your PC
 
-- **Title lookups (Cinemeta).** To show a title and a synopsis, Marquee takes the title it reads from the video's file name and sends it to
+- **Title lookups (Cinemeta).** To show a title and a synopsis, Marquee takes the title from the video's file name (for a Stremio stream, the name Stremio reports as `streamName`) and sends it to
   Cinemeta (`v3-cinemeta.strem.io`, Stremio's public metadata service) as a search. If one result matches, it fetches that entry. The
   answers are kept on your PC for 30 days. This is Marquee's main outbound request.
 - **The streams themselves.** Marquee reads each stream from the address Stremio (or you) gave it.
-- **The update check (GitHub copy only).**
+- **The update check (GitHub copy only, installer and zip).**
   - Once a day at most, Marquee sends one anonymous request to `api.github.com` for the latest release. GitHub sees your IP address and
     the time, as it does for any download. The request carries no version, no identifier and nothing about what you watch. The
     only thing that names the app is the User-Agent, `Marquee`.

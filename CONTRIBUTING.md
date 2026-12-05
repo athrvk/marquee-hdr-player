@@ -21,7 +21,7 @@ The Microsoft Store build is the same project with one switch. It writes an unsi
 
 ```powershell
 dotnet publish src/Marquee.App/Marquee.App.csproj -c Release -r win-x64 -p:Platform=x64 -p:MarqueePackaging=Msix `
-  [-p:MarqueeManifest=<file>] [-p:MarqueeMsixOut=<folder>\] -p:Version=X.Y.Z -p:AssemblyVersion=X.Y.Z.0 -p:FileVersion=X.Y.Z.0
+  [-p:MarqueeManifest=<file>] [-p:MarqueeMsixOut=<folder>] -p:Version=X.Y.Z -p:AssemblyVersion=X.Y.Z.0 -p:FileVersion=X.Y.Z.0
 ```
 
 - **The default output** is `src/Marquee.App/bin/AppPackages/`. `MarqueeMsixOut` needs no trailing `\`: the build adds one. If you quote it,

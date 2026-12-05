@@ -46,17 +46,29 @@ Windows 11, x64.
 
 ## Install
 
-Download from the project's [GitHub Releases](https://github.com/athrvk/marquee-hdr-player/releases) page. Each release has two builds of the same app, plus a `SHA256SUMS` file to check them:
+Marquee comes three ways. Install **one** copy, not two.
 
-- **`Marquee-X.Y.Z-setup.exe`**, a per-user installer. It needs no administrator rights and installs to
-  `%LOCALAPPDATA%\Programs\Marquee`. Uninstalling removes the app but keeps your resume points and logs in `%LOCALAPPDATA%\Marquee`.
-- **`Marquee-X.Y.Z-win-x64.zip`**, portable. Unzip it anywhere and run `Marquee.exe`. If you move the folder later, run
-  `Marquee.exe --register` once from its new place.
+- **Microsoft Store** (once it is public). The Store signs and updates it, so there is no SmartScreen or Smart App Control prompt.
+  It needs the same codec packages as the other copies (see Requirements).
+- **GitHub Releases.** The project's [GitHub Releases](https://github.com/athrvk/marquee-hdr-player/releases) page has two builds of the same app, plus a `SHA256SUMS` file to check them:
+
+  - **`Marquee-X.Y.Z-setup.exe`**, a per-user installer. It needs no administrator rights and installs to
+    `%LOCALAPPDATA%\Programs\Marquee`. Uninstalling removes the app but keeps your resume points and logs in `%LOCALAPPDATA%\Marquee`.
+  - **`Marquee-X.Y.Z-win-x64.zip`**, portable. Unzip it anywhere and run `Marquee.exe`. If you move the folder later, run
+    `Marquee.exe --register` once from its new place.
+
+**With both the Store copy and a GitHub copy,** each keeps its own resume points, settings and logs, and Windows sends Stremio's
+"Play" to whichever you chose in Default apps. If both play at once, each switches and restores Windows HDR on its own record, so
+one can switch it off under the other. Run one copy at a time, or better, keep only one.
+
+**Uninstalling the Store copy removes its data** (resume points, settings, logs). If Marquee crashed with Windows HDR on, open
+Marquee once before you uninstall, because it puts HDR back at the next start. Uninstalling runs no code, so otherwise switch HDR
+off in Settings, System, Display.
 
 The installed copy can update itself after asking you; the zip copy tells you when a new version is out and links to the release
-page. See [Updates and privacy](#updates-and-privacy).
+page. The Store copy is updated by the Store. See [Updates and privacy](#updates-and-privacy).
 
-**Marquee is not code-signed yet,** so Windows warns about it:
+**The GitHub builds are not code-signed yet,** so Windows warns about them (the Store copy is signed by the Store):
 
 - **SmartScreen** ("Windows protected your PC"): choose **More info**, then **Run anyway**.
 - **Smart App Control**, if it is on (enforcement mode), blocks unsigned apps and has no way to allow a single one. Your options are
@@ -64,7 +76,7 @@ page. See [Updates and privacy](#updates-and-privacy).
 
 ## Updates and privacy
 
-GitHub builds (the installer and the zip) check for a newer release. Nothing else in Marquee talks to GitHub. Debug builds never check.
+GitHub builds (the installer and the zip) check for a newer release. Nothing else in Marquee talks to GitHub. Debug builds never check, and neither does the Store copy. The [privacy page](PRIVACY.md) covers all copies.
 
 - **What is sent:** once a day at most, Marquee sends one unauthenticated HTTPS `GET` to `api.github.com` for the latest release.
   GitHub sees your IP address and the request time, as it does for any download from the releases page. The request carries no
@@ -73,9 +85,9 @@ GitHub builds (the installer and the zip) check for a newer release. Nothing els
 - **What isn't sent:** anything else, unless you choose to update. Then the installer and `SHA256SUMS` are downloaded from the same
   release, and Marquee checks the installer against them before it runs it.
 - **How to turn it off:** the "Check GitHub for a new version once a day" switch on the setup card (the ready screen's Setup link), or
-  `"updateCheck": false` in `%LOCALAPPDATA%\Marquee\settings.json`.
+  `"updateCheck": false` in `%LOCALAPPDATA%\Marquee\settings.json` (the GitHub copies' file; the Store copy has no switch and no file).
 - **Zip and Store copies:** the zip copy only tells you a new version exists and points to the release page; it never downloads or
-  installs anything. Store copies, when they exist, never check, because the Store updates them.
+  installs anything. The Store copy never checks and never downloads, because the Store updates it.
 
 ## Opening local files
 
@@ -144,6 +156,9 @@ Everything after `--` is the source, so a URL is never mistaken for a flag. Only
 source to the running one, which replaces what's playing. `--register` and `--unregister` write or remove Marquee's per-user
 registry entries and exit (the installer runs them).
 
+**The Store copy** answers to `Marquee.exe` through an app execution alias, so the commands above work from a terminal and from
+Run. `--register` and `--unregister` do nothing there: Windows registers the Store copy's file types itself.
+
 Other flags are for development checks: `--overlay-check`, `--seek-test` and `--volume-check`.
 
 ## Logs
@@ -153,6 +168,9 @@ Marquee always writes a log, so a Stremio launch that goes wrong leaves somethin
 stream ids and query strings are cut out of URLs, your user folder shows as `~`, and other folders are hidden. **File names and titles
 stay**, so **read a log before you attach it to a public issue**. `--log` adds detail (per subtitle line, per sample, repeated stall
 lines) for when a developer asks.
+
+**The Store copy** keeps its logs in its own package folder, `%LOCALAPPDATA%\Packages\<Marquee's package folder>\LocalState\logs\`,
+with the same file names and the same masking. Its start line (the first line after the log's two header lines) says `(store)` after the version.
 
 ## Keys
 
