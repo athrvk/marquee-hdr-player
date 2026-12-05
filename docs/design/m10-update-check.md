@@ -1089,33 +1089,45 @@ rulings (R-A to R-H, U13), accepted in the pre-flight; the second group are deci
 **Decisions during the build**
 
 1. **Atomic writes.** `update.json` and the hand-off file are replaced with `File.Replace` and a `.bak` that is then deleted,
-   through a shared `AtomicFile`. `File.Move(overwrite)` was refused with access denied against a reader opened with
-   `FileShare.Delete`. `AtomicFile` retries a bounded number of times when the target appears or vanishes mid-replace.
+   through a shared `AtomicFile`. Why: `File.Move(overwrite)` was refused with access denied against a reader opened with
+   `FileShare.Delete`, and the hand-off gate reads the file from another process during the commit. `AtomicFile` retries a bounded
+   number of times when the target appears or vanishes mid-replace.
 2. **Hand-off temp files.** The sweep matches the file's own name (`<name>.*.tmp`), so the Debug file's temps stay apart. A temp
    file counts as in flight only when its pid is alive and that process started at or before the file's last write; otherwise it
-   is swept, so a stream URL never survives under a reused pid. `Take` moves the file aside to `<name>.<pid>.take.tmp`.
+   is swept. Why: a stream URL must never survive under a reused pid. `Take` moves the file aside to `<name>.<pid>.take.tmp`, so
+   two takers never read the same file.
 3. **Download size.** A body longer than the size the API reports is cut off and treated as a checksum mismatch; nothing past that
-   size is written.
-4. **Redirects are never logged by target.** `Location` headers and redirect URLs stay out of the log; only the hop count is
-   written.
+   size is written. Why: the size is part of the verified contract, and a longer body is a wrong file.
+4. **Redirects are never logged by target.** Only the hop count is written. Why: redirect URLs carry signed query strings, and a
+   `Location` header is untrusted input.
 5. **Store refusals.** When `update.json` can't be read, `UpdateVerdict.Decide` applies no outcome and counts no failure. It
-   decides inside the locked `Change`, so a failure is counted once even when two decides race.
+   decides inside the locked `Change`. Why: an unreadable store is not evidence the install failed, and deciding under the lock
+   counts a failure once even when two decides race.
 6. **The settings switch fails closed.** If turning the check off can't be saved, it stays off for the rest of the process
-   (`UpdateSwitch`), and after any failed save the switch shows the setting actually in effect.
-7. **The startup chain** (`UpdateStartup`, in Core). While an install runs it neither touches the hand-off file nor sweeps. It
-   reloads state before the sweep and skips the sweep when the store can't be read (`UpdateStore.TryLoad`). A launch whose
-   arguments failed neither takes nor deletes the hand-off file, so the next launch with no source of its own plays it (O1; this
-   departs from "deleted either way" in "A Stremio Play during an update").
-8. **A failed hand-off write at launch** counts as "no install in progress" (the failure table), so the launch carries on to the
-   redirect and skips `EnsureRegistered`.
+   (`UpdateSwitch`), and after any failed save the switch shows the setting actually in effect. Why: privacy fails closed (R12): a
+   user who said no is never checked because a write failed.
+7. **The startup chain** (`UpdateStartup`, in Core), each rule with its reason:
+   - While an install runs it neither touches the hand-off file nor sweeps: the file belongs to the reopened copy.
+   - It reloads state before the sweep, so the sweep keeps the log of a failure just recorded.
+   - It skips the sweep when the store can't be read (`UpdateStore.TryLoad`): an unreadable store would otherwise sweep a verified
+     installer.
+   - A launch whose arguments failed neither takes nor deletes the hand-off file, so the next launch with no source of its own plays
+     it. Why: an error launch must not lose the film (O1). This departs from "deleted either way" in "A Stremio Play during an
+     update".
+8. **A failed hand-off write at launch** counts as "no install in progress", so the launch carries on to the redirect and skips
+   `EnsureRegistered`. Why: that is the failure table's row, and exiting instead could lose the film.
 9. **Abandoned updates.** When the instance key can't be released, an abandoned update leaves the hand-off file in place and keeps
-   the route set, so later arrivals are still written to the file.
-10. **The downloader logs no cancel line.** The window logs `update: download cancelled (<reason>)` once, with its reason, as
-    "The log" says.
-11. **User-Agent.** The shared update `HttpClient` sends a default User-Agent, so asset downloads carry one too.
-12. **A packaged build stays off** even when the Debug seam forces a kind.
-13. **Dev checks.** The scripted checks (the run-marquee skill, "The fake update feed") force `installed` or `portable` with
-    `-UpdateKind`; without it a Debug run classifies by reading HKCU and a machine with no matching entry is portable.
+   the route set, so later arrivals are still written to the file. Why: taking the file would drop the source when it can't be
+   relaunched.
+10. **The downloader logs no cancel line.** The window logs `update: download cancelled (<reason>)` once. Why: one line per cancel,
+    carrying the real reason (user, new item, window closed), which only the window knows.
+11. **User-Agent.** The shared update `HttpClient` sends a default User-Agent (`Marquee`), so the asset GETs identify the client as
+    the feed request does.
+12. **A packaged build stays off** even when the Debug seam forces a kind. Why: a Store copy never self-updates.
+13. **The disclosure notice's life is U13 above** (3 s, `Notices.ResumedLife`, with the owner question in check 9), not a separate
+    decision.
+14. **Dev checks.** The scripted checks (the run-marquee skill, "The fake update feed") force `installed` or `portable` with
+    `-UpdateKind`. Why: without it a Debug run classifies by reading HKCU, and a machine with no matching entry is portable.
 
 ## Open questions for the owner
 

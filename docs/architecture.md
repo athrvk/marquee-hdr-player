@@ -1242,8 +1242,8 @@ flowchart TD
   P -- yes --> OFFP[packaged: no check, no UI, update files ignored]
   P -- no --> D{Debug build?}
   D -- yes --> DEV{MARQUEE_DEV_UPDATE_FEED set?}
-  DEV -- no --> OFFD[debug: no check]
-  DEV -- yes --> FAKE[dev: the fake feed and dev-only files, never starts anything]
+  DEV -- no --> OFFD[debug without the dev feed: no check, logs update: off - debug build]
+  DEV -- yes --> FAKE[debug with the dev feed: checks at once against the fake folder, dev-only files, never starts anything]
   D -- no --> CM{check mode, --register,<br/>--unregister or a redirect?}
   CM -- yes --> OFFC[no check in this process]
   CM -- no --> K{HKCU Inno uninstall key<br/>InstallLocation = this exe's folder?}
@@ -1251,7 +1251,7 @@ flowchart TD
   K -- no --> PORT[portable: link to the release page]
 ```
 
-Only the installed and portable kinds ever send a request. The kind comes from `BuildKind.Classify` (the HKCU uninstall entry's
+Only the installed and portable kinds ever send a request. A Debug build never checks, except with the dev feed: then it checks at once against a folder on disk (no socket) and writes only dev files. The kind comes from `BuildKind.Classify` (the HKCU uninstall entry's
 `InstallLocation` against the exe's folder). The check runs at most once a day, and only after the user has been told: the
 disclosure (first-run card, or a notice at a calm moment) comes first, and checking starts at the next launch. The setup card's
 "Check GitHub for a new version" switch (`updateCheck` in `settings.json`) turns it off. An unreadable `settings.json` reads as off.
