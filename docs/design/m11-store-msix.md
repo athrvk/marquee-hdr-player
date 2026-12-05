@@ -987,3 +987,50 @@ registered or trusted, and nothing in `_Test\` was run.
 - `HasSource_agrees_with_LaunchArgs_Parse` also covers `--after-update` (K2).
 - `FirstLaunch.Argv` drops a lone `--` (or `--` and a blank) before adding `--` and the file, and keeps any flags before it.
 - `PackageFolder.Failure` joins the reasons with `; ` when both the folder and the family name fail.
+
+### Task 4: Set-Identity and the package check (2026-12-05)
+
+**`installer/msix/Set-Identity.ps1`** (`-Manifest -Out -Version [-Name] [-Publisher] [-PublisherDisplayName] [-DisplayName]`).
+- DOM only, saved UTF-8 without a BOM. It writes the three identity attributes, the two `Properties` texts and
+  `VisualElements/@DisplayName`. `Version` becomes `X.Y.Z.0`.
+- **Validate first, then all-or-nothing (R7).** Every non-blank supplied value is validated, even one that is then dropped, so a
+  typo in a repo variable fails the job instead of building placeholders. Then the three identity values count only when all are
+  non-blank after trimming.
+- A failure prints `identity: invalid (<field>)` to stderr and exits 1. It never prints a value. `Out` equal to `Manifest` or to the
+  committed manifest prints `identity: refusing to overwrite (Out)`.
+- **The output is not byte-identical to the input.** An XML writer cannot keep the whitespace inside a tag, so the multi-line
+  `<Package …>` start tag is written on one line. Everything else (comments, indentation, CRLF) is kept. "Equals the committed
+  manifest except Version" was checked on the canonical XML.
+
+**`installer/msix/Test-Package.ps1`** (`-PackageDir -Version -ExpectName -ExpectPublisher [-SourceManifest]`).
+- It opens the `.msixupload` and the `.msix` inside it in memory, as zips. Nothing is unpacked, installed or run, and `_Test\` is
+  never opened (only the top level of `PackageDir` is searched).
+- Each failure prints `package check: <what> (<field>)`, with no value. It runs every check, then exits 1. Success prints
+  `package check: ok (41 checks)`.
+- It covers: one upload with one `.msix` and no `.appxsym`; Identity (`Name`, `Publisher`, `Version`, `x64`), MinVersion,
+  `Executable`, `EntryPoint`, `runFullTrust` as the only capability, the alias, no `PackageDependency`; both associations with
+  their parameters and their type lists against the committed manifest (`-SourceManifest` defaults to it, found from the script's folder; an empty string skips the comparison); every logo under `Images\`; `Marquee.exe`, **`resources.pri`**
+  (the pinned PRI name), the 7 FFmpeg DLLs, `LICENSE.txt`, `THIRD-PARTY\FFmpeg\*.txt`, `Microsoft.WindowsAppRuntime.dll` and
+  `coreclr.dll`.
+- **N6:** no `.lib` and no `.pdb` anywhere in the `.msix` (`import library or symbol file in the package (payload)`). It guards
+  Task 1's payload-trim target, which hooks a private tooling target. It was exercised on a copy of the upload with a `.lib` added.
+
+**`MarqueeMsixOut` is normalised by the build.** `AppxPackageDir` is `$([MSBuild]::EnsureTrailingSlash('$(MarqueeMsixOut)'))`, so
+a value without the trailing backslash gives the same output folder (checked: a build with no trailing backslash wrote into the
+folder itself, with no stray sibling).
+
+**The clean MSIX build.** `bin` and `obj` of App and Core were deleted first, then the Task 1 command ran with
+`-clp:Summary -v:m`: `Build succeeded.`, `0 Warning(s)`, `0 Error(s)`. This is the first non-incremental proof of the 0-warning gate.
+
+**Verification cases** (invented values only, in `%TEMP%\marquee-m11\identity\`):
+
+| Case | Result |
+|---|---|
+| 1. no identity parameters, `-Version 1.2.3` | placeholder line, exit 0. Canonically equal to the committed manifest except `Version="1.2.3.0"` |
+| 2. `-Name` only | placeholder line. Read back: Name, Publisher, PublisherDisplayName and DisplayName are the placeholders (and `Marquee`), Version `1.2.3.0` |
+| 3. all three given, `-Publisher "   "` | placeholder line. Read back: the same as case 2 |
+| 4. the four invented values | `identity: set`. Read back exactly (the `&` is `&amp;` in the file). The output holds none of the four |
+| 5. `-Publisher Example`, `-Name ab`, `-Version 1.2`, `v1.2.3`, `1.2.70000` | each exit 1, naming only the field |
+| 6. `-Out` the committed manifest, `-Out` equal to `-Manifest` (also with `.\`) | each refused. `git status` shows the committed manifest unchanged |
+| 7. build with case 4's file at 1.2.3 | `package check: ok (41 checks)` (with and without the trailing backslash on the folder); `-ExpectName Example.Other` gives exit 1 and `package check: Identity does not match (Name)`; a copy of the `.msixupload` with its inner `.msix` entry deleted gives exit 1 and `package check: expected exactly one .msix in the upload (upload)`; a folder with no `.msixupload` gives exit 1 too |
+| 8. Task 3's placeholder build, with the placeholders | `package check: ok (41 checks)` |

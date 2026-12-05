@@ -34,7 +34,7 @@
   <PropertyGroup Condition="'$(MarqueePackaging)' == 'Msix'">
     <!-- The committed placeholder manifest; CI passes a copy with the identity filled in. -->
     <MarqueeManifest Condition="'$(MarqueeManifest)' == ''">Packaging\Package.appxmanifest</MarqueeManifest>
-    <!-- Where the .msixupload goes. It must end in a backslash. -->
+    <!-- Where the .msixupload goes. The build adds a trailing backslash when it is missing (the packaging tooling needs one). -->
     <MarqueeMsixOut Condition="'$(MarqueeMsixOut)' == ''">$(MSBuildProjectDirectory)\bin\AppPackages\</MarqueeMsixOut>
   </PropertyGroup>
   <PropertyGroup Condition="'$(MarqueePackaging)' == 'Msix'">
@@ -46,7 +46,7 @@
     <AppxBundle>Never</AppxBundle>
     <!-- Writes the .msixupload. -->
     <UapAppxPackageBuildMode>StoreUpload</UapAppxPackageBuildMode>
-    <AppxPackageDir>$(MarqueeMsixOut)</AppxPackageDir>
+    <AppxPackageDir>$([MSBuild]::EnsureTrailingSlash('$(MarqueeMsixOut)'))</AppxPackageDir>
     <!-- No .appxsym: it needs mspdbcmf.exe (Visual Studio's C++ tools), and the Store doesn't require symbols. -->
     <AppxSymbolPackageEnabled>false</AppxSymbolPackageEnabled>
     <!-- Keep the manifest's own TargetDeviceFamily (Windows 11 minimum); the default item would rewrite it from TargetPlatformMinVersion. -->
