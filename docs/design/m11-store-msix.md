@@ -959,3 +959,13 @@ dotnet publish src/Marquee.App/Marquee.App.csproj -c Release -r win-x64 -p:Platf
 
 **Package state.** `Get-AppxPackage *Marquee*` returned no packages before the builds and none after. Nothing was installed,
 registered or trusted, and nothing in `_Test\` was run.
+
+**Rebase re-run (38dccbe).** Task 1's two proofs were re-run on the rebased branch before Task 2.
+- **The MSIX build** (0.0.1, after deleting in and obj of App and Core) succeeded and wrote one .msixupload holding one .msix.
+- **Proof A, base 38dccbe (a temporary worktree) against the rebased tree, the workflow's exact publish: PASS.** 524 files in each,
+  0 added, missing or resized. Marquee.dll: 185 types and 10 non-version attributes, 0 differences. Marquee.Core.dll: 518 types
+  and 12 attributes, 0 differences (file-local path hashes ignored, as before).
+- **Proof B, strict (no hash replacement): PASS.** Proof A's working-tree Marquee.dll and Marquee.Core.dll against the unzipped
+  .msix: 0 differences for both, and Marquee.dll is byte-identical (equal SHA-256).
+- **Package state:** Get-AppxPackage *Marquee* before and after matched (no packages). Nothing was installed, registered or
+  trusted, and nothing in _Test\ was run. The temporary worktree was removed.
