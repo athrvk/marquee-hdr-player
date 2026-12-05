@@ -969,3 +969,21 @@ registered or trusted, and nothing in `_Test\` was run.
   .msix: 0 differences for both, and Marquee.dll is byte-identical (equal SHA-256).
 - **Package state:** Get-AppxPackage *Marquee* before and after matched (no packages). Nothing was installed, registered or
   trusted, and nothing in _Test\ was run. The temporary worktree was removed.
+
+### Task 2: the Core layer (2026-12-05)
+
+**Registry probe (read only).** Windows keeps a packaged default's AUMID where the plan expects it.
+- Of nine common file types probed, five had an `AppX` ProgId as the current choice (`UserChoiceLatest\ProgId`, with `UserChoice` also present).
+- Three of those five have `HKCU\Software\Classes\<ProgId>\Application\AppUserModelID` set, and it also resolves through the merged classes view. The other two have no `Application` key, so a packaged copy treats that case as "not the default".
+- No `HKLM` copy was found for any of them. Nothing was written, and no values are recorded here.
+- So the plan's read (`UserChoiceLatest`, else `UserChoice`, then the chosen ProgId's `Application\AppUserModelID` under `HKCU`) works, and no `AssocQueryString` fallback is needed.
+
+**Refinement of S14 (the null AUMID).** `Registration.IsM3uDefault(ownAumid)` follows the plan, not the spec's literal wording (pre-flight R5).
+- Packaged with a null or blank AUMID gives false. A packaged copy never counts the GitHub copy's `Marquee.m3u` choice as its own.
+- Every unpackaged result is unchanged, whatever AUMID is passed.
+
+**Decisions.**
+- `ForCurrentUser(bool dev = false, string? packageFolder = null)` is one method, not an overload pair (pre-flight 2, K1).
+- `HasSource_agrees_with_LaunchArgs_Parse` also covers `--after-update` (K2).
+- `FirstLaunch.Argv` drops a lone `--` (or `--` and a blank) before adding `--` and the file, and keeps any flags before it.
+- `PackageFolder.Failure` joins the reasons with `; ` when both the folder and the family name fail.

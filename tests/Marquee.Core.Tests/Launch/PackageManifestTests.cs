@@ -94,7 +94,7 @@ public class PackageManifestTests
     public void The_application_id_is_App()
     {
         var app = Assert.Single(Load().Descendants(Foundation + "Application"));
-        Assert.Equal("App", (string?)app.Attribute("Id"));
+        Assert.Equal(PackageIdentity.AppId, (string?)app.Attribute("Id"));
     }
 
     [Fact]

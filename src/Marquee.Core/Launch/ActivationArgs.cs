@@ -39,6 +39,16 @@ public static partial class ActivationArgs
         return unpackaged || parts[0].EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? parts[1..] : parts;
     }
 
+    /// <summary>
+    /// The arguments for a file activation: <c>--</c> and the first path, the shape of <c>Marquee.exe -- &lt;path&gt;</c>.
+    /// Empty when there is no path or the first is blank (only the first is ever played).
+    /// </summary>
+    public static string[] FromFile(IReadOnlyList<string?> paths)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        return paths.Count > 0 && !string.IsNullOrWhiteSpace(paths[0]) ? ["--", paths[0]!] : [];
+    }
+
     [LibraryImport("shell32.dll", EntryPoint = "CommandLineToArgvW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     private static partial IntPtr CommandLineToArgvW(string lpCmdLine, out int pNumArgs);
 

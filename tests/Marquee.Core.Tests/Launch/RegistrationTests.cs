@@ -374,4 +374,93 @@ public class RegistrationTests
         rig.Reg.Seed(VideoKey + @"\shell\open\command", null, $"\"{OtherExe}\" \"%1\"");
         Assert.Equal(RegistrationState.Missing, rig.Make().Check());
     }
+
+    private const string Aumid = "Marquee.Placeholder_1abc2def3ghj4!App";
+    private const string AppxProgId = "AppX0123456789abcdef0123456789abcdef";
+
+    private static void ChooseAppx(Rig rig, string aumid, bool latest = true)
+    {
+        rig.Reg.Seed(latest ? UserChoiceLatestKey : UserChoiceKey, "ProgId", AppxProgId);
+        rig.Reg.Seed(RegistrationEntries.ProgIdApplicationKey(AppxProgId), "AppUserModelID", aumid);
+    }
+
+    [Fact]
+    public void An_AppX_progid_with_our_AUMID_is_the_default()
+    {
+        var rig = new Rig();
+        ChooseAppx(rig, Aumid);
+        Assert.True(rig.Make(packaged: true).IsM3uDefault(Aumid));
+    }
+
+    [Fact]
+    public void Another_packages_AUMID_is_not()
+    {
+        var rig = new Rig();
+        ChooseAppx(rig, "Other.App_9zzzzzzzzzzzz!App");
+        Assert.False(rig.Make(packaged: true).IsM3uDefault(Aumid));
+    }
+
+    [Fact]
+    public void UserChoiceLatest_wins_over_UserChoice_when_packaged()
+    {
+        var rig = new Rig();
+        ChooseAppx(rig, Aumid, latest: true);
+        rig.Reg.Seed(UserChoiceKey, "ProgId", "VLC.m3u");
+        Assert.True(rig.Make(packaged: true).IsM3uDefault(Aumid));
+
+        var other = new Rig();
+        other.Reg.Seed(UserChoiceLatestKey, "ProgId", "VLC.m3u");
+        ChooseAppx(other, Aumid, latest: false);
+        Assert.False(other.Make(packaged: true).IsM3uDefault(Aumid));
+    }
+
+    [Fact]
+    public void UserChoice_is_read_when_UserChoiceLatest_is_absent()
+    {
+        var rig = new Rig();
+        ChooseAppx(rig, Aumid, latest: false);
+        Assert.True(rig.Make(packaged: true).IsM3uDefault(Aumid));
+    }
+
+    [Fact]
+    public void A_missing_Application_key_is_not_the_default()
+    {
+        var rig = new Rig();
+        rig.Reg.Seed(UserChoiceLatestKey, "ProgId", AppxProgId);
+        Assert.False(rig.Make(packaged: true).IsM3uDefault(Aumid));
+    }
+
+    [Fact]
+    public void A_GitHub_copys_choice_is_not_the_packaged_copys_default()
+    {
+        var rig = new Rig();
+        rig.Reg.Seed(UserChoiceKey, "ProgId", "Marquee.m3u");
+        Assert.False(rig.Make(packaged: true).IsM3uDefault(Aumid));
+        Assert.False(rig.Make(packaged: true).IsM3uDefault());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    public void Packaged_without_an_AUMID_is_not_the_default(string? aumid)
+    {
+        var rig = new Rig();
+        ChooseAppx(rig, Aumid);
+        Assert.False(rig.Make(packaged: true).IsM3uDefault(aumid));
+    }
+
+    [Fact]
+    public void Unpackaged_results_are_unchanged_whatever_the_AUMID()
+    {
+        var yes = new Rig();
+        yes.Reg.Seed(UserChoiceKey, "ProgId", "Marquee.m3u");
+        Assert.True(yes.Make().IsM3uDefault());
+        Assert.True(yes.Make().IsM3uDefault(Aumid));
+
+        var no = new Rig();
+        ChooseAppx(no, Aumid);
+        Assert.False(no.Make().IsM3uDefault(Aumid));
+        Assert.False(no.Make().IsM3uDefault());
+    }
 }

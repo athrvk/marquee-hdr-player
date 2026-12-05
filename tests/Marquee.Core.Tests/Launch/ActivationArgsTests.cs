@@ -70,4 +70,19 @@ public sealed class ActivationArgsTests
         Assert.Empty(ActivationArgs.FromLaunchArguments("\"Marquee.exe\"", unpackaged: false));
         Assert.Null(LaunchArgs.Parse([]).Source);
     }
+
+    [Fact]
+    public void FromFile_one_path() => Assert.Equal(["--", "clip.mkv"], ActivationArgs.FromFile(["clip.mkv"]));
+
+    [Fact]
+    public void FromFile_several_takes_the_first() => Assert.Equal(["--", "a.mkv"], ActivationArgs.FromFile(["a.mkv", "b.mkv"]));
+
+    [Fact]
+    public void FromFile_none_is_empty() => Assert.Empty(ActivationArgs.FromFile([]));
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("  ")]
+    public void An_empty_first_path_gives_no_source(string? first) => Assert.Empty(ActivationArgs.FromFile([first, "b.mkv"]));
 }
