@@ -110,6 +110,7 @@ static class Program
             if (AutoRegister && !installing) EnsureRegistered(services.Registration, exePath);
             if (TryRedirect(paths, flags) is { } exitCode)
             {
+                if (exitCode != 0 && update is not null && HandOffAfterFailedRedirect(update, launch, flags)) exitCode = 0;
                 AppLog.Close();
                 return exitCode;
             }
@@ -132,7 +133,12 @@ static class Program
                 _ = new App(launch, error, services);
             });
             // Only the in-process flag the window set starts an installer, never a record on disk. Before the log closes.
-            if (update?.InstallRequested is not null) UpdateLaunch.AfterWindow(update, Dev);
+            if (update?.InstallRequested is not null)
+            {
+                UpdateLaunch.AfterWindow(update, Dev);
+                // A hand-off write on an activation thread (under the single-instance lock) finishes before the process exits.
+                SingleInstance.FinishUpdate();
+            }
         }
         finally
         {
@@ -197,6 +203,27 @@ static class Program
             : "update: a launch arrived during the install, handed to the reopened Marquee");
         AppLog.Close();
         return 0;
+    }
+
+    /// <summary>
+    /// The redirect failed (its log is already decided): the Marquee it found may have been one that just committed an update and
+    /// exited, after this launch read <c>update.json</c> before the pending record was written. The same gate runs again; if an
+    /// install is now in progress, the source is written for the reopened Marquee and the launch exits 0. False when no install
+    /// runs or the write failed: the redirect's failure stands.
+    /// </summary>
+    static bool HandOffAfterFailedRedirect(UpdateServices update, LaunchArgs? launch, Flags flags)
+    {
+        if (UpdateHandoff.AtLaunch(update.Store.Load().Pending, flags.AfterUpdate, update.Probe) != LaunchRoute.HandOffAndExit) return false;
+        var source = launch?.Source;
+        if (!UpdateHandoff.HandOffAtLaunch(source, update.Handoff))
+        {
+            AppLog.Warn("update: the redirect failed during an install, and the hand-off failed too");
+            return false;
+        }
+        AppLog.Info(source is null
+            ? "update: the redirect failed during an install, no source to hand off"
+            : "update: the redirect failed during an install, handed to the reopened Marquee");
+        return true;
     }
 
     /// <summary>Release builds, every normal launch: registers only when missing or dead. Never stops the launch.</summary>

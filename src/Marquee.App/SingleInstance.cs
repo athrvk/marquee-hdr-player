@@ -128,7 +128,8 @@ static class SingleInstance
 
     /// <summary>
     /// <c>Main</c>, once the window has closed for an update: the one decision, under <c>Gate</c>. A source kept since
-    /// <see cref="PrepareUpdate"/> cancels the update (the key is released and the source relaunched). Otherwise the update is
+    /// <see cref="PrepareUpdate"/> cancels the update (the key is released and the source relaunched; when the key can't be
+    /// released, it and any later source go to <paramref name="handoff"/>, for the next launch with no source). Otherwise the update is
     /// committed: the key stays held until the process exits, and every later source goes to <paramref name="handoff"/> (called
     /// under <c>Gate</c>, so the newest always wins; false when the write failed). <see cref="CommitDecision.NotUpdating"/> when
     /// the window never prepared the update or the key is already gone: an installer must not start while a new launch could own
@@ -167,14 +168,33 @@ static class SingleInstance
                 _closingSource = null;
                 if (!_keyReleased)
                 {
-                    // A new Marquee would only redirect back to this one, which is exiting.
-                    AppLog.Warn("activation: a launch that arrived while closing is dropped (the key is still held)");
+                    // A new Marquee would only redirect back to this one, which is exiting. The source goes to the hand-off file
+                    // instead (no installer runs, so the next launch with no source of its own plays it), and so do later ones.
+                    _handoff = handoff;
+                    try
+                    {
+                        if (handoff(relaunch!)) AppLog.Info("activation: a launch that arrived while closing is kept in the hand-off file (the key is still held)");
+                        else AppLog.Warn("activation: a launch that arrived while closing is dropped (the key is still held, the hand-off failed)");
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Error($"activation: the hand-off failed: {ex.GetType().Name}: {ex.Message}");
+                    }
                     relaunch = null;
                 }
             }
         }
         if (relaunch is not null) Relaunch(relaunch);
         return decision;
+    }
+
+    /// <summary>
+    /// <c>Main</c>, last thing after the window closed for an update: takes <c>Gate</c> once, so a hand-off write in flight on an
+    /// activation thread (it runs under <c>Gate</c>) completes before the process exits.
+    /// </summary>
+    public static void FinishUpdate()
+    {
+        lock (Gate) { }
     }
 
     /// <summary>

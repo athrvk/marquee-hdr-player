@@ -39,6 +39,9 @@ public sealed partial class MainWindow
     int _cardGeneration;
     // The disclosure was shown (seeded from the store at startup, then set in memory: never a disk read on the UI thread).
     bool _noticeShown;
+    // The check was off at the first calm moment the disclosure was due: not shown, flag left unset, not asked again this session
+    // (the switch is read once, not at every calm moment; turning it on is done on the setup card, which is a disclosure itself).
+    bool _disclosureHeld;
     // A notice queued for the next calm moment ("Updated to Marquee X"), shown through the disclosure's gate.
     string? _updatedNotice;
     // Closes the open card when playback starts (edge-triggered: only states seen after it opened count).
@@ -176,11 +179,12 @@ public sealed partial class MainWindow
     /// <summary>
     /// At a calm spot (the ready screen, the Paused or the Finished card, with no card of the corner and no other notice), the
     /// queued "Updated to" notice, else the one-time disclosure: shown as a calm-only notice, the flag set and saved. Another
-    /// notice on screen makes it wait for the next such moment. Never while an item plays, never in a check mode.
+    /// notice on screen makes it wait for the next such moment. Never while an item plays, never in a check mode. The disclosure
+    /// says Marquee checks GitHub, so it never shows while the check is off: its flag stays unset (it shows once the check is on).
     /// </summary>
     void TryShowCalmNotices()
     {
-        if (_closed || Updates is null || (_noticeShown && _updatedNotice is null)) return;
+        if (_closed || Updates is not { } update || ((_noticeShown || _disclosureHeld) && _updatedNotice is null)) return;
         if (UpdateSurfaces.CalmSpot(_screen.State, ready: _ready is not null) is not { } spot) return;
         if (_updatedNotice is { } updated)
         {
@@ -188,6 +192,12 @@ public sealed partial class MainWindow
             _screen.ShowCalmNotice(updated, UpdateText.UpdatedLife);
             AppLog.Info($"update: notice \"{updated}\" shown ({Describe(spot)})");
             return; // the disclosure, if due, takes the next calm moment
+        }
+        if (!update.Switch.InEffect())
+        {
+            _disclosureHeld = true;
+            AppLog.Info("update: disclosure not shown (the check is off)");
+            return;
         }
         _noticeShown = true;
         _screen.ShowCalmNotice(UpdateText.DisclosureNotice, UpdateText.DisclosureLife);
