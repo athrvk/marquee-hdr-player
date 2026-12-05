@@ -27,10 +27,51 @@
   <ItemGroup>
     <ProjectReference Include="..\Marquee.Core\Marquee.Core.csproj" />
   </ItemGroup>
+  <!--
+    The Microsoft Store package (M11): -p:MarqueePackaging=Msix builds an unsigned x64 .msixupload from the same binaries.
+    Without the switch none of the groups below apply, and the project evaluates exactly as above. CONTRIBUTING.md has the command.
+  -->
+  <PropertyGroup Condition="'$(MarqueePackaging)' == 'Msix'">
+    <!-- The committed placeholder manifest; CI passes a copy with the identity filled in. -->
+    <MarqueeManifest Condition="'$(MarqueeManifest)' == ''">Packaging\Package.appxmanifest</MarqueeManifest>
+    <!-- Where the .msixupload goes. The build adds a trailing backslash when it is missing (the packaging tooling needs one). -->
+    <MarqueeMsixOut Condition="'$(MarqueeMsixOut)' == ''">$(MSBuildProjectDirectory)\bin\AppPackages\</MarqueeMsixOut>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(MarqueePackaging)' == 'Msix'">
+    <WindowsPackageType>MSIX</WindowsPackageType>
+    <GenerateAppxPackageOnBuild>true</GenerateAppxPackageOnBuild>
+    <!-- The Store signs it. -->
+    <AppxPackageSigningEnabled>false</AppxPackageSigningEnabled>
+    <!-- x64 only, no bundle. -->
+    <AppxBundle>Never</AppxBundle>
+    <!-- Writes the .msixupload. -->
+    <UapAppxPackageBuildMode>StoreUpload</UapAppxPackageBuildMode>
+    <AppxPackageDir>$([MSBuild]::EnsureTrailingSlash('$(MarqueeMsixOut)'))</AppxPackageDir>
+    <!-- No .appxsym: it needs mspdbcmf.exe (Visual Studio's C++ tools), and the Store doesn't require symbols. -->
+    <AppxSymbolPackageEnabled>false</AppxSymbolPackageEnabled>
+    <!-- Keep the manifest's own TargetDeviceFamily (Windows 11 minimum); the default item would rewrite it from TargetPlatformMinVersion. -->
+    <AppxAddDefaultTargetDeviceFamilyItem>false</AppxAddDefaultTargetDeviceFamilyItem>
+    <!-- WindowsAppSDKSelfContained and SelfContained stay true: the same runtime as the zip. -->
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MarqueePackaging)' == 'Msix'">
+    <AppxManifest Include="$(MarqueeManifest)" />
+    <!-- At Images\ in the package, where the manifest names them. -->
+    <Content Include="Packaging\Images\*.png" Link="Images\%(Filename)%(Extension)" />
+  </ItemGroup>
   <!-- The FFmpeg package's .lib import libraries (link-time only) come in with its native DLLs; they don't ship. -->
   <Target Name="ExcludeImportLibrariesFromPublish" AfterTargets="ComputeResolvedFilesToPublishList">
     <ItemGroup>
       <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Extension)' == '.lib'" />
+    </ItemGroup>
+  </Target>
+  <!--
+    The same for the MSIX, whose payload doesn't come from the publish list alone. The .pdb files never ship in a package either;
+    dropping them here also skips the symbols step, which warns when Visual Studio's mspdbcmf.exe isn't installed.
+  -->
+  <Target Name="ExcludeImportLibrariesFromPackage" AfterTargets="_ComputeAppxPackagePayload" Condition="'$(MarqueePackaging)' == 'Msix'">
+    <ItemGroup>
+      <AppxPackagePayload Remove="@(AppxPackagePayload)" Condition="'%(Extension)' == '.lib' or '%(Extension)' == '.pdb'" />
+      <AppxUploadPackagePayload Remove="@(AppxUploadPackagePayload)" Condition="'%(Extension)' == '.lib' or '%(Extension)' == '.pdb'" />
     </ItemGroup>
   </Target>
 </Project>

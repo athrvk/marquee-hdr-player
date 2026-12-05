@@ -67,7 +67,9 @@ sealed class UpdateServices
     /// The services, or null (logged as <c>update: off (packaged)</c> or <c>update: off (debug build)</c>) when this build never
     /// checks. Otherwise logs <c>update: kind=…</c>. Nothing is read or created before that decision.
     /// </summary>
-    public static UpdateServices? Create(AppPaths paths, bool debugBuild, string? exePath, Version assembly, SettingsStore settings)
+    /// <param name="packaged">Package identity, as <c>Main</c> read it once (M11).</param>
+    public static UpdateServices? Create(
+        AppPaths paths, bool packaged, bool debugBuild, string? exePath, Version assembly, SettingsStore settings)
     {
         // The dev feed exists only in a Debug build: a Release build never reads its variables or builds its handler.
         DevUpdateSeam? seam = null;
@@ -77,7 +79,6 @@ sealed class UpdateServices
         if (seam is not null) devHandler = new FolderFeedHandler(seam.FeedFolder);
 #endif
         // The packaged rule comes first, under the seam too (the seam never makes a packaged build check).
-        var packaged = PackageIdentity.HasIdentity();
         var kind = !packaged && seam?.Kind is { } forced
             ? forced
             : BuildKind.Classify(packaged, debugBuild && seam is null, exePath, new CurrentUserRegistry());

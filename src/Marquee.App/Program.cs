@@ -10,6 +10,7 @@ using Marquee.Core.Update;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
+using Windows.ApplicationModel.Activation;
 
 namespace Marquee.App;
 
@@ -22,16 +23,15 @@ namespace Marquee.App;
 /// </summary>
 static class Program
 {
-    // Only these differ between Debug and Release; the code that reads them is compiled (and type-checked) in both.
+    // Only these differ between Debug and Release; the code that reads them is compiled (and type-checked) in both. The
+    // instance key comes from InstanceKeys.For(Dev, packaged): a dev build never swallows the installed player's launches, and a
+    // Store copy and a GitHub copy never redirect into each other.
 #if DEBUG
-    /// <summary>A dev build never swallows the installed player's launches, or the other way round.</summary>
-    static readonly string InstanceKey = "Marquee-Dev";
     /// <summary>Debug builds never write the per-user registration on launch.</summary>
     static readonly bool AutoRegister = false;
     /// <summary>Session logs are <c>marquee-dev_…</c>, rotated apart from the installed player's.</summary>
     static readonly bool Dev = true;
 #else
-    static readonly string InstanceKey = "Marquee";
     static readonly bool AutoRegister = true;
     static readonly bool Dev = false;
 #endif
@@ -46,30 +46,52 @@ static class Program
     {
         WinRT.ComWrappersSupport.InitializeComWrappers();
 
-        var paths = AppPaths.ForCurrentUser(Dev);
+        // M11: package identity, read once (after the COM wrappers: the package folder and the activation below call WinRT) and
+        // passed down. Every difference between a Store copy and a GitHub copy follows from this flag.
+        var packaged = PackageIdentity.HasIdentity();
+
+        // Kept in memory until this process knows it plays (then written first), or dropped (see AppLog). The start line comes
+        // first, so a Store copy's "(store)" leads the session's lines.
+        var version = AssemblyVersion();
+        AppLog.Info(BuildLabel.StartLine(version, packaged, args.Length));
+
+        string? aumid = null;
+        string? packageFolder = null;
+        if (packaged)
+        {
+            var family = PackageIdentity.FamilyName();
+            aumid = family is null ? null : PackageIdentity.Aumid(family);
+            var folder = AppPaths.ResolvePackageFolder(
+                () => Windows.Storage.ApplicationData.Current.LocalFolder.Path,
+                () => family,
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Path.GetTempPath());
+            packageFolder = folder.Path;
+            LogPackageFolder(folder);
+        }
+        // Nothing touches a path before this: a packaged build never reads or writes %LOCALAPPDATA%\Marquee.
+        var paths = AppPaths.ForCurrentUser(Dev, packageFolder);
+
+        var argv = packaged ? FirstSource(args) : args;
         LaunchArgs? launch = null;
         string? error = null;
         try
         {
-            launch = LaunchArgs.Parse(args);
+            launch = LaunchArgs.Parse(argv);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidDataException or IOException
                                        or UnauthorizedAccessException or NotSupportedException)
         {
             error = ex.Message; // shown on the error card
         }
-        var flags = launch is not null ? Flags.From(launch) : Flags.Scan(args);
-
-        // Kept in memory until this process knows it plays (then written first), or dropped (see AppLog).
-        var version = AssemblyVersion();
-        AppLog.Info($"marquee {version}, args: {args.Length} argument(s)");
+        var flags = launch is not null ? Flags.From(launch) : Flags.Scan(argv);
         if (error is not null) AppLog.Error($"launch args: {error}");
 
         var exePath = Environment.ProcessPath;
         var services = new AppServices(
             paths,
             new FirstRunStore(paths.FirstRunState, AppLog.Info),
-            new Registration(new CurrentUserRegistry(), exePath ?? "", File.Exists, PackageIdentity.HasIdentity(),
+            new Registration(new CurrentUserRegistry(), exePath ?? "", File.Exists, packaged,
                 ShellNotify.AssociationsChanged, AppLog.Info),
             version,
             // One of each per process: each owns an HttpClient. Their log lines come from worker threads (AppLog is locked).
@@ -79,7 +101,9 @@ static class Program
             // Read on first use (on a worker, when an item opens), never at startup.
             new ResumeStore(paths.ResumeStore, TimeProvider.System, AppLog.Info),
             // Read at the first open of the launch (on a worker), written when an audio offset change settles.
-            new SettingsStore(paths.Settings, AppLog.Info));
+            new SettingsStore(paths.Settings, AppLog.Info),
+            packaged,
+            aumid);
 
         // Run and exit: no XAML, no window, never redirected. No log file unless --log.
         if (flags.Register || flags.Unregister)
@@ -91,7 +115,7 @@ static class Program
         }
 
         // Only where it acts (ruling U16): never in a registration mode (above) or a check mode.
-        var update = flags.CheckMode ? null : UpdateServices.Create(paths, Dev, exePath, AssemblyVersionValue(), services.Settings);
+        var update = flags.CheckMode ? null : UpdateServices.Create(paths, packaged, Dev, exePath, AssemblyVersionValue(), services.Settings);
         services = services with { Update = update };
 
         if (flags.CheckMode)
@@ -108,7 +132,7 @@ static class Program
             // A failed hand-off write carries on as no install in progress (the design's failure row), but never writes the
             // registration while an install may be copying files (R-E).
             if (AutoRegister && !installing) EnsureRegistered(services.Registration, exePath);
-            if (TryRedirect(paths, flags) is { } exitCode)
+            if (TryRedirect(paths, flags, InstanceKeys.For(Dev, packaged), packaged) is { } exitCode)
             {
                 if (exitCode != 0 && update is not null && HandOffAfterFailedRedirect(update, launch, flags)) exitCode = 0;
                 AppLog.Close();
@@ -145,6 +169,59 @@ static class Program
             AppLog.Close(); // after the window's teardown lines
         }
         return 0;
+    }
+
+    /// <summary>
+    /// Which answer gave a packaged build its data folder. The failure text is an exception type name or a short reason, never a
+    /// path, and the line goes through the session log's masking like every other.
+    /// </summary>
+    static void LogPackageFolder(PackageFolder folder)
+    {
+        switch (folder.Source)
+        {
+            case PackageFolderSource.ApplicationData:
+                AppLog.Info("paths: packaged, LocalState");
+                break;
+            case PackageFolderSource.FamilyName:
+                AppLog.Warn($"paths: packaged, LocalState from the family name (ApplicationData failed: {folder.Failure})");
+                break;
+            default:
+                AppLog.Warn($"paths: packaged, no package folder ({folder.Failure}), using the temp folder");
+                break;
+        }
+    }
+
+    /// <summary>
+    /// A packaged cold launch (spec S4): <paramref name="args"/> when they carry a source; otherwise a File activation's first path
+    /// (the user opened a file with Marquee, or Stremio's playlist came through the manifest's association), after the flags
+    /// given. A launch with no source and no file (the Start menu) keeps <paramref name="args"/> and opens the ready screen. A
+    /// failure to read the activation is logged and keeps <paramref name="args"/>.
+    /// </summary>
+    static string[] FirstSource(string[] args)
+    {
+        if (FirstLaunch.HasSource(args)) return args;
+        try
+        {
+            var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
+            var kind = activation.Kind switch
+            {
+                ExtendedActivationKind.Launch => LaunchKind.Launch,
+                ExtendedActivationKind.File => LaunchKind.File,
+                _ => LaunchKind.Other,
+            };
+            IReadOnlyList<string?> files = [];
+            if (kind == LaunchKind.File && activation.Data is IFileActivatedEventArgs file)
+            {
+                files = SingleInstance.FilePaths(file);
+                AppLog.Info($"activation: file, {files.Count} item(s) (first launch)");
+            }
+            return FirstLaunch.Argv(args, kind, files);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"activation: the first launch's activation could not be read: {ex.GetType().Name}: {ex.Message}");
+            return args;
+        }
     }
 
     /// <summary><c>--register</c> / <c>--unregister</c>: 0 when done, non-zero when it failed (the installer reads it).</summary>
@@ -249,16 +326,16 @@ static class Program
     /// this launch's activation to the running Marquee. A failure to take the key runs this launch on its own. A launch
     /// that redirects writes no log (the running Marquee logs the activation) unless <c>--log</c>, which gives it its own file.
     /// </summary>
-    static int? TryRedirect(AppPaths paths, Flags flags)
+    static int? TryRedirect(AppPaths paths, Flags flags, string key, bool packaged)
     {
         AppInstance owner;
         try
         {
-            owner = AppInstance.FindOrRegisterForKey(InstanceKey);
+            owner = AppInstance.FindOrRegisterForKey(key);
             if (owner.IsCurrent)
             {
-                AppLog.Info($"single instance: this process owns \"{InstanceKey}\"");
-                SingleInstance.Listen(AppInstance.GetCurrent());
+                AppLog.Info($"single instance: this process owns \"{key}\"");
+                SingleInstance.Listen(AppInstance.GetCurrent(), packaged);
                 return null;
             }
         }
@@ -269,7 +346,7 @@ static class Program
         }
         if (flags.Log) AppLog.Init(paths.Logs, detailed: true, Dev);
         else AppLog.Discard();
-        return Redirect(owner);
+        return Redirect(owner, key);
     }
 
     /// <summary>
@@ -277,9 +354,9 @@ static class Program
     /// async redirect runs on a worker while the STA thread waits in <c>CoWaitForMultipleObjects</c> (which keeps COM
     /// calls flowing), never blocking on the operation itself.
     /// </summary>
-    static int Redirect(AppInstance owner)
+    static int Redirect(AppInstance owner, string key)
     {
-        AppLog.Info($"activation: another Marquee (pid {owner.ProcessId}) owns \"{InstanceKey}\", redirecting");
+        AppLog.Info($"activation: another Marquee (pid {owner.ProcessId}) owns \"{key}\", redirecting");
         try
         {
             // This launch may set the foreground (the user just started it); let the running Marquee take it.

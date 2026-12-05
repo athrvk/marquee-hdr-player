@@ -23,6 +23,9 @@ public static class RegistrationEntries
     /// <summary>Windows 11 24H2+: the current choice is the <c>ProgId</c> value of this subkey (read only).</summary>
     internal const string UserChoiceLatestKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.m3u\UserChoiceLatest\ProgId";
 
+    /// <summary>A packaged app's ProgId carries its AUMID here (value <c>AppUserModelID</c>), read only.</summary>
+    internal static string ProgIdApplicationKey(string progId) => @"Software\Classes\" + progId + @"\Application";
+
     internal static string OpenWithProgidsKey(string fileType) => @"Software\Classes\" + fileType + @"\OpenWithProgids";
 
     /// <summary>Every row for <paramref name="exePath"/> (full path). No environment variables in any value.</summary>

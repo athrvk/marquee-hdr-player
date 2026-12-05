@@ -14,7 +14,7 @@ public enum RegistrationState
 
 /// <summary>
 /// Per-user (HKCU) registration of Marquee as a .m3u and video-file handler. Never touches <c>UserChoice</c> or <c>UserChoiceLatest</c> (read only) or any
-/// other app's values. A packaged build is registered by its manifest, so it writes nothing.
+/// other app's values. A packaged build is registered by its manifest, so it writes nothing, and its default check compares AUMIDs.
 /// </summary>
 public sealed class Registration(
     IRegistryWriter registry,
@@ -126,11 +126,20 @@ public sealed class Registration(
     /// <summary>
     /// True when Windows' chosen .m3u handler is Marquee. Reads (never writes) <c>UserChoiceLatest\ProgId</c> first
     /// (Windows 11 24H2+), and <c>UserChoice</c>'s ProgId only when UserChoiceLatest has none.
+    /// <para>Unpackaged: the choice names our ProgId (<c>Marquee.m3u</c>). Packaged: the chosen ProgId's
+    /// <c>Application\AppUserModelID</c> must be <paramref name="ownAumid"/>; with no AUMID the answer is false, and the GitHub
+    /// copy's <c>Marquee.m3u</c> choice is never taken for ours.</para>
     /// </summary>
-    public bool IsM3uDefault()
+    public bool IsM3uDefault(string? ownAumid = null)
     {
         var progId = registry.GetString(RegistrationEntries.UserChoiceLatestKey, "ProgId")
             ?? registry.GetString(RegistrationEntries.UserChoiceKey, "ProgId");
+        if (packaged)
+        {
+            if (string.IsNullOrWhiteSpace(ownAumid) || string.IsNullOrWhiteSpace(progId)) return false;
+            var chosen = registry.GetString(RegistrationEntries.ProgIdApplicationKey(progId), "AppUserModelID");
+            return string.Equals(chosen, ownAumid, StringComparison.OrdinalIgnoreCase);
+        }
         return string.Equals(progId, RegistrationEntries.ProgId, StringComparison.OrdinalIgnoreCase)
             || string.Equals(progId, @"Applications\Marquee.exe", StringComparison.OrdinalIgnoreCase);
     }

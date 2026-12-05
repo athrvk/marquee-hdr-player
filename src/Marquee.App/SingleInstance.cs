@@ -43,14 +43,27 @@ static class SingleInstance
     // Update mode: prepared and not yet decided; and, once committed, where a source goes instead of a relaunch.
     static bool _updatePrepared, _keyKeptLogged;
     static Func<string, bool>? _handoff;
-    // Unpackaged (no package identity): a redirected Launch activation's arguments are the whole command line, exe first.
-    static readonly bool Unpackaged = !PackageIdentity.HasIdentity();
+    // Package identity, from Main. Unpackaged, a redirected Launch activation's arguments are the whole command line, exe first;
+    // packaged (the alias), only the arguments. Set before any activation can arrive; read on the activation thread.
+    static volatile bool _packaged;
 
-    /// <summary>From Main, once this process owns the instance key.</summary>
-    public static void Listen(AppInstance current)
+    /// <summary>From Main, once this process owns the instance key. <paramref name="packaged"/> is Main's one identity read.</summary>
+    public static void Listen(AppInstance current, bool packaged)
     {
-        lock (Gate) _listening = true;
+        lock (Gate)
+        {
+            _packaged = packaged;
+            _listening = true;
+        }
         current.Activated += OnActivated;
+    }
+
+    /// <summary>A File activation's paths, in order (only the first is ever played).</summary>
+    public static IReadOnlyList<string?> FilePaths(IFileActivatedEventArgs file)
+    {
+        var paths = new string?[file.Files.Count];
+        for (var i = 0; i < paths.Length; i++) paths[i] = file.Files[i].Path;
+        return paths;
     }
 
     /// <summary>The window is closing (UI thread, first thing in its teardown): later sources are kept for a relaunch.</summary>
@@ -378,6 +391,7 @@ static class SingleInstance
             {
                 // An unpackaged launch's Arguments is the whole command line, the exe included. Never log the URL.
                 var raw = launch.Arguments ?? "";
+                var unpackaged = !_packaged;
                 // Once per process: what the redirected command line looks like (its length, and whether argv[0] ends in .exe;
                 // unpackaged, argv[0] is the exe however it was typed, and is dropped either way).
                 if (Interlocked.Exchange(ref _formatLogged, 1) == 0)
@@ -385,17 +399,16 @@ static class SingleInstance
                     var parts = ActivationArgs.Split(raw);
                     var exeFirst = parts.Length > 0 && parts[0].EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
                     AppLog.Info($"activation: launch arguments, {raw.Length} chars, argv[0] " +
-                        $"{(exeFirst ? "ends in .exe" : "does not end in .exe")}{(Unpackaged ? " (unpackaged: dropped)" : "")}");
+                        $"{(exeFirst ? "ends in .exe" : "does not end in .exe")}{(unpackaged ? " (unpackaged: dropped)" : "")}");
                 }
-                argv = ActivationArgs.FromLaunchArguments(raw, Unpackaged);
+                argv = ActivationArgs.FromLaunchArguments(raw, unpackaged);
                 break;
             }
             case ExtendedActivationKind.File when e.Data is IFileActivatedEventArgs file:
             {
-                var path = file.Files.Count > 0 ? file.Files[0].Path : null;
                 AppLog.Info($"activation: file, {file.Files.Count} item(s)");
-                // After "--", so a path is never read as a flag.
-                argv = string.IsNullOrEmpty(path) ? [] : ["--", path];
+                // "--" and the first path, so a path is never read as a flag.
+                argv = ActivationArgs.FromFile(FilePaths(file));
                 break;
             }
             default:

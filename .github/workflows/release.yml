@@ -5,6 +5,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version for the msix job (X.Y.Z)'
+        type: string
+        default: '0.0.1'
 
 jobs:
   test:
@@ -179,3 +184,119 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --draft --title "Marquee $($env:GITHUB_REF_NAME.TrimStart('v'))"
+
+  # The Store upload (M11). Tags and manual runs only, never pull requests. It needs only `test`, so an MSIX failure never
+  # blocks the GitHub draft. The .msixupload is a workflow artifact for the owner's Partner Center submission; it is never
+  # signed and never attached to the GitHub Release.
+  msix:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    # A hung build or appcert never holds a runner for the default 6 hours.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      # A manual run takes the input (even on a tag ref); otherwise the tag, by the package job's rule.
+      - name: Version
+        shell: pwsh
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            if ($env:DISPATCH_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "Version input '$env:DISPATCH_VERSION' is not X.Y.Z" }
+            $v = $env:DISPATCH_VERSION
+          } elseif ($env:GITHUB_REF -like 'refs/tags/v*') {
+            if ($env:GITHUB_REF_NAME -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { throw "Tag '$env:GITHUB_REF_NAME' is not vX.Y.Z" }
+            $v = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+          } else {
+            throw 'The msix job runs on a vX.Y.Z tag or a manual run only'
+          }
+          "VERSION=$v" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      # The identity comes from repo variables (Settings > Secrets and variables > Actions > Variables). Any of the first three
+      # unset gives the placeholders and an artifact name ending in -placeholder-not-for-upload. No script here echoes a value.
+      - name: Identity
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+          MSIX_DISPLAY_NAME: ${{ vars.MSIX_DISPLAY_NAME }}
+        run: |
+          $global:LASTEXITCODE = 0
+          $out = @(& ./installer/msix/Set-Identity.ps1 -Manifest src/Marquee.App/Packaging/Package.appxmanifest `
+            -Out (Join-Path $env:RUNNER_TEMP 'Package.appxmanifest') -Version $env:VERSION `
+            -Name "$env:MSIX_IDENTITY_NAME" -Publisher "$env:MSIX_PUBLISHER" `
+            -PublisherDisplayName "$env:MSIX_PUBLISHER_DISPLAY_NAME" -DisplayName "$env:MSIX_DISPLAY_NAME")
+          if ($LASTEXITCODE -ne 0) { throw "Set-Identity failed (exit $LASTEXITCODE)" }
+          if ($out.Count -ne 1) { throw 'Set-Identity printed an unexpected output' }
+          if ($out[0] -ceq 'identity: set') {
+            # Set-Identity trims what it writes, so the check expects the trimmed values.
+            $suffix = ''
+            $name = $env:MSIX_IDENTITY_NAME.Trim()
+            $publisher = $env:MSIX_PUBLISHER.Trim()
+          } elseif ($out[0] -ceq 'identity: placeholder (not for upload)') {
+            $suffix = '-placeholder-not-for-upload'
+            $name = 'Marquee.Placeholder'
+            $publisher = 'CN=Marquee Placeholder'
+          } else {
+            throw 'Set-Identity printed an unexpected line'
+          }
+          Write-Host $out[0]
+          "MSIX_SUFFIX=$suffix", "EXPECT_NAME=$name", "EXPECT_PUBLISHER=$publisher" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      # The command recorded in CONTRIBUTING.md ("Store package (MSIX)"), with the filled manifest and the version as package passes it.
+      - name: Build the Store upload
+        shell: pwsh
+        run: |
+          dotnet publish src/Marquee.App/Marquee.App.csproj -c Release -r win-x64 -p:Platform=x64 -p:MarqueePackaging=Msix `
+            -p:MarqueeManifest=$env:RUNNER_TEMP\Package.appxmanifest -p:MarqueeMsixOut=$env:RUNNER_TEMP\msix\ `
+            -p:Version=$env:VERSION -p:AssemblyVersion="$env:VERSION.0" -p:FileVersion="$env:VERSION.0"
+          if ($LASTEXITCODE -ne 0) { throw 'dotnet publish (MSIX) failed' }
+
+      # Reads the upload and its .msix in memory. Never opens the *_Test folder the same build writes.
+      - name: Check the package
+        shell: pwsh
+        run: |
+          $global:LASTEXITCODE = 0
+          ./installer/msix/Test-Package.ps1 -PackageDir (Join-Path $env:RUNNER_TEMP 'msix') -Version $env:VERSION `
+            -ExpectName $env:EXPECT_NAME -ExpectPublisher $env:EXPECT_PUBLISHER
+          if ($LASTEXITCODE -ne 0) { throw "The package check failed (exit $LASTEXITCODE)" }
+
+      # Uploaded before WACK, so a slow or hung WACK step never blocks the Store package.
+      - name: Upload the Store package
+        uses: actions/upload-artifact@v7
+        with:
+          name: Marquee-${{ env.VERSION }}-store-x64${{ env.MSIX_SUFFIX }}
+          path: ${{ runner.temp }}/msix/*.msixupload
+          retention-days: 30
+          if-no-files-found: error
+
+      # Best effort (S17): a self-signed copy is installed, tested and removed. The uploaded package itself is never signed.
+      # The step timeout keeps a hung appcert from eating the job's timeout before the WACK report upload.
+      - name: WACK (best effort)
+        continue-on-error: true
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $upload = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'msix') -Filter *.msixupload -File)
+          if ($upload.Count -ne 1) { throw 'Expected exactly one .msixupload' }
+          $global:LASTEXITCODE = 0
+          ./installer/msix/Invoke-Wack.ps1 -Upload $upload[0].FullName -Publisher $env:EXPECT_PUBLISHER -Out (Join-Path $env:RUNNER_TEMP 'wack')
+          if ($LASTEXITCODE -ne 0) { throw "WACK reported a problem (exit $LASTEXITCODE)" }
+
+      - name: Upload the WACK report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Marquee-${{ env.VERSION }}-wack
+          path: ${{ runner.temp }}/wack
+          retention-days: 30
+          if-no-files-found: ignore
