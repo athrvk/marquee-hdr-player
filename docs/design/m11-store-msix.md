@@ -890,8 +890,8 @@ dotnet publish src/Marquee.App/Marquee.App.csproj -c Release -r win-x64 -p:Platf
   [-p:MarqueeManifest=<file>] [-p:MarqueeMsixOut=<folder>\] -p:Version=X.Y.Z -p:AssemblyVersion=X.Y.Z.0 -p:FileVersion=X.Y.Z.0
 ```
 
-- `MarqueeMsixOut` must end in `\`. Its default is `src/Marquee.App/bin/AppPackages/`. Pass it unquoted, or quoted without a
-  trailing `\"`, which would escape the quote.
+- `MarqueeMsixOut` needs no trailing `\`: since Task 4 the build adds one. Its default is `src/Marquee.App/bin/AppPackages/`.
+  Pass it unquoted, or quoted without a trailing `\"`, which would escape the quote.
 - **The output** is named after the project, not `Marquee_…` (C13). The upload is `Marquee.App_X.Y.Z.0_x64.msixupload`, and it
   holds one entry, `Marquee.App_X.Y.Z.0_x64.msix`.
   - The same build also writes `Marquee.App_X.Y.Z.0_x64_Test\`: a sideload `.msix`, `Install.ps1` and `Add-AppDevPackage.ps1` (R1).
@@ -1034,3 +1034,59 @@ folder itself, with no stray sibling).
 | 6. `-Out` the committed manifest, `-Out` equal to `-Manifest` (also with `.\`) | each refused. `git status` shows the committed manifest unchanged |
 | 7. build with case 4's file at 1.2.3 | `package check: ok (41 checks)` (with and without the trailing backslash on the folder); `-ExpectName Example.Other` gives exit 1 and `package check: Identity does not match (Name)`; a copy of the `.msixupload` with its inner `.msix` entry deleted gives exit 1 and `package check: expected exactly one .msix in the upload (upload)`; a folder with no `.msixupload` gives exit 1 too |
 | 8. Task 3's placeholder build, with the placeholders | `package check: ok (41 checks)` |
+
+### Task 5: the `msix` CI job (2026-12-05)
+
+**The job.** `msix` in `.github/workflows/release.yml`: `needs: test`, tags and `workflow_dispatch` only (never pull requests),
+`windows-2025`, `contents: read`, and `timeout-minutes: 60` (pre-flight K10). `workflow_dispatch` gained `inputs.version`
+(default `0.0.1`).
+- **The other jobs are unchanged** (pre-flight N5: since M10 the version step and the publish are in `package`, not `release`). The
+  diff has two hunks, both pure additions: the dispatch input, and `msix` appended after `release`. `msix` never needs `package` or
+  `release`, so an MSIX failure never blocks the GitHub draft.
+- **Actions** are pinned as the other jobs pin them: `checkout@v7`, `setup-dotnet@v6`, `upload-artifact@v7`. Those were the latest
+  majors when checked (`gh release view`).
+- **Version:** a manual run takes the input, even on a tag ref (K8); it must match `^\d+\.\d+\.\d+$` and reaches the script
+  through `env:`, never inside the `run:` body. Otherwise the tag, by `package`'s `vX.Y.Z` rule.
+- **Identity:** `Set-Identity.ps1` with the four repo variables through `env:`. Its one line sets `MSIX_SUFFIX` (empty, or
+  `-placeholder-not-for-upload`), and `EXPECT_NAME` and `EXPECT_PUBLISHER` (the placeholders, or the variables trimmed as
+  Set-Identity trims them). No `run:` body echoes a value. The runner shows `env:` values in its step headers, as the spec accepts.
+- **Build:** the command in `CONTRIBUTING.md`, with `MarqueeManifest` and `MarqueeMsixOut` both absolute under `RUNNER_TEMP`
+  (`MarqueeMsixOut` unquoted), and the version properties exactly as `package` passes them.
+- **Check:** `Test-Package.ps1` against the expected identity and version.
+- **WACK:** `continue-on-error`, plus a 30-minute step timeout, so a hung `appcert` can't use up the job's timeout before the upload.
+- **Artifacts:** `Marquee-X.Y.Z-store-x64[-placeholder-not-for-upload]` (the top-level `*.msixupload` only, never `_Test\`;
+  `if-no-files-found: error`) and `Marquee-X.Y.Z-wack` (`if: always()`, `if-no-files-found: ignore`). Both are kept 30 days (S21).
+  There is no `gh release` and no `contents: write`.
+- **Not on pull requests,** so a PR's CI only shows `msix` as skipped. Its first real run is a manual run of the Release workflow on
+  the branch, or the first tag.
+
+**`installer/msix/Invoke-Wack.ps1 -Upload -Publisher -Out`.**
+- Its first statement after `param` refuses to run unless `GITHUB_ACTIONS` is `true`: it prints `WACK: refusing to run outside CI
+  (it installs a package and trusts a certificate)` and exits 2.
+- Then the spec's step 5 in order. With no `appcert.exe` under the App Certification Kit it prints `WACK: not on this runner`, adds
+  that to the step summary, and exits 0. `signtool` is the newest Windows SDK one, else the restored BuildTools package's.
+- The `.msix` copy, the PFX and the `.cer` live in a work folder under `RUNNER_TEMP`, never in `-Out`, which is uploaded. The
+  certificate has the code-signing EKU and a one-day life; the random PFX password is masked in the log. Only the copy is signed.
+- `finally` removes every package of that name that wasn't there before the run, the certificate from `CurrentUser\My` and
+  `LocalMachine\TrustedPeople` (by thumbprint), and the work folder.
+- The report is parsed defensively (`OVERALL_RESULT` anywhere, each `TEST`'s `RESULT` as a child or an attribute). The summary lists
+  every failed test. The two known optional ones are **matched by name** ("blocked executables"; winmd, metadata or GUID), which is
+  unverified until the first CI report. Anything else is called out. Exit 0 only for a `PASS` with no failure but the known ones.
+
+**`CONTRIBUTING.md`.** The Store step is **6** and winget is **7**: the spec's "7" and "8" were off by one (pre-flight R8, K11).
+The intro names the Store upload. The "must end in `\`" wording is corrected there and in Task 1's note above.
+
+**Checks run locally.**
+- **Parsers:** `Invoke-Wack.ps1` with the PowerShell parser (0 errors); `release.yml` with PyYAML (`actionlint` isn't installed). The
+  parsed `msix` job has the keys above, and its steps the shells, conditions and artifact settings above.
+- **The guard:** `pwsh -File installer/msix/Invoke-Wack.ps1 -Upload x -Publisher x -Out x` with `GITHUB_ACTIONS` unset printed the
+  refusing line and exited 2. No `x` folder was created. This was the only local run of the script.
+- **The dry run** of Version, Identity, Build and Check (never WACK): each `run:` body taken from the parsed YAML, run in a fresh
+  `pwsh` in the repo root, with `GITHUB_ENV` a temp file read back between steps, `RUNNER_TEMP` under `%TEMP%\marquee-m11\`, a
+  manual run with `0.0.2`, every `MSIX_*` unset, and `bin` and `obj` of App and Core deleted first. Result:
+  `identity: placeholder (not for upload)`, the build wrote `Marquee.App_0.0.2.0_x64.msixupload`, `package check: ok (41 checks)`,
+  and `MSIX_SUFFIX=-placeholder-not-for-upload`, so the artifact name is `Marquee-0.0.2-store-x64-placeholder-not-for-upload`.
+- **The Version and Identity bodies alone:** a manual run on a tag ref took the input; a tag push gave the tag's version; an input
+  of `1.2` failed. Four invented values gave `identity: set`, an empty suffix and the trimmed name; an invalid publisher failed with
+  `identity: invalid (Publisher)`.
+- `Get-AppxPackage *Marquee*` found no packages before or after. Nothing was installed, signed or trusted, and WACK never ran here.

@@ -24,7 +24,8 @@ dotnet publish src/Marquee.App/Marquee.App.csproj -c Release -r win-x64 -p:Platf
   [-p:MarqueeManifest=<file>] [-p:MarqueeMsixOut=<folder>\] -p:Version=X.Y.Z -p:AssemblyVersion=X.Y.Z.0 -p:FileVersion=X.Y.Z.0
 ```
 
-- **The default output** is `src/Marquee.App/bin/AppPackages/`. `MarqueeMsixOut` must end in `\`.
+- **The default output** is `src/Marquee.App/bin/AppPackages/`. `MarqueeMsixOut` needs no trailing `\`: the build adds one. If you quote it,
+  don't end it with `\"`, which escapes the quote.
 - **The manifest** is `src/Marquee.App/Packaging/Package.appxmanifest`. Its identity is a placeholder and stays one: a real identity
   goes into a copy, passed with `MarqueeManifest`.
 - **The logos** under `Packaging/Images/` are made by `installer/msix/New-PackageAssets.ps1`. Run it by hand when the icon changes.
@@ -56,7 +57,8 @@ the details.
 
 ## Releasing
 
-Releases are cut from a tag. The `Release` workflow builds the zip, the per-user installer and `SHA256SUMS` into a **draft** GitHub Release.
+Releases are cut from a tag. The `Release` workflow builds the zip, the per-user installer and `SHA256SUMS` into a **draft** GitHub Release,
+and, as a workflow artifact, the Store upload.
 
 1. Run the full local suite, `Playback` tests included: `dotnet test tests/Marquee.Core.Tests -c Release`. It must show 0 failed and 0 skipped.
 2. Owner acceptance is done (see `docs/acceptance/`).
@@ -68,7 +70,8 @@ Releases are cut from a tag. The `Release` workflow builds the zip, the per-user
    - To stop a bad release, unpublish it (back to a draft or delete it). `/releases/latest` falls back to the previous release.
    - The `Release` workflow's install check (a silent install and uninstall on the runner, checking the uninstall entry and the files) now
      runs on every PR as well as on a tag, so a broken installer is caught before a release. Update mode is not run there; it is owner check 3.
-6. After the first release, submit to winget with `wingetcreate new` (owner).
+6. Store: from the tag's workflow run, download `Marquee-X.Y.Z-store-x64` and submit it in Partner Center (owner).
+7. After the first release, submit to winget with `wingetcreate new` (owner).
 
 ## Where the docs live
 
