@@ -270,6 +270,13 @@ public sealed partial class MainWindow
             case DevStepKind.UpdateChoose:
                 DevUpdateChoose(run, step);
                 return true;
+            case DevStepKind.Wake:
+            {
+                // The model's own input, as a real one would give it; nothing is sent to the desktop.
+                var w = _oled.Input(step.Wake);
+                AppLog.Info($"dev script: {run.Number} wake {step.Wake.ToString().ToLowerInvariant()}: was black {(w.WasBlack ? "true" : "false")}, swallowed {(w.Swallow ? "true" : "false")}");
+                return true;
+            }
             case DevStepKind.Quit:
                 run.Done = true;
                 AppLog.Info("dev script: closing the window");
@@ -670,6 +677,7 @@ public sealed partial class MainWindow
         catch (Exception) { /* the session is gone: none */ }
         bool playing = PlaybackReady && _screen.State.Card == Card.None;
         bool fullscreen = AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
+        var oled = _oled.State; // dim: black or a faded stats panel
         string audio = p?.Selection.Audio?.StreamIndex.ToString(inv) ?? "none";
         string subtitle = p?.Selection.Subtitle?.StreamIndex.ToString(inv) ?? "off";
         // M9: the window's wanted audio offset, the one the item's audio is served with, the shown subtitle track's offset,
@@ -682,7 +690,7 @@ public sealed partial class MainWindow
         return string.Create(inv,
             $"dev script: state pos={DevPosition()} playing={Bool(playing)} picture={picture} overlay={drawn} text={text} " +
             $"bar={Bool(_view.BarShown)} fullscreen={Bool(fullscreen)} host={hostWidth:0.##}x{hostHeight:0.##} video={video} " +
-            $"audio={audio} subtitle={subtitle} awake={Bool(_awake.Held)} " +
+            $"audio={audio} subtitle={subtitle} awake={Bool(_awake.Held)} oled={(oled.Dim is OledDim.None ? "awake" : "dim")} shift={oled.X},{oled.Y} " +
             $"audio_offset={DevSigned(_audioWanted)} audio_offset_in_effect={inEffect} subtitle_offset={subtitleOffset} chapter={chapter} " +
             $"update={DevUpdateState()}");
     }

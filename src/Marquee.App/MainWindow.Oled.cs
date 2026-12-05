@@ -21,13 +21,30 @@ public sealed partial class MainWindow
     PointerEventHandler? _oledPressHook;
 
     // The idle and step times: null keeps the model's own. The one spot where a Debug build may override them (the dev
-    // driver's env vars); Release never does.
+    // driver's env vars, <n>s, read once, never in a check mode); Release ignores both.
 #if DEBUG
-    static TimeSpan? DevOledIdle => null;
-    static TimeSpan? DevOledStep => null;
+    static readonly string? DevOledIdleText = Environment.GetEnvironmentVariable("MARQUEE_DEV_OLED_IDLE");
+    static readonly string? DevOledStepText = Environment.GetEnvironmentVariable("MARQUEE_DEV_OLED_STEP");
+
+    static (TimeSpan? Idle, TimeSpan? Step) DevOledTimes(LaunchArgs? launch)
+    {
+        if (launch is { IsCheckMode: true }) return (null, null);
+        TimeSpan? One(string name, string? text)
+        {
+            if (string.IsNullOrEmpty(text)) return null;
+            if (Marquee.Core.Dev.DevScript.TryParseEnvSeconds(text, out var value)) return value;
+            AppLog.Warn($"dev: {name} ignored (\"{text}\")");
+            return null;
+        }
+        var idle = One("MARQUEE_DEV_OLED_IDLE", DevOledIdleText);
+        var step = One("MARQUEE_DEV_OLED_STEP", DevOledStepText);
+        if (idle is not null || step is not null)
+            AppLog.Info(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"dev: oled idle {(idle is { } i ? $"{i.TotalSeconds:0} s" : "default")}, step {(step is { } s ? $"{s.TotalSeconds:0} s" : "default")}"));
+        return (idle, step);
+    }
 #else
-    static TimeSpan? DevOledIdle => null;
-    static TimeSpan? DevOledStep => null;
+    static (TimeSpan? Idle, TimeSpan? Step) DevOledTimes(LaunchArgs? launch) => (null, null);
 #endif
 
     /// <summary>
@@ -37,8 +54,8 @@ public sealed partial class MainWindow
     [MemberNotNull(nameof(_oled))]
     void InitOled(LaunchArgs? launch)
     {
-        _oled = new OledCare(TimeProvider.System, AppLog.Info, enabled: launch is not { IsCheckMode: true }, idle: DevOledIdle,
-            step: DevOledStep);
+        var (idle, step) = DevOledTimes(launch);
+        _oled = new OledCare(TimeProvider.System, AppLog.Info, enabled: launch is not { IsCheckMode: true }, idle: idle, step: step);
         _oled.Changed += QueueOledApply;
         // The scene: on every screen change (any thread, queued), and every bar tick as the safety net (an item set or gone
         // with no screen change; repeats are no-ops in the model). ShowReady and Replace also refresh it at once.
@@ -85,14 +102,15 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// OLED care on or off (UI thread). The model logs <c>oled: care on|off</c>; the caller logs what toggled it
-    /// (<paramref name="why"/>). Saved at once on the UI thread, so two quick toggles are saved in order, unless this launch
+    /// OLED care on or off (UI thread). The model logs <c>oled: care on|off</c>; a detailed line (<c>--log</c>) says what
+    /// toggled it (<paramref name="why"/>). Saved at once on the UI thread, so two quick toggles are saved in order, unless this launch
     /// never touches the settings.
     /// </summary>
     internal void ToggleOledCare(string why)
     {
         if (_closed) return;
         _oledToggled = true;
+        AppLog.Detail($"oled: toggled by {why}");
         bool on = !_oled.Enabled;
         _oled.SetEnabled(on);
         if (SettingsUntouchedWhy is not null) return;

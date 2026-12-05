@@ -1,6 +1,6 @@
 # OLED care: design
 
-Date: 2026-12-04. **Status: proposed.** The owner approved the direction (idle fade to black, a stats fade, a pixel shift, one setting, on by
+Date: 2026-12-04. **Status: built** (owner checks pending, `acceptance/oled-care.md`). The owner approved the direction (idle fade to black, a stats fade, a pixel shift, one setting, on by
 default). The rulings below are the orchestrator's reading of it, and the owner may override any of them. It refines
 [playback-design.md](playback-design.md) and follows [m4-ui-states.md](m4-ui-states.md), whose rule that overlays keep Dolby Vision on
 (M4 "Anti-goals", line 59; "DV safety", lines 269-273) governs here. **Build after M9 merges:** the setting lives in M9's `settings.json`.
@@ -196,3 +196,43 @@ The App has no tests (as M4 notes); `OledView` is covered by the dev run and the
   dims look for the video there); `BottomBar` and `TrackPanel` for the edge fills.
 - `src/Marquee.App/OverlayCheck.cs` (the new phases) and `MainWindow.DevScript.cs` (the state line, the `wake` step, the env vars).
 - Docs: `docs/architecture.md`, `docs/open-items.md`, the `run-marquee` skill's dev-run notes, and the acceptance record.
+
+## Build decisions
+
+Built on the branch `oled-care`, after M9 and rebased over M10 and M11. These are the rulings the plan and its pre-flight settled,
+and what the build found.
+
+- **Dolby Vision gate (R10, owner, passed).** The black cover over a Dolby Vision stream (4K, with Atmos) kept the monitor's DV logo
+  on during and after `black layer`, `near-black layer` and `shift`, with Windows HDR switched on at open and back off at close. An
+  SDR clip returned cleanly after each phase. **HDR10 was skipped** (the owner had no title at hand); DV and SDR cover both ends.
+  The cover therefore holds at **full opacity**: the 0.98 fallback was never needed (`acceptance/oled-care.md`, section 1).
+- **Orbit start:** home (0,0), then a 3-step lead-in to (0,-3) and the clockwise ring. The ring excludes (0,0), so starting on it
+  would jump up to 3 DIP.
+- **Step timing:** each step re-arms the 2 min clock, so a deferred step is followed by a full 2 min.
+- **Retry's reconnecting card is not static** (`SceneOf` gives `Playing`): R1 lists retrying as never fading, R4 lists a Retry as waking.
+- **Static to static while black stays black** (a Paused card turning into the error card after a give-up): no one is watching, and
+  waking would only show static pixels again.
+- **A stats fade survives a scene change** until input or black (the design's `StatsHidden` to `Black` edge). No stats fade outside
+  `Playing` (no item).
+- **The cursor hides while black** (`ScreenModel.SetDark`; the design was silent): a still cursor is the static pixel OLED care is for.
+- **Check modes: OLED care off and the setting untouched; scripted runs: on, setting untouched** (M9's `SettingsUntouchedWhy`), so
+  a fade never lands in the middle of an owner check. A Debug build's own file is `settings-dev.json`.
+- **The first-run card over a playing stream never fades** (R1 read literally; only the orbit moves it).
+- **The update card (M10) is treated like the first-run card:** it sits on the scene under it and fades with it, even with a download
+  under way, and any input wakes it. Its panel is in `OverlayLayer` (so it orbits and stays under the stats panel); its dim stays on
+  the root.
+- **The menu item is an optional `Build` argument** (the M9 pattern), so existing order tests stand; the App renders it as a
+  toggle item whether it is ticked or not.
+- **The setting is read on a worker at launch, and a toggle before the read wins;** saves run on the UI thread, in order.
+- **One env var sets each time:** `MARQUEE_DEV_OLED_IDLE` sets both the static-scene idle and the stats idle; `MARQUEE_DEV_OLED_STEP`
+  the orbit step.
+- **A key wakes through two hooks:** a root `PreviewKeyDown` (never handled), and each root accelerator's `Invoked` as a fallback
+  should `PreviewKeyDown` not reach the root with nothing focused. A second `Input(Key)` only restarts the count. If only the fallback
+  fires, a key that acts (Space) acts first and the log reads `woke (playback)` instead of `woke (key)`; the behaviour is the same.
+- **Every press counts, handled or not** (`PointerPressed` with `handledEventsToo`); the press that wakes a black screen lands on the
+  cover, which keeps it. A move that wakes still reaches the bar and the cursor.
+- **The dev driver:** `wake <mouse|click|key>`, the two env vars (`<n>s`, whole seconds, at least 1; Debug only, never in a check
+  mode) and the `oled=<dim|awake> shift=<x>,<y>` state fields, as in the section above. The scripted checks on an SDR clip (idle 5 s):
+  paused fades once (`faded (paused)`), `wake click` swallows the click that lifts the black and the next one is a normal click, Play
+  wakes (`woke (playback)`), playing adds no fade, the Finished card fades (`faded (finished)`), and with a 10 s step the shift moves
+  1 DIP per step with the bar's gradient reaching every edge.

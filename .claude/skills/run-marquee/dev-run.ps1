@@ -22,6 +22,10 @@
     phases (10 s each). The script is still required but a check mode never runs it: no snaps come, and the run ends at
     -TimeoutSec.
 
+    OLED care's dev timings: -OledIdle <n>s and -OledStep <n>s set MARQUEE_DEV_OLED_IDLE and _STEP (the idle-to-black and
+    stats-fade time, and the orbit's step; whole seconds with an s, at least 1) for that process only. Either not given is
+    removed from its environment.
+
 .EXAMPLE
     .\dev-run.ps1 -Exe $exe -Source $clip -Script "$env:TEMP\check.txt"
 
@@ -40,7 +44,9 @@ param(
     [string] $UpdateFeed,
     [string] $UpdateCurrent,
     [ValidateSet('installed', 'portable')] [string] $UpdateKind,
-    [switch] $OverlayCheck
+    [switch] $OverlayCheck,
+    [string] $OledIdle,
+    [string] $OledStep
 )
 
 $ErrorActionPreference = 'Stop'
@@ -119,6 +125,10 @@ foreach ($name in 'MARQUEE_DEV_UPDATE_FEED', 'MARQUEE_DEV_UPDATE_CURRENT', 'MARQ
 if ($UpdateFeed) { $psi.Environment['MARQUEE_DEV_UPDATE_FEED'] = $UpdateFeed }
 if ($UpdateCurrent) { $psi.Environment['MARQUEE_DEV_UPDATE_CURRENT'] = $UpdateCurrent }
 if ($UpdateKind) { $psi.Environment['MARQUEE_DEV_UPDATE_KIND'] = $UpdateKind }
+# OLED care's dev timings: only what this run gives.
+foreach ($name in 'MARQUEE_DEV_OLED_IDLE', 'MARQUEE_DEV_OLED_STEP') { [void]$psi.Environment.Remove($name) }
+if ($OledIdle) { $psi.Environment['MARQUEE_DEV_OLED_IDLE'] = $OledIdle }
+if ($OledStep) { $psi.Environment['MARQUEE_DEV_OLED_STEP'] = $OledStep }
 $psi.ArgumentList.Add('--log')
 if ($OverlayCheck) { $psi.ArgumentList.Add('--overlay-check') }
 $psi.ArgumentList.Add('--')

@@ -1,4 +1,5 @@
 using Marquee.Core.Dev;
+using Marquee.Core.Screen;
 
 namespace Marquee.Core.Tests.Dev;
 
@@ -439,5 +440,53 @@ public class DevScriptTests
         Assert.StartsWith("missing argument", Fails("update-choose").Reason);
         Assert.StartsWith("unexpected", Fails("update-offer now").Reason);
         Assert.StartsWith("unexpected", Fails("update-card now").Reason);
+    }
+
+    // ---- OLED care: the wake step and the env seconds ----
+
+    [Theory]
+    [InlineData("wake key", InputKind.Key)]
+    [InlineData("wake mouse", InputKind.Mouse)]
+    [InlineData("wake CLICK", InputKind.Click)]
+    public void Wake_takes_mouse_click_or_key(string line, InputKind kind)
+    {
+        Assert.Equal(new DevStep(1, null, DevStepKind.Wake, line, Wake: kind), One(line));
+    }
+
+    [Fact]
+    public void Wake_errors()
+    {
+        Assert.Equal("missing argument: wake needs mouse, click or key", Fails("wake").Reason);
+        Assert.Equal("bad argument \"tap\": wake takes mouse, click or key", Fails("wake tap").Reason);
+        Assert.Equal("unexpected \"now\" after wake", Fails("wake key now").Reason);
+    }
+
+    [Fact]
+    public void Wake_can_have_an_at()
+    {
+        Assert.Equal(S(5), One("at 5 wake mouse").At);
+    }
+
+    [Theory]
+    [InlineData("5s", 5)]
+    [InlineData("180s", 180)]
+    public void Env_seconds_parse(string text, int seconds)
+    {
+        Assert.True(DevScript.TryParseEnvSeconds(text, out var value));
+        Assert.Equal(S(seconds), value);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("5")]
+    [InlineData("0s")]
+    [InlineData("-5s")]
+    [InlineData("5.5s")]
+    [InlineData("5 s")]
+    [InlineData("s")]
+    public void Env_seconds_reject_anything_else(string? text)
+    {
+        Assert.False(DevScript.TryParseEnvSeconds(text, out _));
     }
 }

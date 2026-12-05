@@ -60,6 +60,8 @@ What to look for in the log:
 | `subtitles: picture tracks=N` | How many of the item's subtitle tracks are picture tracks (PGS, VobSub); written once per item |
 | `picture: shown event …`, `picture: re-placed event …`, `picture: held event …`, `picture: images arrived …`, `picture: cleared (stream n)` | **Only with `--log`.** The picture on screen: the images' host rectangles (`[x,y,w,h; …]`), the host size and the bar's height (`bar 0` hidden); `re-placed … for the bar (shown\|hidden[, unmoved])` is the lift; `held` means no video size yet; `no images in the store` means the store dropped the event |
 | `dev pictures: <step>` | The `MARQUEE_DEV_PICTURES=1` script's steps (Debug only, see below) |
+| `oled: faded (<paused\|finished\|error\|ready\|stats>)`, `oled: woke (<mouse\|click\|key\|playback>)`, `oled: care on`, `oled: care off` | OLED care (transitions only): a static screen faded to black after 3 min without input (or the stats panel faded, while playing), what woke it, and the setting turning on or off (`care off` is also logged once at launch if the stored setting is off). With `--log`, `oled: shift <x>,<y>` per orbit step and `oled: toggled by <menu>` |
+| `settings: oledCare=<true\|false> saved` | The OLED care choice written to `settings.json` (never in a scripted run or a check mode) |
 | `dev script: …` | The `MARQUEE_DEV_SCRIPT` driver's steps, completions, `state` and `stats` lines (Debug only, see "Scripted runs") |
 | `sync: audio offset read: <ms> ms`, `sync: audio offset <ms> ms wanted (<key J\|key K\|key Shift+J\|menu\|script>)`, `sync: audio offset <ms> ms saved` | The audio offset: the stored value at the launch's first open (a scripted run or a check mode logs `… 0 ms (a scripted run reads no settings)` or `… 0 ms (a check mode reads no settings)` instead), each change, its save when it settles (a change still unsaved at the close, a replace or a Retry first logs `… change flushed at the close\|replace\|retry`) |
 | `sync: audio resync seek to <h:mm:ss.fff> for <ms> ms`, `sync: audio resync not needed (bound by seek\|switch)`, `… after the landing`, `… held (paused)`, `… on Play`, `… skipped (<why>)` | What happened once a change settled, or at the next landing, switch end or Play: the resync seek, or why none was made |
@@ -108,7 +110,7 @@ What to look for in the log:
 | Enter | Picks in the panel; else Retry (error card), or Play next / Watch again (Finished card; Play next when it is offered) |
 | `Ctrl+O` | Windows' file picker at any time; playback keeps going until a file is picked |
 | `I`, or the panel's `[×]` | Stats for nerds on and off (top-right, dim, takes no keys; stays across items) |
-| Right-click on the picture, Shift+F10, the Menu key | The menu: Play/Pause, Audio ▸ (tracks, then Sync earlier / later / Reset sync), Subtitles ▸ (the same for the shown track), Chapters ▸ (Previous / Next chapter, then one row per chapter with its start, the current one ticked; absent with no chapters or no seeking), Open file…, Full screen, Copy debug info, Stats for nerds. Not over the Error or Finished cards or the open track panel; while it is open the player's keys go to the menu |
+| Right-click on the picture, Shift+F10, the Menu key | The menu: Play/Pause, Audio ▸ (tracks, then Sync earlier / later / Reset sync), Subtitles ▸ (the same for the shown track), Chapters ▸ (Previous / Next chapter, then one row per chapter with its start, the current one ticked; absent with no chapters or no seeking), Open file…, Full screen, OLED care (checked when on), Copy debug info, Stats for nerds. Not over the Error or Finished cards or the open track panel; while it is open the player's keys go to the menu |
 | Home | Undoes a resume (back to 0) for a while |
 | Drop a file on the window | Opens the first video or playlist; anything else shows "Marquee can't open that file" |
 | Media keys, the Windows media flyout | Play and Pause follow the play intent (also during a held Play); Next is Play next on the Finished card |
@@ -116,7 +118,7 @@ What to look for in the log:
 | Hover / click / drag on the bar's line | Thicker line with a time label (and, with chapters, the hovered chapter's title above it, trimmed at 320 px); a click seeks at once; a drag seeks on release. Chapter ticks (2 px, the track's colour) mark each chapter after 0; a click never snaps to them |
 | Click on the bar's right time | Remaining ↔ total |
 
-Unattended runs can't press keys or move the mouse (no input injection), so the stats panel has a Debug-only hook: set `MARQUEE_DEV_STATS=1` in the environment before launching a Debug build and it shows the panel at startup and copies the debug info once after the item opens (read the clipboard afterwards). It is not a flag and doesn't exist in Release. `MARQUEE_DEV_PICTURES=1` is the same kind of hook for picture subtitles (Debug only, not a flag): on the first item it holds the bar up from 2.5 s to 4.5 s, seeks back to 0.5 s, seeks forward to 3.2 s and presses `S` once, logging each step as `dev pictures: <step>` (run with `--log` to also get the `picture:` lines). Use it on an SDR clip with a picture subtitle track; it never runs in a check mode. Everything else is an owner check: hover, clicks, drags and keys are owner checks.
+Unattended runs can't press keys or move the mouse (no input injection), so the stats panel has a Debug-only hook (and OLED care has two, `MARQUEE_DEV_OLED_IDLE=<n>s` and `MARQUEE_DEV_OLED_STEP=<n>s`: its 3 min idle and 2 min orbit step become `<n>` whole seconds, at least 1, read once; a bad value logs `dev: MARQUEE_DEV_OLED_IDLE ignored ("<value>")`; set by `dev-run.ps1 -OledIdle <n>s -OledStep <n>s`, which also has `-OverlayCheck`; Release ignores both): set `MARQUEE_DEV_STATS=1` in the environment before launching a Debug build and it shows the panel at startup and copies the debug info once after the item opens (read the clipboard afterwards). It is not a flag and doesn't exist in Release. `MARQUEE_DEV_PICTURES=1` is the same kind of hook for picture subtitles (Debug only, not a flag): on the first item it holds the bar up from 2.5 s to 4.5 s, seeks back to 0.5 s, seeks forward to 3.2 s and presses `S` once, logging each step as `dev pictures: <step>` (run with `--log` to also get the `picture:` lines). Use it on an SDR clip with a picture subtitle track; it never runs in a check mode. Everything else is an owner check: hover, clicks, drags and keys are owner checks.
 
 When checking a log entry from the owner's run, redact `DISPLAY#…` monitor paths before quoting it.
 
@@ -156,6 +158,7 @@ or `hh:mm:ss[.fff]`.
 | `update-offer` (M10) | Waits for the offer of the startup check (the check itself runs once at launch under the fake feed, the daily and disclosure gates skipped; the step never starts one) | The offer is in: `dev script: <n> update offered <X.Y.Z>`. Otherwise it goes on, with `dev script: <n> no offer (this build never checks); the script goes on`, or after a 30 s guard `dev script: <n> no offer after 30 s; the script goes on` |
 | `update-card` (M10) | Opens the update card, as the menu item does | The card is open and either no item plays or the pause landed: `dev script: <n> update card open (<offer\|pageonly\|…>)`. Waits up to 30 s for the pause (`… update card: no pause after 30 s; the script goes on`). Put `state` after it |
 | `update-choose update\|skip\|notnow\|page` (M10) | A button of the open card: Update and restart (or Install and restart), Skip this version, Not now, the release page | At once. `page` logs `update: dev: would open <url>` and opens no browser. `update` ends the run (the window closes for the update) on an installed kind with the assets; the portable kind's card only offers the page |
+| `wake mouse\|click\|key` | OLED care's own input (the model's `Input`, as the real hooks call it; nothing is sent to the desktop) | At once. Logs `dev script: <n> wake <kind>: was black <bool>, swallowed <bool>` (a wake from black also logs `oled: woke (<kind>)` before it) |
 | `quit` | The window's normal close | — |
 
 Each step logs `dev script: <n> <step text>` as it starts. A parse error logs `dev script: line <n>: <reason>` and nothing runs; the
@@ -167,11 +170,11 @@ A scripted run never touches the owner's app data: there is no resume (nothing r
 Cinemeta lookup (the cards show the cleaned file name, and the cache is not written). The state line has a fixed form:
 
 ```
-dev script: state pos=<s.fff> playing=<bool> picture=<none|event <id> stream <s> start <s.fff>> overlay=<none|<id> [x,y,w,h; …]> text=<none|"…"> bar=<bool> fullscreen=<bool> host=<w>x<h> video=<x,y,w,h|none> audio=<idx|none> subtitle=<idx|off> awake=<bool> audio_offset=<±ms> audio_offset_in_effect=<±ms> subtitle_offset=<±ms|off> chapter=<n>/<count>|none update=<none|offered:X.Y.Z|downloading:N|verified|failed>
+dev script: state pos=<s.fff> playing=<bool> picture=<none|event <id> stream <s> start <s.fff>> overlay=<none|<id> [x,y,w,h; …]> text=<none|"…"> bar=<bool> fullscreen=<bool> host=<w>x<h> video=<x,y,w,h|none> audio=<idx|none> subtitle=<idx|off> awake=<bool> oled=<dim|awake> shift=<x>,<y> audio_offset=<±ms> audio_offset_in_effect=<±ms> subtitle_offset=<±ms|off> chapter=<n>/<count>|none update=<none|offered:X.Y.Z|downloading:N|verified|failed>
 ```
 
 `picture` is the router's current picture, `overlay` what `PictureOverlay` draws (host rectangles), `text` the subtitle line (60
-characters at most, quotes escaped), `video` the picture's rectangle (`PicturePlacement.PictureRect`), `awake` whether the display is held awake (`DisplayAwake`), `playing` the play intent (no
+characters at most, quotes escaped), `video` the picture's rectangle (`PicturePlacement.PictureRect`), `awake` whether the display is held awake (`DisplayAwake`), `oled` `dim` while the screen is black or the stats panel is faded and `awake` otherwise, `shift` the overlay orbit's whole-DIP offset (`0,0` with care off), `playing` the play intent (no
 card up). `audio_offset` is the wanted audio offset and `audio_offset_in_effect` the one the item's audio is served with; both are
 always signed (`+0` for zero). `subtitle_offset` is the shown track's (`off` with subtitles off). `chapter` is the current chapter
 (the landing hint counts), `0/<count>` before the first one, `none` without chapters shown. `update` is the update offer or the
@@ -227,6 +230,41 @@ Expect `chapter=2/4` after the first jump, `text="Line two"` at 5.5 s, `text=non
 `"Line two"` again at 7.5 s, then `sync: audio resync seek to …` and `sync: generation <g>: audio offset -150 ms in effect, first
 audio sample stream <t> served <t> …` with served − stream = −0.150 s, and the stats row `Sync=audio −150 ms · subtitles +2.0 s`.
 For one resync per burst: `audio-offset earlier nowait` three times, then `audio-offset earlier`.
+
+### OLED care (scripted)
+
+OLED care fades a static screen to black after 3 min without input, so a script shortens the wait with
+`dev-run.ps1 -OledIdle 5s` (and `-OledStep 10s` for the orbit). A scripted run starts with care on and never reads or writes
+`settings.json`; a check mode builds the model off. `wake click` stands in for the real click or key (no input is sent). A fade
+or a wake also brings a `screen: … cursor=hidden|shown` line: the cursor hides while the screen is black. Check A, fade, wake and
+playback wake (the snap is taken while already paused, as a snap on a playing item pauses it and restarts the count):
+
+```
+wait 2
+pause
+wait 3
+state
+wait 4
+state
+wait 1
+snap dark
+wake click
+state
+wake click
+wait 7
+play
+state
+wait 15
+state
+quit
+```
+
+Expect `oled=awake` at the first `state`, then one `oled: faded (paused)` and `oled=dim` at the second; `dark.png` all black (the
+cover is at full opacity); `wake click` logging `oled: woke (click)` then `was black true, swallowed true`, and the next one `was
+black false, swallowed false`; after the `wait 7`, a second `oled: faded (paused)`; `play` giving `oled: woke (playback)` and
+`oled=awake`; and no `faded` line in the 15 s of playing. For the Finished card, `seek 86`, `wait 12`, `state` on a 90 s clip gives
+`oled: faded (finished)`. For the orbit, `-OledStep 10s -OledIdle 600s`, `bar hold`, `pause`, then `state` and `snap` pairs: the
+`shift=` moves 1 DIP per step, never more.
 
 ### The fake update feed (M10)
 
@@ -301,7 +339,7 @@ commit them.
 
 | Flag | What it does |
 |---|---|
-| `--overlay-check` | Cycles 10 overlay phases, 10 s each, over the playing video, for the owner's DV-safety check: none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, title block (M5: the paused card with an invented title), finished, error |
+| `--overlay-check` | Cycles 13 overlay phases, 10 s each, over the playing video, for the owner's DV-safety check: none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, title block (M5: the paused card with an invented title), finished, error, black layer (OLED care's cover at full opacity), near-black layer (0.98), shift (the overlays nudged between the corners) |
 | `--volume-check` | After `MediaOpened`, cycles 6 s volume phases (100%, 40%, 100%, muted, unmuted) for the owner's ear; the `core: audio routes:` line says which route each track takes |
 | `--seek-test` | Runs 20 seeded-random seeks after `MediaOpened`, logs target, actual, delta and latency, then a summary line. Takes about 2.5 min |
 

@@ -29,3 +29,21 @@ The overlay layer has no background, so empty areas must not take clicks. A norm
 | A click on the picture pauses, and a second click plays | ✅ |
 | A double-click toggles full screen | ✅ |
 | A right-click opens the menu | ✅ |
+
+## 3. Owner checks (Task 9, pending)
+
+To run on the owner's monitor with the owner at the screen, through the `acceptance-checks` skill. A Debug build writes
+`settings-dev.json`, never the installed player's `settings.json`; a Release build writes the real file, so leave OLED care on (or
+as wanted) when done.
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Dolby Vision over the real fade: a DV title paused; after 3 min the fade; the DV logo stays on; wake; still on. The same on HDR10 and SDR | |
+| 2 | The fade looks even (no banding, no flash) and the wake is instant. The Finished and error cards fade the same way; the cursor is gone while black and back on the first move | |
+| 3 | 10 min of playback with the stats panel open and the mouse still: the panel fades, returns on a move, and the picture never changes | |
+| 4 | On a dark paused screen, Space resumes (the key wakes and acts); on a dark Finished card, a click only wakes and nothing closes | |
+| 5 | Windows' own display-off still happens over a faded Marquee (the keep-awake hold is released) | |
+| 6 | The orbit: a bar or card left up across several steps never visibly jumps; the track panel's and the bar's edges show no gap; the ready screen also fades; turning OLED care off in the menu puts the overlays back at once | |
+| 7 | **A key reaches the root with nothing focused.** Press an arrow key or Space on a dark paused screen with nothing clicked yet. If it wakes and acts, `PreviewKeyDown` reaches the root. The log line tells which hook fired: `oled: woke (key)` is `PreviewKeyDown`; `oled: woke (playback)` after Space means only the accelerator fallback did (behaviour the same, but report it) | |
+| 8 | **A click on a black screen only wakes it, on real hardware.** Click on a dark Finished card where Close sits: the screen wakes, the card stays, nothing closes. Also a touch, if the monitor has one | |
+| 9 | **A stored "off" survives a restart.** Turn OLED care off in the menu, close, and open Marquee again: the menu item is unticked, the log has `oled: care off` exactly once at launch, and nothing fades or moves | |
