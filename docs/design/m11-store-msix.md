@@ -1090,3 +1090,57 @@ The intro names the Store upload. The "must end in `\`" wording is corrected the
   of `1.2` failed. Four invented values gave `identity: set`, an empty suffix and the trimmed name; an invalid publisher failed with
   `identity: invalid (Publisher)`.
 - `Get-AppxPackage *Marquee*` found no packages before or after. Nothing was installed, signed or trusted, and WACK never ran here.
+
+### Task 6: the Store listing drafts and PRIVACY.md (2026-12-05)
+
+**Files:** `docs/store/listing.md`, `docs/store/certification-notes.md`, `docs/store/screenshots.md` and `PRIVACY.md`.
+- **The description** is 1,553 characters (the limit is 10,000). It opens with the Stremio disclosure, verbatim.
+- **The Store links.** Dolby Vision Extensions (`9PLTG1LWPHLF`) and Dolby Access (`9N0866FS04W8`) were confirmed by opening their
+  `apps.microsoft.com` pages, which name the apps. The HEVC and Dolby Digital Plus decoder links come from the README.
+- **Precondition (M10), found in the code:** the host and the User-Agent `Marquee` (`GitHubReleaseFeed.cs:32-33`), once a day
+  (`UpdateSchedule.cs:6,10`), the off states and the disclosure rule (`UpdateGate.cs:12-16`), the switch's label (`UpdateText.cs:13`),
+  the disclosure notice (`UpdateText.cs:10`) and the Store's "off (packaged)" (`UpdateGate.cs:12`).
+- **Screenshots.** Under N3 the driver takes shot 3 only (one run: `window 1920x1080`, `at 5 snap paused-card`, `quit`). It wrote a
+  2902x1676 PNG (the window's pixels at the screen's scale), and opening it showed the paused card with the invented title
+  "Lanternfield", S1 / E2 and the HD, 5.1 and EN badges. Shots 1, 2, 4, 5 and 6 are the owner's, by hand.
+
+**Claims checked against the code (display-settings text).** Anchors are as of the rebased branch (pre-flight 2, K13).
+
+| Claim (draft) | Code | Verdict | Final wording |
+|---|---|---|---|
+| "only when the user opens an HDR or Dolby Vision video" | `HdrContent.cs:16-19` (PQ, HLG, or DV presented as DV; an SDR-base DV file doesn't switch) | True, made exact | "an HDR10, HLG or Dolby Vision video" |
+| "only on a display that supports HDR, and only if Windows HDR is off at that moment" | `HdrSession.cs:74-83` | True | Kept. Added: a display already in HDR is left alone |
+| (missing) no switch without the restore record | `HdrSession.cs:85-91` | Add | "Marquee does not switch if it cannot first save the record it uses to put the display back" |
+| "SDR videos, and displays without HDR, are never touched" | `HdrSession.cs:55-67` (an SDR item after a switch puts it back) | Overstated | "SDR videos never switch HDR on" |
+| "for that one display only" | `MainWindow.xaml.cs:3270-3276` -> `HdrSession.MoveTo` `:112-121` | Incomplete | "for one display at a time", and a window move puts the first back and may switch the new one for the same video |
+| "`SET_ADVANCED_COLOR_STATE` on older Windows 11 builds" | `WindowsHdrDisplay.cs:7-9, 111-134` (`SET_HDR_STATE` on 24H2+) | Imprecise | "on Windows 11 builds before 24H2" |
+| "When it is off, Marquee never changes the setting" | `MainWindow.xaml.cs:683-696` (applies from the next open, never restores a switch already made); `App.xaml.cs:37-41` (crash restore ignores the consent) | False | "When it is off, Marquee never switches HDR on. It still puts back a switch it made earlier" |
+| "the card reopens from the Setup link on Marquee's start screen" | `ReadyScreen.cs:77`, `MainWindow.xaml.cs:608`; hidden on a local-file launch `:627-631` | Incomplete | Added how a reviewer reaches it: start from the Start menu with no file, then choose Setup |
+| "restores it when the video closes, when Marquee closes, and when the next item is SDR" | `_hdr` uses: `HdrSession.Dispose` at `OnClosed` (`MainWindow.xaml.cs:3444-3459`); SDR item `HdrSession.cs:55-62`; `MoveTo` `:3276`; crash and exit handlers `App.xaml.cs:22-32`. None on the Finished card | Wrong ("when the video closes") | "when Marquee's window closes, when the next video is SDR, and when the window moves to another display" |
+| "the next launch ... restores the display before doing anything else" | `App.xaml.cs:37-41` (before the window opens, after Main's single-instance step; a launch handed to a running Marquee never runs it); an entry owned by a running process is left (`HdrSession.cs:168-173`); crash handlers `App.xaml.cs:22-32` | Imprecise | "The next time Marquee starts, it puts the display back before it opens its window. After an app error, Marquee also tries to put it back at once" |
+| "HDR turns on before the video starts, and back off when you close the window" | `PrepareDisplayAsync` `MainWindow.xaml.cs:3161-3190`; `OnClosed` `:3444-3459` | True | Kept |
+| The switch's label | `FirstRunCard.cs:46` | True | Kept verbatim |
+| "on by default" | `FirstRunStore.cs:9` (`AutoHdr = true`) | True | Kept |
+| "its choice is saved" | `MainWindow.xaml.cs:686-695`, `FirstRunStore.cs:53` | True | Kept |
+| "The first-run card ... has a switch" on the Store copy | The update row is hidden when packaged (`FirstRunCard.cs:196`) | True | The notes name the card's two setup steps and the one switch |
+
+**Claims checked against the code (`PRIVACY.md`).**
+
+| Claim | Code | Verdict | Correction made |
+|---|---|---|---|
+| The lookup goes to `v3-cinemeta.strem.io`: a search, then the matched entry | `CinemetaClient.cs:15, 78, 112` | True. The search sends the title parsed from the file name, not the whole name | "takes the title it reads from the video's file name and sends it ... as a search" |
+| Answers cached 30 days | `CinemetaCache.cs:24` (`AnswerLife`; a failure is kept 1 h) | True | Kept |
+| Stremio's server: only `streamName`, from `127.0.0.1:11470` | `TitleChain.cs:63-73` (exactly that host and port) | True | Kept |
+| 10 logs, 10 MB each | `LogRotation.cs:9`; `SessionLog.cs:12` | True | Kept |
+| Masking | `LogMasker.cs:13-38` (query dropped, long ids to `<id>`, profile to `~`, other local paths cut to the file name) | True | Kept; adds that file names and titles stay |
+| Resume entry | `ResumeStore.cs:11-13, 177-192`: file name, size, position, duration, last played, and (M9) subtitle offsets per track; 500 kept (`:21`) | The spec lists only "file name, size, position" | Lists all fields |
+| `settings.json` | `SettingsStore.cs:19-22` (audio offset, `updateCheck`) | Missing in the spec | Added under "On the PC" |
+| Other files | `AppPaths.cs:13-20`: `first-run.json`, `hdr-restore.json`, `cinemeta-cache.json`, `update.json`, `update-handoff.json`, `updates\` | Missing in the spec | Added (N4); the update files are GitHub copy only |
+| One request a day, User-Agent `Marquee`, nothing else sent | `UpdateSchedule.cs:6`, `GitHubReleaseFeed.cs:32-33, 49-58` (Accept, API version and User-Agent headers; no version or id) | True | Kept |
+| The disclosure before the first check | `UpdateGate.cs:16`, `UpdateText.cs:10` | True | Kept ("only after Marquee has told you") |
+| Off switch | `UpdateText.cs:13`; `SettingsStore.cs:19`; `UpdateGate.cs:15` | True | Names the switch and the `settings.json` key |
+| The Store copy never checks | `UpdateGate.cs:12`; the card's row is hidden | True | "never checks and never downloads" |
+| Installer and `SHA256SUMS` download on the user's choice | `UpdateDownloader.cs:15, 106, 159` | Missing in the spec | Added (N4), the README's wording |
+| Release page opens in the browser | `MainWindow.Update.cs:574-585` | Missing in the spec | Added (N4) |
+| Hand-off file | `UpdateHandoff.cs:13-14` (a source for a few seconds, while an install runs) | Missing in the spec | Added under "On the PC" |
+| "Nothing else is sent" | Grep of `src` for `HttpClient` and `LaunchUriAsync` found only: `CinemetaClient`, `TitleChain` (the local stats), `ResilientHttpSource` (the stream), `GitHubReleaseFeed`, `UpdateDownloader`, `UpdateHttp`, the release page, and `MainWindow.xaml.cs:701` (opens the Windows Default apps page, nothing sent) | True | Kept |
