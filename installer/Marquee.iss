@@ -15,7 +15,9 @@ AppPublisher=Marquee contributors
 AppPublisherURL=https://github.com/athrvk/marquee-hdr-player
 AppSupportURL=https://github.com/athrvk/marquee-hdr-player/issues
 AppUpdatesURL=https://github.com/athrvk/marquee-hdr-player/releases
-; Marquee has no mutex: a running copy is closed through the Restart Manager so its files aren't left locked.
+; SetupMutex is held while Setup runs; Marquee reads it to tell "still installing" from "the install has ended".
+; A running copy is closed through the Restart Manager (CloseApplications) so its files aren't left locked.
+SetupMutex=MarqueeSetup
 CloseApplications=yes
 RestartApplications=no
 PrivilegesRequired=lowest
@@ -38,9 +40,46 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 Name: "{autoprograms}\Marquee"; Filename: "{app}\Marquee.exe"
 
 [Run]
-Filename: "{app}\Marquee.exe"; Parameters: "--register"; Flags: runhidden waituntilterminated
+Filename: "{app}\Marquee.exe"; Parameters: "--register"; Flags: runhidden waituntilterminated; Check: not IsMarqueeUpdate
+; Update mode only: reopen Marquee once the files are in place. Not a postinstall entry, so no checkbox comes back.
+Filename: "{app}\Marquee.exe"; Parameters: "--after-update"; Flags: nowait; Check: IsMarqueeUpdate
 ; No "Launch Marquee" entry on the last page: its checkbox drew out of line at 150 % scaling. Marquee opens from Stremio, a file or the Start menu.
 
 ; No [UninstallDelete]: %LOCALAPPDATA%\Marquee (resume, cache, logs, HDR record) is kept; only the app folder goes.
 [UninstallRun]
 Filename: "{app}\Marquee.exe"; Parameters: "--unregister"; Flags: runhidden waituntilterminated; RunOnceId: "Unregister"
+
+[Code]
+const
+  SYNCHRONIZE = $00100000;
+  WAIT_TIMEOUT = $00000102;
+
+function OpenProcess(Access: Cardinal; Inherit: Boolean; Pid: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+{ Update mode is Marquee's own switch; the app only passes it together with /VERYSILENT. }
+function IsMarqueeUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:MARQUEEUPDATE|0}') = '1';
+end;
+
+{ Update mode: wait for the Marquee that started this Setup to exit (bounded), then let Restart Manager handle the rest. }
+function InitializeSetup: Boolean;
+var
+  Pid: Integer;
+  Handle: THandle;
+begin
+  Result := True;
+  if not IsMarqueeUpdate then Exit;
+  Pid := StrToIntDef(ExpandConstant('{param:MARQUEEPID|0}'), 0);
+  if Pid <= 0 then Exit;
+  Handle := OpenProcess(SYNCHRONIZE, False, Pid);
+  if Handle = 0 then Exit; { already gone }
+  if WaitForSingleObject(Handle, 60000) = WAIT_TIMEOUT then
+    Log('Marquee did not exit within 60 s; Restart Manager will close it');
+  CloseHandle(Handle);
+end;

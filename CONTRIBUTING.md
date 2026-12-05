@@ -43,7 +43,12 @@ Releases are cut from a tag. The `Release` workflow builds the zip, the per-user
 2. Owner acceptance is done (see `docs/acceptance/`).
 3. Tag the commit `vX.Y.Z` (`v0.5.0` is the first) and push the tag.
 4. When the workflow finishes, open the draft release and check its assets (`Marquee-X.Y.Z-win-x64.zip`, `Marquee-X.Y.Z-setup.exe`) and `SHA256SUMS`.
-5. Publish the draft.
+5. Publish the draft. **Publishing offers the release to every GitHub copy within a day** (the update check reads `/releases/latest`), so
+   publish only a release you would install yourself.
+   - Never re-upload or rename an asset after publishing: the checksum and the download URLs are a contract the update check relies on.
+   - To stop a bad release, unpublish it (back to a draft or delete it). `/releases/latest` falls back to the previous release.
+   - The `Release` workflow's install check (a silent install and uninstall on the runner, checking the uninstall entry and the files) now
+     runs on every PR as well as on a tag, so a broken installer is caught before a release. Update mode is not run there; it is owner check 3.
 6. After the first release, submit to winget with `wingetcreate new` (owner).
 
 ## Where the docs live

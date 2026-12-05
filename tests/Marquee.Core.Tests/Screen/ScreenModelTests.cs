@@ -1,5 +1,6 @@
 using Marquee.Core.Playback;
 using Marquee.Core.Screen;
+using Marquee.Core.Update;
 using Microsoft.Extensions.Time.Testing;
 
 namespace Marquee.Core.Tests.Screen;
@@ -1114,5 +1115,81 @@ public class ScreenModelTests
         c.Advance(S(10));
         Assert.Equal(before, m.State);
         Assert.Empty(seen);
+    }
+
+    // ---- M10: the update card and the calm notice ----
+
+    [Fact]
+    public void A_calm_notice_clears_when_playback_resumes()
+    {
+        var (s, _, _) = Create();
+        s.OnPlaying();
+        s.UserPaused();
+        s.SetPaused(true);
+        s.ShowCalmNotice(UpdateText.DisclosureNotice, UpdateText.DisclosureLife);
+        Assert.Equal(UpdateText.DisclosureNotice, s.State.Notice);
+        s.SetPaused(false);
+        s.OnPlaying();
+        Assert.Null(s.State.Notice);
+    }
+
+    [Fact]
+    public void A_calm_notice_stays_on_the_ready_screen_for_its_life()
+    {
+        var (s, clock, _) = Create(started: false);
+        s.SetReady(true);
+        s.ShowCalmNotice("Calm", S(6));
+        Assert.Equal("Calm", s.State.Notice);
+        clock.Advance(S(5));
+        Assert.Equal("Calm", s.State.Notice);
+        clock.Advance(S(1));
+        Assert.Null(s.State.Notice);
+    }
+
+    [Fact]
+    public void A_calm_notice_clears_when_the_ready_screen_gives_way_to_an_item()
+    {
+        var (s, _, _) = Create(started: false);
+        s.SetReady(true);
+        s.ShowCalmNotice("Calm", S(60));
+        s.SetReady(false);
+        Assert.Null(s.State.Notice);
+    }
+
+    [Fact]
+    public void A_calm_notice_stays_through_the_finished_card_and_pointer_moves()
+    {
+        var (s, _, _) = Create();
+        s.OnEnded();
+        s.ShowCalmNotice("Calm", S(60));
+        s.PointerMoved();
+        Assert.Equal("Calm", s.State.Notice);
+    }
+
+    [Fact]
+    public void An_ordinary_notice_is_not_dropped_when_playback_runs()
+    {
+        var (s, _, _) = Create();
+        s.ShowCalmNotice("Calm", S(60));
+        s.ShowNotice("Muted");
+        s.PointerMoved();
+        Assert.Equal("Muted", s.State.Notice);
+    }
+
+    [Fact]
+    public void The_update_card_is_shown_like_the_setup_card()
+    {
+        var (s, _, _) = Create();
+        s.SetPaused(true);
+        s.SetUpdateCardOpen(true);
+        Assert.True(s.State.UpdateCard);
+        Assert.Equal(Card.Paused, s.State.Card);
+        Assert.True(s.State.CursorVisible);
+        s.OnSourceError("The stream stopped");
+        Assert.False(s.State.UpdateCard);
+        s.ClearError();
+        Assert.True(s.State.UpdateCard);
+        s.SetUpdateCardOpen(false);
+        Assert.False(s.State.UpdateCard);
     }
 }

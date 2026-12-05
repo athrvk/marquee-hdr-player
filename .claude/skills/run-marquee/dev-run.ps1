@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     1. Launches the Debug exe with --log, MARQUEE_DEV_SCRIPT set for that process only (MARQUEE_DEV_PICTURES and
-       MARQUEE_DEV_STATS removed from its environment).
+       MARQUEE_DEV_STATS removed from its environment, and the MARQUEE_DEV_UPDATE_* variables unless given, see below).
     2. Tails the newest marquee-dev_*_<pid>.log in %LOCALAPPDATA%\Marquee\logs.
     3. On each "dev script: snap <name> ready" line, captures the Marquee window with PrintWindow (PW_RENDERFULLCONTENT)
        into <OutDir>\<name>.png, then writes <name>.done next to the script.
@@ -14,15 +14,25 @@
     Debug builds only (a Release build has no driver and must never run unattended). Use SDR clips only. OutDir defaults to
     a folder under %TEMP%, never inside the repo.
 
+    M10's fake update feed: -UpdateFeed <folder> (made by dev-update-feed.ps1, outside the repo), -UpdateCurrent <x.y.z> and
+    -UpdateKind installed|portable set MARQUEE_DEV_UPDATE_FEED, _CURRENT and _KIND for that process only. Any of the three
+    not given is removed from its environment, so a variable left in this shell never reaches the run.
+
 .EXAMPLE
     .\dev-run.ps1 -Exe $exe -Source $clip -Script "$env:TEMP\check.txt"
+
+.EXAMPLE
+    .\dev-run.ps1 -Exe $exe -Source $clip -Script "$env:TEMP\check.txt" -UpdateFeed "$env:TEMP\marquee-feed" -UpdateKind portable -UpdateCurrent 0.0.1
 #>
 param(
     [Parameter(Mandatory)] [string] $Exe,
     [Parameter(Mandatory)] [string] $Source,
     [Parameter(Mandatory)] [string] $Script,
     [string] $OutDir,
-    [int] $TimeoutSec = 900
+    [int] $TimeoutSec = 900,
+    [string] $UpdateFeed,
+    [string] $UpdateCurrent,
+    [ValidateSet('installed', 'portable')] [string] $UpdateKind
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +48,12 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
 if ($OutDir.StartsWith($repo, [StringComparison]::OrdinalIgnoreCase)) { throw 'dev-run: OutDir must be outside the repo.' }
+if ($UpdateFeed) {
+    # Absolute: the child starts in the exe's folder, and the feed handler reads the folder as given.
+    $UpdateFeed = (Resolve-Path -LiteralPath $UpdateFeed).Path
+    if ($UpdateFeed.StartsWith($repo, [StringComparison]::OrdinalIgnoreCase)) { throw 'dev-run: UpdateFeed must be outside the repo.' }
+    if (-not (Test-Path -LiteralPath (Join-Path $UpdateFeed 'latest.json'))) { throw 'dev-run: UpdateFeed has no latest.json (make it with dev-update-feed.ps1).' }
+}
 
 # A running Debug Marquee would take this launch over (single instance, key Marquee-Dev): the new process would exit at once.
 $running = @(Get-Process -Name Marquee -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -match '\\Debug\\' })
@@ -90,6 +106,11 @@ $psi.WorkingDirectory = Split-Path -Parent $Exe
 $psi.Environment['MARQUEE_DEV_SCRIPT'] = $Script
 [void]$psi.Environment.Remove('MARQUEE_DEV_PICTURES')
 [void]$psi.Environment.Remove('MARQUEE_DEV_STATS')
+# M10's fake feed: only what this run gives, never a variable left in this shell.
+foreach ($name in 'MARQUEE_DEV_UPDATE_FEED', 'MARQUEE_DEV_UPDATE_CURRENT', 'MARQUEE_DEV_UPDATE_KIND') { [void]$psi.Environment.Remove($name) }
+if ($UpdateFeed) { $psi.Environment['MARQUEE_DEV_UPDATE_FEED'] = $UpdateFeed }
+if ($UpdateCurrent) { $psi.Environment['MARQUEE_DEV_UPDATE_CURRENT'] = $UpdateCurrent }
+if ($UpdateKind) { $psi.Environment['MARQUEE_DEV_UPDATE_KIND'] = $UpdateKind }
 $psi.ArgumentList.Add('--log')
 $psi.ArgumentList.Add('--')
 $psi.ArgumentList.Add($Source)

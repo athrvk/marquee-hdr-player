@@ -199,7 +199,7 @@ public sealed partial class MainWindow : Window
         // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
         _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
             () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !Volatile.Read(ref _noRetry),
-            chapterTitleAt: ChapterTitleAt);
+            chapterTitleAt: ChapterTitleAt, updateLine: FinishedUpdateLine);
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowPlaybackError);
         _panel = new TrackPanel(Root);
@@ -243,6 +243,9 @@ public sealed partial class MainWindow : Window
         _firstRun.AutoHdrChanged += OnAutoHdrChanged;
         _firstRun.DoneClicked += () => CloseFirstRun(dismiss: true);
         _firstRun.NotNowClicked += () => CloseFirstRun(dismiss: false);
+        // M10: the update card (made by the view, shown by the model), the offer lines and the calm-moment hooks.
+        _updateCard = _view.Update;
+        InitUpdate();
         Activated += OnWindowActivated;
         // The video layer takes the clicks on the picture and on the letterbox (the player inside it is scaled in a window).
         VideoHost.Tapped += OnPlayerTapped;
@@ -288,6 +291,8 @@ public sealed partial class MainWindow : Window
         AppWindow.Changed += OnAppWindowChanged;
         ToggleFullscreen();
 
+        // M10: the verdict, the sweep and the hand-off file, on a worker; set before the ready screen's check, which waits for it.
+        StartUpdateStartup(launch, error);
         if (error is not null) ShowError(error);
         else if (launch?.Source is null) ShowReady();
         else _ = StartAsync();
@@ -398,6 +403,7 @@ public sealed partial class MainWindow : Window
                 AppLog.Info($"ready screen: a {SourceKind(args.Source!)} was handed over; it opens as a first launch (the ready screen is gone)");
             }
             else AppLog.Info($"replace: the {DescribeItem()} item is replaced by a {SourceKind(args.Source!)}");
+            CloseUpdateCard("new item"); // M10: the user went back to watching (the ready screen, if any, is gone already)
 
             // 1. The resume point of what is there, while the bar's times still read it. Then that tracker stops (its timer
             // can't save the new item's position under the old key: it reads nothing once it isn't the window's).
@@ -601,12 +607,14 @@ public sealed partial class MainWindow : Window
         _ready = new ReadyScreen(Root);
         _ready.SetupClicked += () => ShowFirstRun("the Setup link");
         _ready.OpenClicked += () => OpenPicker("the Open file link");
+        _ready.UpdateClicked += () => OpenUpdateCard("ready screen"); // M10: the offer line's link
         _view.ReadyBottom = () => _ready?.Bottom; // a drop's notice goes below the block
         _ready.SizeChanged += _view.PlaceNotice; // and follows it when its line wraps beside the stats panel
         _ready.KeepLeftOf(StatsTextRight()); // the panel may already show
         _ready.Show();
         _screen.SetReady(true);
         AppLog.Info("ready screen shown");
+        StartUpdateCheck("ready screen"); // M10: a calm moment
     }
 
     /// <summary>
@@ -635,16 +643,24 @@ public sealed partial class MainWindow : Window
     void ShowFirstRun(string? why)
     {
         if (_closed || _firstRunOpen) return;
+        // M10 (pre-flight U6): the two cards share the corner and never show together.
+        if (_updateCardOpen)
+        {
+            AppLog.Info($"first-run card: not shown ({why ?? "launch"}), the update card is open");
+            return;
+        }
         if (why is not null)
         {
             _isM3uDefault = IsM3uDefault();
             AppLog.Info($"first-run card: shown ({why}, default={(_isM3uDefault ? "yes" : "no")})");
         }
-        // The toggle shows the consent in effect (read from the first-run state at startup, then set by the toggle).
-        _firstRun.Prepare(_isM3uDefault, _hdr.AutoSwitch);
+        // The toggle shows the consent in effect (read from the first-run state at startup, then set by the toggle). M10: the
+        // update check's switch shows the setting as saved (unreadable settings read off), and only where a check exists.
+        _firstRun.Prepare(_isM3uDefault, _hdr.AutoSwitch, UpdateSwitchState());
         _firstRunOpen = true;
         _ready?.Hide(); // the card takes the ready screen's place at the top-left
         _screen.SetSetupCardOpen(true); // the view shows it (unless the error card is up)
+        DiscloseOnFirstRun(); // M10: the switch row is the disclosure
     }
 
     /// <summary>Done (dismissed for this version, saved) or Not now (this run only): back to the ready screen or playback.</summary>
@@ -654,6 +670,7 @@ public sealed partial class MainWindow : Window
         _firstRunOpen = false;
         _screen.SetSetupCardOpen(false);
         _ready?.Show();
+        RefreshOfferLines(); // M10: the ready screen's offer line, now that it shows again
         if (!dismiss) AppLog.Info("first-run card: Not now");
         else if (_services.FirstRun.Dismiss(_services.Version)) AppLog.Info($"first-run card: Done (dismissed for {_services.Version})");
         else AppLog.Warn($"first-run card: Done, but the dismissal for {_services.Version} was not saved (it shows again next launch)");
@@ -1676,8 +1693,9 @@ public sealed partial class MainWindow : Window
     {
         var card = _screen.State.Card;
         why = _panel.IsOpen ? "the panel is open" : _firstRunOpen ? "the first-run card is open" :
-            _launch is { IsCheckMode: true } ? "check mode" : $"the {card} card shows";
-        return ContextMenuModel.OpensOn(card, _panel.IsOpen) && !_firstRunOpen && _launch is not { IsCheckMode: true };
+            _updateCardOpen ? "the update card is open" : _launch is { IsCheckMode: true } ? "check mode" : $"the {card} card shows";
+        return ContextMenuModel.OpensOn(card, _panel.IsOpen) && !_firstRunOpen && !_updateCardOpen
+            && _launch is not { IsCheckMode: true };
     }
 
     /// <summary>Opens the menu at <paramref name="at"/> (Root's coordinates), unless something on screen keeps its own clicks.</summary>
@@ -1694,7 +1712,7 @@ public sealed partial class MainWindow : Window
         _menuPipeline = _pipeline;
         var items = ContextMenuModel.Build(hasItem, playing: hasItem && card != Card.Paused, PanelRows() ?? [], _stats.IsShown,
             fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen, sync: MenuSyncNow(),
-            chapters: hasItem ? MenuChaptersNow() : null);
+            chapters: hasItem ? MenuChaptersNow() : null, updateVersion: _offer?.Version.ToString());
         try
         {
             _menu.Show(items, Root, at);
@@ -1723,7 +1741,7 @@ public sealed partial class MainWindow : Window
     {
         if (_closed) return;
         if (action is MenuAction.PlayPause or MenuAction.Audio or MenuAction.Subtitle or MenuAction.AudioSync
-                or MenuAction.SubtitleSync or MenuAction.Chapter
+                or MenuAction.SubtitleSync or MenuAction.Chapter or MenuAction.Update
             && !MenuMayOpen(out var why))
         {
             AppLog.Info($"menu: {action} ignored, {why}");
@@ -1783,6 +1801,12 @@ public sealed partial class MainWindow : Window
             case MenuAction.ToggleStats:
                 AppLog.Info("menu: stats for nerds");
                 ToggleStats("menu");
+                break;
+            case MenuAction.Update:
+                // M10: the user chose this moment. A playing item pauses through the play intent, as any card does (R14).
+                AppLog.Info("update: offer shown on menu");
+                if (PlaybackReady && _screen.State.Card == Card.None) RequestPause();
+                OpenUpdateCard("menu");
                 break;
         }
     }
@@ -3347,6 +3371,7 @@ public sealed partial class MainWindow : Window
             }
             AppLog.Info("MediaEnded");
             _screen.OnEnded(); // the Finished card (the status above already dropped its held Play; the screen drops its own)
+            _ui.TryEnqueue(() => StartUpdateCheck("Finished card")); // M10: a calm moment (this is a Media Foundation thread)
             // The end clears the item's resume entry (a file write: on a worker).
             if (_resume is { } tracker) _ = Task.Run(tracker.OnEnded);
         };
@@ -3375,6 +3400,7 @@ public sealed partial class MainWindow : Window
                     ApplyPendingAudio();
                     RefreshPanel();
                     ShowDolbyHintOnce();
+                    StartUpdateCheck("first Playing"); // M10: a background check shows nothing, so playback is a calm moment for it
                 });
             }
         };
@@ -3455,6 +3481,7 @@ public sealed partial class MainWindow : Window
             _settle.Dispose();
         });
         Teardown("title lookup cancel", _titleLookup.Cancel);
+        Teardown("update cancel", CancelUpdateWork); // M10: a check or a download still running stops with the window
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
         Teardown("seek test stop", () => _seekTest?.Stop());
         Teardown("volume check stop", () => _volumeCheck?.Stop());

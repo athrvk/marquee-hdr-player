@@ -6,6 +6,7 @@ using Marquee.Core.Identity;
 using Marquee.Core.Launch;
 using Marquee.Core.Logging;
 using Marquee.Core.Resume;
+using Marquee.Core.Update;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Windows.AppLifecycle;
@@ -14,8 +15,10 @@ namespace Marquee.App;
 
 /// <summary>
 /// Marquee's own Main (the XAML-generated one is disabled): parse the command line and start the log; run
-/// <c>--register</c> / <c>--unregister</c> and exit; otherwise (not in a check mode) make sure the per-user registration
-/// exists (Release builds) and hand the launch to an already running Marquee, else start the app.
+/// <c>--register</c> / <c>--unregister</c> and exit; otherwise (not in a check mode) hand the launch's source to the reopened
+/// Marquee when an update is installing, make sure the per-user registration exists (Release builds) and hand the launch to an
+/// already running Marquee, else start the app. After the window, an update the user asked for is committed and its installer
+/// started (<see cref="UpdateLaunch"/>).
 /// </summary>
 static class Program
 {
@@ -43,7 +46,7 @@ static class Program
     {
         WinRT.ComWrappersSupport.InitializeComWrappers();
 
-        var paths = AppPaths.ForCurrentUser();
+        var paths = AppPaths.ForCurrentUser(Dev);
         LaunchArgs? launch = null;
         string? error = null;
         try
@@ -87,15 +90,27 @@ static class Program
             finally { AppLog.Close(); }
         }
 
+        // Only where it acts (ruling U16): never in a registration mode (above) or a check mode.
+        var update = flags.CheckMode ? null : UpdateServices.Create(paths, Dev, exePath, AssemblyVersionValue(), services.Settings);
+        services = services with { Update = update };
+
         if (flags.CheckMode)
         {
             AppLog.Info("check mode: no registration, no single instance");
         }
         else
         {
-            if (AutoRegister) EnsureRegistered(services.Registration, exePath);
+            // An install is running (this isn't the copy it reopens): the source goes to the reopened Marquee, before the key is
+            // taken and before the registration is checked (ruling R-E: never a registry write from a half-copied install).
+            var installing = update is not null
+                && UpdateHandoff.AtLaunch(update.Store.Load().Pending, flags.AfterUpdate, update.Probe) == LaunchRoute.HandOffAndExit;
+            if (installing && HandOffDuringInstall(update!, launch, paths, flags) is { } handedOff) return handedOff;
+            // A failed hand-off write carries on as no install in progress (the design's failure row), but never writes the
+            // registration while an install may be copying files (R-E).
+            if (AutoRegister && !installing) EnsureRegistered(services.Registration, exePath);
             if (TryRedirect(paths, flags) is { } exitCode)
             {
+                if (exitCode != 0 && update is not null && HandOffAfterFailedRedirect(update, launch, flags)) exitCode = 0;
                 AppLog.Close();
                 return exitCode;
             }
@@ -117,6 +132,13 @@ static class Program
                 SynchronizationContext.SetSynchronizationContext(context);
                 _ = new App(launch, error, services);
             });
+            // Only the in-process flag the window set starts an installer, never a record on disk. Before the log closes.
+            if (update?.InstallRequested is not null)
+            {
+                UpdateLaunch.AfterWindow(update, Dev);
+                // A hand-off write on an activation thread (under the single-instance lock) finishes before the process exits.
+                SingleInstance.FinishUpdate();
+            }
         }
         finally
         {
@@ -158,6 +180,50 @@ static class Program
             AppLog.Error($"registration: {mode} failed: {ex.GetType().Name}: {ex.Message}");
             return 1;
         }
+    }
+
+    /// <summary>
+    /// A launch during an install: its source (if any) is written for the reopened Marquee, and this process exits (0) without a
+    /// window and without the instance key, logged as a redirect is (a file only with <c>--log</c>). Null when the write failed:
+    /// the launch then carries on as if no install were in progress (it redirects, or opens), and its log is decided as usual.
+    /// </summary>
+    static int? HandOffDuringInstall(UpdateServices update, LaunchArgs? launch, AppPaths paths, Flags flags)
+    {
+        var source = launch?.Source;
+        if (!UpdateHandoff.HandOffAtLaunch(source, update.Handoff))
+        {
+            // HandoffFile has logged why; the line stays in memory until this process knows whether it plays.
+            AppLog.Warn("update: a launch arrived during the install, the hand-off failed, carrying on without the registration check");
+            return null;
+        }
+        if (flags.Log) AppLog.Init(paths.Logs, detailed: true, Dev);
+        else AppLog.Discard();
+        AppLog.Info(source is null
+            ? "update: a launch arrived during the install, no source to hand off"
+            : "update: a launch arrived during the install, handed to the reopened Marquee");
+        AppLog.Close();
+        return 0;
+    }
+
+    /// <summary>
+    /// The redirect failed (its log is already decided): the Marquee it found may have been one that just committed an update and
+    /// exited, after this launch read <c>update.json</c> before the pending record was written. The same gate runs again; if an
+    /// install is now in progress, the source is written for the reopened Marquee and the launch exits 0. False when no install
+    /// runs or the write failed: the redirect's failure stands.
+    /// </summary>
+    static bool HandOffAfterFailedRedirect(UpdateServices update, LaunchArgs? launch, Flags flags)
+    {
+        if (UpdateHandoff.AtLaunch(update.Store.Load().Pending, flags.AfterUpdate, update.Probe) != LaunchRoute.HandOffAndExit) return false;
+        var source = launch?.Source;
+        if (!UpdateHandoff.HandOffAtLaunch(source, update.Handoff))
+        {
+            AppLog.Warn("update: the redirect failed during an install, and the hand-off failed too");
+            return false;
+        }
+        AppLog.Info(source is null
+            ? "update: the redirect failed during an install, no source to hand off"
+            : "update: the redirect failed during an install, handed to the reopened Marquee");
+        return true;
     }
 
     /// <summary>Release builds, every normal launch: registers only when missing or dead. Never stops the launch.</summary>
@@ -254,14 +320,17 @@ static class Program
 
     static string AssemblyVersion()
     {
-        var v = typeof(Program).Assembly.GetName().Version;
-        return v is null ? "0.0.0" : $"{v.Major}.{v.Minor}.{v.Build}";
+        var v = AssemblyVersionValue();
+        return $"{v.Major}.{v.Minor}.{v.Build}";
     }
 
+    static Version AssemblyVersionValue() => typeof(Program).Assembly.GetName().Version ?? new Version(0, 0, 0);
+
     /// <summary>The flags Main acts on before the window exists.</summary>
-    readonly record struct Flags(bool Log, bool Register, bool Unregister, bool CheckMode)
+    readonly record struct Flags(bool Log, bool Register, bool Unregister, bool CheckMode, bool AfterUpdate)
     {
-        public static Flags From(LaunchArgs launch) => new(launch.Log, launch.Register, launch.Unregister, launch.IsCheckMode);
+        public static Flags From(LaunchArgs launch) =>
+            new(launch.Log, launch.Register, launch.Unregister, launch.IsCheckMode, launch.AfterUpdate);
 
         /// <summary>
         /// When <see cref="LaunchArgs.Parse"/> threw (the error card shows why): the same flags, read the same way, so
@@ -270,7 +339,7 @@ static class Program
         /// </summary>
         public static Flags Scan(string[] args)
         {
-            bool log = false, register = false, unregister = false, checkMode = false;
+            bool log = false, register = false, unregister = false, checkMode = false, afterUpdate = false;
             foreach (var arg in args)
             {
                 if (arg == "--") break;
@@ -278,8 +347,9 @@ static class Program
                 else if (Is(arg, "--register")) register = true;
                 else if (Is(arg, "--unregister")) unregister = true;
                 else if (Is(arg, "--overlay-check") || Is(arg, "--seek-test") || Is(arg, "--volume-check")) checkMode = true;
+                else if (Is(arg, "--after-update")) afterUpdate = true;
             }
-            return new(log, register, unregister, checkMode);
+            return new(log, register, unregister, checkMode, afterUpdate);
         }
 
         static bool Is(string arg, string flag) => arg.Equals(flag, StringComparison.OrdinalIgnoreCase);

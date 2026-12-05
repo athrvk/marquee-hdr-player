@@ -36,12 +36,15 @@ jobs:
             if ([int]$c.failed -ne 0 -or [int]$c.notExecuted -ne 0) { throw "Failed or skipped tests in $($f.Name)" }
           }
 
-  release:
+  # Runs on every event, so a pull request builds the zip and installer and runs the silent install check.
+  # Only a tag uploads the result for the release job.
+  package:
     needs: test
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-2025
+    # It runs on every PR: a hung install or build never holds a runner for the default 6 hours.
+    timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -52,8 +55,12 @@ jobs:
       - name: Version from tag
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_NAME -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { throw "Tag '$env:GITHUB_REF_NAME' is not vX.Y.Z" }
-          $v = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            if ($env:GITHUB_REF_NAME -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { throw "Tag '$env:GITHUB_REF_NAME' is not vX.Y.Z" }
+            $v = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+          } else {
+            $v = '0.0.0'
+          }
           "VERSION=$v" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Publish (self-contained, win-x64)
@@ -103,6 +110,32 @@ jobs:
           & $iscc "/DAppVersion=$env:VERSION" "/DSourceDir=$src" "/O$out" installer/Marquee.iss
           if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
 
+      # Silent install and uninstall on the runner's own profile. Update mode is not run here (it is an owner check).
+      # Nothing is written into dist: the SHA256SUMS step hashes every file there.
+      - name: Install check
+        # Bounds both Start-Process -Wait calls (Setup or the uninstaller waiting on a prompt that never comes).
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path "dist/Marquee-$env:VERSION-setup.exe").Path
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Setup exited with $($p.ExitCode)" }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{3949B6B7-5552-46D7-8B2F-9699951EF32D}_is1'
+          if (-not (Test-Path $key)) { throw 'The uninstall key is missing after install' }
+          $entry = Get-ItemProperty $key
+          $expected = Join-Path $env:LOCALAPPDATA 'Programs\Marquee\'
+          if ($entry.InstallLocation -ne $expected) { throw "InstallLocation is '$($entry.InstallLocation)', expected '$expected'" }
+          if ($entry.DisplayVersion -ne $env:VERSION) { throw "DisplayVersion is '$($entry.DisplayVersion)', expected '$env:VERSION'" }
+          $exe = Join-Path $expected 'Marquee.exe'
+          if (-not (Test-Path $exe)) { throw 'Marquee.exe is missing after install' }
+          $un = Start-Process (Join-Path $expected 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($un.ExitCode -ne 0) { throw "Uninstaller exited with $($un.ExitCode)" }
+          # The uninstaller re-launches itself from %TEMP%, so the first process can return early. This poll is a hang bound only.
+          $deadline = (Get-Date).AddSeconds(120)
+          while ((Test-Path $key) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Seconds 2 }
+          if (Test-Path $key) { throw 'The uninstall key is still present 120 s after the uninstaller ran' }
+          if (Test-Path $exe) { throw 'Marquee.exe is still present after uninstall' }
+
       - name: Sign (empty for now)
         shell: pwsh
         run: |
@@ -118,8 +151,31 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS'), (($lines -join "`n") + "`n"))
           Get-Content (Join-Path $dist 'SHA256SUMS')
 
+      - name: Upload dist
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v7
+        with:
+          name: marquee-dist
+          path: dist
+          retention-days: 3
+          if-no-files-found: error
+
+  release:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - name: Download dist
+        uses: actions/download-artifact@v8
+        with:
+          name: marquee-dist
+          path: dist
+
       - name: Draft GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --draft --title "Marquee $env:VERSION"
+          GH_REPO: ${{ github.repository }}
+        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --draft --title "Marquee $($env:GITHUB_REF_NAME.TrimStart('v'))"

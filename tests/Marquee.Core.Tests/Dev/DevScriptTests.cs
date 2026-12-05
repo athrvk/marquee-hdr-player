@@ -415,4 +415,29 @@ public class DevScriptTests
     {
         Assert.Contains("unexpected", Fails(line).Reason);
     }
+
+    // ---- M10: the update steps ----
+
+    [Fact]
+    public void Update_steps_parse()
+    {
+        Assert.Equal(new DevStep(1, null, DevStepKind.UpdateOffer, "update-offer"), One("update-offer"));
+        Assert.Equal(new DevStep(1, null, DevStepKind.UpdateCard, "update-card"), One("update-card"));
+        Assert.Equal(new DevStep(1, null, DevStepKind.UpdateChoose, "update-choose notnow", Pick: DevUpdatePick.NotNow), One("update-choose notnow"));
+        Assert.Equal(DevUpdatePick.Update, One("update-choose UPDATE").Pick);
+        Assert.Equal(DevUpdatePick.Skip, One("update-choose skip").Pick);
+        Assert.Equal(DevUpdatePick.Page, One("update-choose page").Pick);
+        Assert.Equal(new DevStep(1, S(2), DevStepKind.UpdateCard, "at 2 update-card"), One("at 2 update-card"));
+    }
+
+    [Fact]
+    public void Update_choose_needs_a_known_pick()
+    {
+        var e = Fails("update-choose maybe");
+        Assert.Equal(1, e.Line);
+        Assert.Equal("bad choice \"maybe\": update-choose takes update, skip, notnow or page", e.Reason);
+        Assert.StartsWith("missing argument", Fails("update-choose").Reason);
+        Assert.StartsWith("unexpected", Fails("update-offer now").Reason);
+        Assert.StartsWith("unexpected", Fails("update-card now").Reason);
+    }
 }

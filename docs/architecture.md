@@ -1227,3 +1227,116 @@ flowchart LR
   (from <t>)` (with `(no seek: within 0.5 s)` for a no-op), `chapter: last chapter`, `chapter: keys ignored (<why>)`.
 - Debug: `dev script: <n> audio offset … in effect|held (paused)|not applied (…)|staged (nowait…)`, `dev script: <n> subtitle
   offset … re-timed|staged (nowait)|not applied (…)`, `dev script: <n> chapter: no seek (…)`, `dev script: <n> issued (nowait): …`.
+
+## 15. The update check (M10)
+
+Marquee tells a GitHub user when a newer release exists, at a calm moment, and the installed copy can update itself after the
+user agrees. [The design](design/m10-update-check.md) is the authority; this is the map. The code is `src/Marquee.Core/Update`
+(pure, tested with fake handlers and fake clocks) and the App's `MainWindow.Update*.cs` partials and `Program.Main`.
+
+### Which builds check
+
+```mermaid
+flowchart TD
+  S[Marquee starts] --> P{PackageIdentity.HasIdentity}
+  P -- yes --> OFFP[packaged: no check, no UI, update files ignored]
+  P -- no --> D{Debug build?}
+  D -- yes --> DEV{MARQUEE_DEV_UPDATE_FEED set?}
+  DEV -- no --> OFFD[debug without the dev feed: no check, logs update: off - debug build]
+  DEV -- yes --> FAKE[debug with the dev feed: checks at once against the fake folder, dev-only files, never starts anything]
+  D -- no --> CM{check mode, --register,<br/>--unregister or a redirect?}
+  CM -- yes --> OFFC[no check in this process]
+  CM -- no --> K{HKCU Inno uninstall key<br/>InstallLocation = this exe's folder?}
+  K -- yes --> INST[installed: in-place update]
+  K -- no --> PORT[portable: link to the release page]
+```
+
+Only the installed and portable kinds ever send a request. A Debug build never checks, except with the dev feed: then it checks at once against a folder on disk (no socket) and writes only dev files. The kind comes from `BuildKind.Classify` (the HKCU uninstall entry's
+`InstallLocation` against the exe's folder). The check runs at most once a day, and only after the user has been told: the
+disclosure (first-run card, or a notice at a calm moment) comes first, and checking starts at the next launch. The setup card's
+"Check GitHub for a new version" switch (`updateCheck` in `settings.json`) turns it off. An unreadable `settings.json` reads as off.
+While the check is off, the calm-moment notice isn't shown and its flag stays unset.
+
+### The installed flow
+
+```mermaid
+sequenceDiagram
+  actor U as User
+  participant M as Marquee (UI)
+  participant W as Worker
+  participant GH as github.com (release assets)
+  participant P as Program.Main (after the window)
+  participant I as Inno setup (silent)
+  participant N as Marquee --after-update
+  U->>M: Update and restart (card)
+  M->>W: Task.Run download (cancellable)
+  W->>GH: GET SHA256SUMS (64 KB at most)
+  W->>GH: GET Marquee-X.Y.Z-setup.exe into updates (as .part)
+  W->>W: SHA-256 while streaming, size = API size, hash = SHA256SUMS line (and the asset digest, when given)
+  W->>W: rename .part to setup.exe, save readyInstaller to update.json
+  W-->>M: verified
+  M->>M: set the in-process install flag, close the window normally (resume saved, HDR restored)
+  M->>P: Application.Start returns
+  P->>P: commit under the single-instance lock (a kept source cancels, see below)
+  P->>P: write the pending record (marqueePid)
+  P->>I: CreateProcess setup.exe /VERYSILENT ... /MARQUEEUPDATE=1 /MARQUEEPID=pid
+  P->>P: add setupPid to the record, exit (sources from here go to update-handoff.json)
+  I->>I: SetupMutex MarqueeSetup, InitializeSetup waits for marqueePid to exit
+  I->>I: replace files, skip --register in update mode
+  I->>N: [Run] Marquee.exe --after-update (nowait)
+  N->>N: take the instance key, play a handed-off source if any
+  N->>N: wait on the setup process's exit (event wait on its handle)
+  N->>N: mutex gone, so the verdict: Updated to X.Y.Z, sweep updates
+```
+
+The installer is never started in a Debug build: the Debug seam logs `update: dev: would start ...` and exits. Every file the
+update code reads or writes has a dev variant (`update-dev.json`, `update-handoff-dev.json`, `updates-dev\`, `settings-dev.json`).
+
+### A Play during an update
+
+A film is never lost to an update (owner ruling O1).
+
+```mermaid
+stateDiagram-v2
+  [*] --> Downloading: Update and restart
+  Downloading --> Idle: a source arrives (download cancelled, the source plays)
+  Downloading --> Verified: hash ok (readyInstaller saved)
+  Verified --> Closing: the window closes for the update
+  Closing --> Cancelled: a source was kept while closing
+  Cancelled --> [*]: the key is released, the source relaunched, the installer kept and offered at the next calm moment
+  Closing --> Committed: no source kept (TryCommitUpdate)
+  Committed --> Installing: CreateProcess setup.exe
+  Installing --> Installing: a source arrives (written to update-handoff.json)
+  Installing --> Reopened: setup runs Marquee --after-update
+  Reopened --> [*]: plays the newest handed-off source, then the verdict once setup has exited
+```
+
+| A "Play" arrives... | What happens |
+|---|---|
+| During the download | It plays here, and the download is cancelled |
+| After "verified", before the commit | The update is cancelled, the source relaunches, the installer stays and is offered again |
+| After the commit, while this process still holds the key | It is written to `update-handoff.json` |
+| After this process exited, while Setup runs | `Program.Main` sees the install in progress (the `MarqueeSetup` mutex, or a live process from the pending record, matched by start time) before taking the key, writes the source to the hand-off file and exits |
+| After the reopened Marquee took the key | It redirects there once Setup has exited; until then it is handed off and played when Setup exits |
+
+One gap is accepted: a Play during a manual or winget install (the Setup mutex held, no pending record) is handed off and plays
+only at the next launch without a source (`docs/open-items.md`, "M10 follow-ups").
+
+### `Marquee.Core.Update`
+
+| File | What |
+|---|---|
+| `BuildKind.cs` | Packaged, Debug, installed or portable, from the build and the HKCU uninstall entry |
+| `UpdateGate.cs`, `UpdateSchedule.cs` | Why a check may not run (kind, switch, disclosure), and whether one is due (24 h) |
+| `ReleaseVersion.cs` | Tag and version parsing and comparison; the setup asset's name |
+| `GitHubReleaseFeed.cs`, `UpdateHttp.cs` | The one `GET` for the latest release, validated to this repository's URLs; the shared client and its no-redirect handler |
+| `Sha256Sums.cs` | Parses `SHA256SUMS` |
+| `UpdateChecker.cs` | The daily check: gate, schedule, request, outcome (offered, up to date, skipped, failed), cached in the store |
+| `UpdateStore.cs`, `AtomicFile.cs` | `update.json` (last check, cached release, ready installer, pending install, failures, notice flag) and its atomic replace |
+| `UpdateDownloader.cs` | Download, size and SHA-256 checks while streaming, cancellation, the `.part` rename |
+| `InstallerCommand.cs`, `IInstallProbe.cs` | The silent Setup command line; the probe for a running Setup |
+| `UpdateHandoff.cs`, `UpdateStartup.cs` | The hand-off file for sources that arrive mid-install; the launch-time chain (gate, sweep, after-update) |
+| `UpdateVerdict.cs` | After an update: "installed", or "did not install" with a failure count |
+| `UpdateCardModel.cs`, `UpdateSurfaces.cs`, `UpdateText.cs` | The card's phases and buttons, where an offer shows, every user-facing string |
+| `UpdateSwitch.cs` | The settings switch that fails closed |
+| `DevUpdateSeam.cs`, `FolderFeedHandler.cs` | The Debug-only fake feed: environment variables, and a handler that serves a folder instead of GitHub |

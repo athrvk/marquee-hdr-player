@@ -5,7 +5,7 @@ using Marquee.Core.Tracks;
 namespace Marquee.Core.Screen;
 
 /// <summary>What a menu entry does when picked.</summary>
-public enum MenuAction { PlayPause, Audio, Subtitle, OpenFile, Fullscreen, CopyDebugInfo, ToggleStats, AudioSync, SubtitleSync, Chapter }
+public enum MenuAction { PlayPause, Audio, Subtitle, OpenFile, Fullscreen, CopyDebugInfo, ToggleStats, AudioSync, SubtitleSync, Chapter, Update }
 
 /// <summary>
 /// One entry of the right-click menu. A parent (Audio, Subtitles) carries <see cref="Children"/>; a child's
@@ -38,7 +38,7 @@ public static class ContextMenuModel
     /// item or when <see cref="MenuSync"/> says so; Reset is disabled at 0 and names the value otherwise.
     /// </summary>
     public static IReadOnlyList<MenuItem> Build(bool hasItem, bool playing, IReadOnlyList<PanelRow> panelRows, bool statsShown, bool fullscreen,
-        MenuSync? sync = null, MenuChapters? chapters = null) =>
+        MenuSync? sync = null, MenuChapters? chapters = null, string? updateVersion = null) =>
     [
         new(playing ? "Pause" : "Play", "Space", MenuAction.PlayPause, hasItem),
         Separator(),
@@ -53,7 +53,15 @@ public static class ContextMenuModel
         Separator(),
         new("Copy debug info", null, MenuAction.CopyDebugInfo, hasItem),
         new("Stats for nerds", "I", MenuAction.ToggleStats, true, Checked: statsShown),
+        .. UpdateItem(updateVersion),
     ];
+
+    /// <summary>
+    /// "Update to Marquee X…" after its own separator, the last entries (M10; pre-flight U19: callers pass the optional
+    /// arguments by name). Present only with a version: an offer pending and not skipped. "Not now" doesn't remove it.
+    /// </summary>
+    private static MenuItem[] UpdateItem(string? updateVersion) =>
+        string.IsNullOrEmpty(updateVersion) ? [] : [Separator(), new($"Update to Marquee {updateVersion}…", null, MenuAction.Update, true)];
 
     private static MenuItem Parent(string label, MenuAction action, string section, bool hasItem, IReadOnlyList<PanelRow> rows,
         MenuItem[]? syncItems)

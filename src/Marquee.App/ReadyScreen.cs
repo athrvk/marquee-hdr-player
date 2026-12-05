@@ -13,7 +13,8 @@ namespace Marquee.App;
 /// <see cref="HoverStyle"/>: "Open file" (M6: Windows' file picker) and "Setup", which reopens the first-run card. The
 /// first-run card takes this place while it is open (<see cref="Hide"/>, then <see cref="Show"/>). Only the text and the
 /// links take the pointer: a click anywhere else reaches the picture layer as before (a double-click still toggles full
-/// screen). While the stats panel shows, the block keeps left of it (<see cref="KeepLeftOf"/>). UI thread only.
+/// screen). While the stats panel shows, the block keeps left of it (<see cref="KeepLeftOf"/>). M10: an update offer adds a
+/// quiet line under the links (<see cref="SetUpdateLine"/>). UI thread only.
 /// </summary>
 sealed class ReadyScreen
 {
@@ -25,6 +26,10 @@ sealed class ReadyScreen
     readonly StackPanel _panel;
     readonly TextBlock _wordmark;
     readonly TextBlock _line;
+    readonly Border _updateHolder;
+    IntermissionCard.OfferLine? _update;
+    (string Text, string Link)? _updateShown;
+    double? _keepLeftOf;
 
     public ReadyScreen(Grid root)
     {
@@ -71,6 +76,9 @@ sealed class ReadyScreen
         links.Children.Add(TextLink("", "Open file", () => OpenClicked?.Invoke())); // Segoe Fluent Icons: OpenFile
         links.Children.Add(TextLink("", "Setup", () => SetupClicked?.Invoke()));    // Segoe Fluent Icons: Settings
         _panel.Children.Add(links);
+        // M10: the update line goes under the links (SetUpdateLine); this holder keeps its place in the block.
+        _updateHolder = new Border { Margin = new Thickness(0, 28, 0, 0), Visibility = Visibility.Collapsed };
+        _panel.Children.Add(_updateHolder);
         Canvas.SetZIndex(_panel, ZIndex);
         root.Children.Add(_panel);
         _panel.SizeChanged += (_, _) => SizeChanged?.Invoke();
@@ -84,6 +92,32 @@ sealed class ReadyScreen
 
     /// <summary>The Open file link was clicked: the window opens Windows' file picker.</summary>
     public event Action? OpenClicked;
+
+    /// <summary>The update line's link ("Update…" or "Install…", M10) was clicked: the window opens the update card.</summary>
+    public event Action? UpdateClicked;
+
+    /// <summary>
+    /// The quiet update line under the links (M10): "Marquee 0.10.1 is available · Update…", 14 px and dimmer than the
+    /// links, the link in the <see cref="HoverStyle"/>. Null text removes it. Set again with the same words, nothing is rebuilt
+    /// (a click on it is never lost). It keeps left of the stats panel with the block (<see cref="KeepLeftOf"/>).
+    /// </summary>
+    public void SetUpdateLine(string? text, string? link)
+    {
+        (string Text, string Link)? next = text is not null && link is not null ? (text, link) : null;
+        if (next == _updateShown) return;
+        _updateShown = next;
+        if (next is not { } line)
+        {
+            _update = null;
+            _updateHolder.Child = null;
+            _updateHolder.Visibility = Visibility.Collapsed;
+            return;
+        }
+        _update = IntermissionCard.UpdateLine(line.Text, line.Link, () => UpdateClicked?.Invoke());
+        _update.KeepLeftOf(_keepLeftOf is { } r ? Math.Max(0, r - _panel.Margin.Left) : null);
+        _updateHolder.Child = _update.Row;
+        _updateHolder.Visibility = Visibility.Visible;
+    }
 
     public bool IsShown => _panel.Visibility == Visibility.Visible;
 
@@ -105,6 +139,8 @@ sealed class ReadyScreen
         _wordmark.MaxWidth = max;
         _line.MaxWidth = max;
         _line.TextWrapping = right is null ? TextWrapping.NoWrap : TextWrapping.Wrap;
+        _keepLeftOf = right;
+        _update?.KeepLeftOf(right is null ? null : max);
     }
 
     /// <summary>

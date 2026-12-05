@@ -53,11 +53,29 @@ Download from the project's [GitHub Releases](https://github.com/athrvk/marquee-
 - **`Marquee-X.Y.Z-win-x64.zip`**, portable. Unzip it anywhere and run `Marquee.exe`. If you move the folder later, run
   `Marquee.exe --register` once from its new place.
 
+The installed copy can update itself after asking you; the zip copy tells you when a new version is out and links to the release
+page. See [Updates and privacy](#updates-and-privacy).
+
 **Marquee is not code-signed yet,** so Windows warns about it:
 
 - **SmartScreen** ("Windows protected your PC"): choose **More info**, then **Run anyway**.
 - **Smart App Control**, if it is on (enforcement mode), blocks unsigned apps and has no way to allow a single one. Your options are
   to turn Smart App Control off in Windows Security or to wait for a signed release.
+
+## Updates and privacy
+
+GitHub builds (the installer and the zip) check for a newer release. Nothing else in Marquee talks to GitHub. Debug builds never check.
+
+- **What is sent:** once a day at most, Marquee sends one unauthenticated HTTPS `GET` to `api.github.com` for the latest release.
+  GitHub sees your IP address and the request time, as it does for any download from the releases page. The request carries no
+  version, no identifier, no cookie and nothing about what you watch; the only thing that names the app is the User-Agent, `Marquee`. Nothing is sent to Marquee's authors, and there is no telemetry.
+- **When it starts:** only after Marquee has told you, and from the next launch.
+- **What isn't sent:** anything else, unless you choose to update. Then the installer and `SHA256SUMS` are downloaded from the same
+  release, and Marquee checks the installer against them before it runs it.
+- **How to turn it off:** the "Check GitHub for a new version once a day" switch on the setup card (the ready screen's Setup link), or
+  `"updateCheck": false` in `%LOCALAPPDATA%\Marquee\settings.json`.
+- **Zip and Store copies:** the zip copy only tells you a new version exists and points to the release page; it never downloads or
+  installs anything. Store copies, when they exist, never check, because the Store updates them.
 
 ## Opening local files
 
