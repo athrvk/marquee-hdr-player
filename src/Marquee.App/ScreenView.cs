@@ -141,6 +141,7 @@ sealed class ScreenView
             _bar.FullscreenButtonClicked += () => FullscreenButtonClicked?.Invoke();
             _bar.ScrubHover += OnScrubHover;
             _bar.ScrubCommit += OnScrubCommit;
+            _bar.DragChanged += dragging => ScrubbingChanged?.Invoke(dragging);
             _card!.ChipClicked += chip => ChipClicked?.Invoke(chip);
             _card.WatchAgainClicked += () => WatchAgainClicked?.Invoke();
             _card.PlayNextClicked += () => PlayNextClicked?.Invoke();
@@ -269,6 +270,15 @@ sealed class ScreenView
     /// <summary>A scrub on the bar's line (a click, or a drag's release): the position to seek to. Never for an unknown duration.</summary>
     public event Action<TimeSpan>? ScrubCommitted;
 
+    /// <summary>A drag along the bar's line started (true) or ended (false), however it ended (live only; UI thread).</summary>
+    public event Action<bool>? ScrubbingChanged;
+
+    /// <summary>
+    /// A real pointer move over the window (UI thread): the same filter as the bar's and cursor's (a move with no motion, or
+    /// the first one, is none), so OLED care wakes on exactly what shows the bar.
+    /// </summary>
+    public event Action? RealPointerMove;
+
     /// <summary>
     /// Every 5 s on the bar's tick, shown or not (live only; UI thread): the window updates the media flyout's timeline
     /// (design M6 "Media keys and the media flyout"), with no timer of its own.
@@ -305,6 +315,7 @@ sealed class ScreenView
         _lastPointer = at;
         if (last is null || last == at) return;
         _model.PointerMoved();
+        RealPointerMove?.Invoke();
     }
 
     void QueueRender()

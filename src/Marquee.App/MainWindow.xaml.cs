@@ -267,6 +267,8 @@ public sealed partial class MainWindow : Window
         {
             if (_menuOpen) _ui.TryEnqueue(CloseMenuIfCovered);
         };
+        // OLED care: made before anything below can show the ready screen, open an item or show the stats panel.
+        InitOled(launch);
         // M6: a video or a playlist dropped anywhere on the window opens (no drop overlay over the picture).
         Root.AllowDrop = true;
         Root.DragEnter += OnDragEnter;
@@ -405,6 +407,7 @@ public sealed partial class MainWindow : Window
                 ready.Hide();
                 _ready = null; // CloseFirstRun shows it again only while it exists
                 _screen.SetReady(false);
+                RefreshOled();
                 AppLog.Info($"ready screen: a {SourceKind(args.Source!)} was handed over; it opens as a first launch (the ready screen is gone)");
             }
             else AppLog.Info($"replace: the {DescribeItem()} item is replaced by a {SourceKind(args.Source!)}");
@@ -621,6 +624,7 @@ public sealed partial class MainWindow : Window
         _ready.KeepLeftOf(StatsTextRight()); // the panel may already show
         _ready.Show();
         _screen.SetReady(true);
+        RefreshOled();
         AppLog.Info("ready screen shown");
         StartUpdateCheck("ready screen"); // M10: a calm moment
     }
@@ -829,6 +833,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     async void OnDragEnter(object sender, DragEventArgs e)
     {
+        _oled.Input(InputKind.Mouse); // OLED care: a drag coming over the window is a move (it raises no pointer move)
         // The answer is replaced only once worked out (DragEnter can come again as the pointer crosses the window's own
         // elements; clearing it first would drop the copy cursor meanwhile). A stale "yes" can't open the wrong thing: the
         // drop reads the items again.
@@ -1563,11 +1568,13 @@ public sealed partial class MainWindow : Window
         {
             _statsTimer.Stop();
             _stats.Show(false);
+            _oled.SetStatsOpen(_stats.IsShown);
             AppLog.Info($"stats: hidden ({why})");
             return;
         }
         _statsModel.Reset(); // no speed averaged over the hidden time, no graph spliced across it
         _stats.Show(true);
+        _oled.SetStatsOpen(_stats.IsShown);
         RenderStats();
         _statsTimer.Start();
         AppLog.Info($"stats: shown ({why})");
@@ -1722,7 +1729,7 @@ public sealed partial class MainWindow : Window
         _menuPipeline = _pipeline;
         var items = ContextMenuModel.Build(hasItem, playing: hasItem && card != Card.Paused, PanelRows() ?? [], _stats.IsShown,
             fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen, sync: MenuSyncNow(),
-            chapters: hasItem ? MenuChaptersNow() : null, updateVersion: _offer?.Version.ToString());
+            chapters: hasItem ? MenuChaptersNow() : null, updateVersion: _offer?.Version.ToString(), oledCare: _oled.Enabled);
         try
         {
             _menu.Show(items, Root, at);
@@ -1803,6 +1810,10 @@ public sealed partial class MainWindow : Window
             case MenuAction.Fullscreen:
                 AppLog.Info("menu: toggle full screen");
                 ToggleFullscreen();
+                break;
+            case MenuAction.ToggleOledCare:
+                AppLog.Info("menu: OLED care");
+                ToggleOledCare("menu");
                 break;
             case MenuAction.CopyDebugInfo:
                 AppLog.Info("menu: copy debug info");
@@ -3495,6 +3506,8 @@ public sealed partial class MainWindow : Window
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
         Teardown("seek test stop", () => _seekTest?.Stop());
         Teardown("volume check stop", () => _volumeCheck?.Stop());
+        // OLED care: no more input or scene reaches it, and its timers stop (before the screen and the stats panel go).
+        Teardown("oled dispose", DisposeOled);
         // Before the player and the source go: the stats tick reads both.
         Teardown("stats stop", () =>
         {

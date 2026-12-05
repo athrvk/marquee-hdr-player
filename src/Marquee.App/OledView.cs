@@ -125,6 +125,30 @@ sealed class OledView
         if (!_pressHeld) Collapse();
     }
 
+    /// <summary>
+    /// Applies the model's state: <see cref="OledDim.Black"/> fades the cover in (once: a fade under way or held is left
+    /// alone, and the stats panel is left as it is under it); <see cref="OledDim.Stats"/> fades the stats panel;
+    /// <see cref="OledDim.None"/> lifts the cover at once and brings the panel back. Then the shift. Repeats are no-ops.
+    /// </summary>
+    public void Apply(OledState state)
+    {
+        switch (state.Dim)
+        {
+            case OledDim.Black:
+                if (!IsBlack) FadeToBlack();
+                break;
+            case OledDim.Stats:
+                if (IsBlack) Wake(); // not reachable from the model today (black wakes to None first), kept safe
+                SetStatsFaded(true);
+                break;
+            default:
+                if (IsBlack) Wake();
+                SetStatsFaded(false);
+                break;
+        }
+        SetShift(state.X, state.Y);
+    }
+
     /// <summary>The stats panel fades (true) or is back at once (false); it never opens or closes.</summary>
     public void SetStatsFaded(bool faded) => _stats.SetFaded(faded);
 

@@ -81,7 +81,7 @@ sealed class BottomBar
     bool _visible;
     // The line's pointer state: inside its bounds; a left press on it not yet released (its pointer and x); a drag (the
     // pressed pointer moved DragThreshold or more, and is captured); and a drag's release committed, so the Tapped that may
-    // follow it commits nothing.
+    // follow it commits nothing. A drag is only ever set through SetDragging, which raises DragChanged.
     bool _lineInside, _pressed, _dragging, _suppressTap;
     uint _pressId;
     double _pressX;
@@ -324,6 +324,17 @@ sealed class BottomBar
     /// </summary>
     public event Action<bool>? PointerOverChanged;
 
+    /// <summary>A drag along the line started (true) or ended (false), however it ended: released, cancelled or dropped (OLED care's held step).</summary>
+    public event Action<bool>? DragChanged;
+
+    /// <summary>The one way the drag state changes: <see cref="DragChanged"/> on each change.</summary>
+    void SetDragging(bool dragging)
+    {
+        if (_dragging == dragging) return;
+        _dragging = dragging;
+        DragChanged?.Invoke(dragging);
+    }
+
     /// <summary>The gradient's height from the bottom edge.</summary>
     public double Height => BarHeight;
 
@@ -541,7 +552,7 @@ sealed class BottomBar
             if (!point.Properties.IsLeftButtonPressed) _pressed = false; // released where the line never heard it
             else if (Math.Abs(point.Position.X - _pressX) >= DragThreshold && _lineArea.CapturePointer(e.Pointer))
             {
-                _dragging = true; // captured: the moves and the release come here even off the line
+                SetDragging(true); // captured: the moves and the release come here even off the line
                 UpdateLineHover();
             }
         }
@@ -590,7 +601,7 @@ sealed class BottomBar
         _pressed = false;
         if (!_dragging) return;
         AppLog.Info($"bar: scrub drag cancelled ({why}), no seek");
-        _dragging = false;
+        SetDragging(false);
         _lineInside = false;
         UpdateLineHover();
         ScrubHover?.Invoke(null);
@@ -599,7 +610,7 @@ sealed class BottomBar
     /// <summary>Ends a drag: no longer dragging (first, so the capture-lost it raises cancels nothing), then the capture goes.</summary>
     void EndDrag()
     {
-        _dragging = false;
+        SetDragging(false);
         _lineArea.ReleasePointerCaptures();
         UpdateLineHover();
     }
@@ -613,7 +624,7 @@ sealed class BottomBar
         _pressed = _suppressTap = false;
         if (_dragging)
         {
-            _dragging = false;
+            SetDragging(false);
             _lineArea.ReleasePointerCaptures();
         }
         _lineInside = false;
