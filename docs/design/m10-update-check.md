@@ -886,7 +886,7 @@ during an install writes a file only with `--log`, as a launch that redirects do
 - The fake setup EXE in a feed folder is any small file. A test fixture or the dev-script skill writes it with its
   `SHA256SUMS`. A real Marquee installer must never be put in a feed folder (AGENTS.md: it would run `--register`).
 - **`MARQUEE_DEV_SCRIPT` steps:** `update-offer` (wait for the offer), `update-card` (open it), `update-choose <update|skip|notnow|page>`,
-  and `state` fields `update=<none|offered x.y.z|downloading n%|verified|failed>`. "page" logs the URL and opens no browser under
+  and `state` fields `update=<none|offered:X.Y.Z|downloading:N|verified|failed>` (no spaces: the `state` line is space-separated). "page" logs the URL and opens no browser under
   the script.
 
 ## Testing
@@ -1058,6 +1058,64 @@ Every question the builder check raised (`.superpowers/m10-builder-check.md`, a 
 | §8 The UI thread and `UpdateStore`'s writers | O8. `Task.Run` plus `ConfigureAwait(false)`, hashing on a worker, progress throttled, `UpdateStore` locked ([The check](#the-check), [Storage](#storage)) |
 | §9 Inno and registry facts; the `+sha` version | Confirmed facts are in the recon. The version uses `AssemblyVersion` (O9). No new `IRegistryReader`: the existing `IRegistryWriter.GetString` reads HKCU, and the HKLM branch is dropped |
 | §10 The disclosure trigger, the CI step, `html_url`, the menu | O10 for the trigger and the CI step's place. The hard-coded repository name is an open item. `ContextMenuModel.Build` gains `updateVersion`, and `MenuAction` gains `Update` |
+
+## Build decisions
+
+Where the code differs from the text above, or the text was silent, this is what was built. The first group are the plan's
+rulings (R-A to R-H, U13), accepted in the pre-flight; the second group are decisions made while building.
+
+**Plan rulings, accepted**
+
+- **R-A: `update.json` also caches the last validated release** (`latestRelease`), so "the next launch offers again" holds within
+  24 h without a second request. The gate still applies to a cached offer, and a 404 clears it.
+- **R-B: the update handler never redirects** (`AllowAutoRedirect = false`, no cookies). `UpdateDownloader` follows redirects
+  itself, so "HTTPS to HTTP is refused" is testable with a fake handler and stricter than the framework's rule.
+- **R-C: `InstallerCommand.For(logPath, pid)`** returns argument-list elements with no quote characters, and the installer's path
+  goes to `ProcessStartInfo.FileName`. The design's three-argument form loses its first argument; the intent (a path with spaces
+  survives) is kept.
+- **R-D: the workflow splits into `package` (every event, PRs included) and `release` (tags only).** The design put the install
+  check in the tag-only job, but CI has to be validated on a PR run. The check still runs before the draft is created
+  (`needs: package`).
+- **R-E: the hand-off gate runs before `EnsureRegistered` as well as before the instance key**, so a launch during an install
+  never writes the registry from a half-copied install.
+- **R-G: the `state` field reads `update=offered:X.Y.Z` and `downloading:N`**, because the line is space-separated. The text
+  above is corrected.
+- **R-H: no installer starts without a saved pending record.** Without the record no verdict is possible, so the update is
+  abandoned, the key released and a handed-off source relaunched. The design was silent.
+- **U13: the disclosure notice lives as long as `Notices.ResumedLife` (3 s)**, the longest existing notice life, as "usual place
+  and timing" asks. An earlier build used 6 s; that contradicted the text. It clears when playback resumes. Owner check 9 asks
+  whether 3 s is long enough to read.
+
+**Decisions during the build**
+
+1. **Atomic writes.** `update.json` and the hand-off file are replaced with `File.Replace` and a `.bak` that is then deleted,
+   through a shared `AtomicFile`. `File.Move(overwrite)` was refused with access denied against a reader opened with
+   `FileShare.Delete`. `AtomicFile` retries a bounded number of times when the target appears or vanishes mid-replace.
+2. **Hand-off temp files.** The sweep matches the file's own name (`<name>.*.tmp`), so the Debug file's temps stay apart. A temp
+   file counts as in flight only when its pid is alive and that process started at or before the file's last write; otherwise it
+   is swept, so a stream URL never survives under a reused pid. `Take` moves the file aside to `<name>.<pid>.take.tmp`.
+3. **Download size.** A body longer than the size the API reports is cut off and treated as a checksum mismatch; nothing past that
+   size is written.
+4. **Redirects are never logged by target.** `Location` headers and redirect URLs stay out of the log; only the hop count is
+   written.
+5. **Store refusals.** When `update.json` can't be read, `UpdateVerdict.Decide` applies no outcome and counts no failure. It
+   decides inside the locked `Change`, so a failure is counted once even when two decides race.
+6. **The settings switch fails closed.** If turning the check off can't be saved, it stays off for the rest of the process
+   (`UpdateSwitch`), and after any failed save the switch shows the setting actually in effect.
+7. **The startup chain** (`UpdateStartup`, in Core). While an install runs it neither touches the hand-off file nor sweeps. It
+   reloads state before the sweep and skips the sweep when the store can't be read (`UpdateStore.TryLoad`). A launch whose
+   arguments failed neither takes nor deletes the hand-off file, so the next launch with no source of its own plays it (O1; this
+   departs from "deleted either way" in "A Stremio Play during an update").
+8. **A failed hand-off write at launch** counts as "no install in progress" (the failure table), so the launch carries on to the
+   redirect and skips `EnsureRegistered`.
+9. **Abandoned updates.** When the instance key can't be released, an abandoned update leaves the hand-off file in place and keeps
+   the route set, so later arrivals are still written to the file.
+10. **The downloader logs no cancel line.** The window logs `update: download cancelled (<reason>)` once, with its reason, as
+    "The log" says.
+11. **User-Agent.** The shared update `HttpClient` sends a default User-Agent, so asset downloads carry one too.
+12. **A packaged build stays off** even when the Debug seam forces a kind.
+13. **Dev checks.** The scripted checks (the run-marquee skill, "The fake update feed") force `installed` or `portable` with
+    `-UpdateKind`; without it a Debug run classifies by reading HKCU and a machine with no matching entry is portable.
 
 ## Open questions for the owner
 

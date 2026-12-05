@@ -75,6 +75,16 @@ What to look for in the log:
 | `display: kept awake (playing)`, `display: released (<reason>)` | The display is held awake while playing (any window state, not minimised) and released on pause, the Finished or error card, no item, a minimised window and the close; transitions only, the reason is `paused`, `ended or failed`, `no item`, `minimised` or `closing` |
 | `display: screen saver blocked`, `display: keep awake failed (SetThreadExecutionState returned 0)` | A screen saver or monitor-power command swallowed while held (once per held period); a refused hold (retried at the next refresh) |
 | `activation:` | A redirected launch (the running instance logs it), or one kept for a relaunch while closing |
+| `update: kind=<installed\|portable\|…>`, `update: off (<why>)` | The build kind (`(forced)` and `dev feed` under the fake feed), or why nothing checks: `packaged`, `debug build`, the switch off, settings unreadable |
+| `update: checking GET <url>`, `update: latest v<X>, running <Y> → offered\|up to date`, `update: latest v<X> skipped by the user`, `update: not due, last check <h> h ago`, `update: check failed: <why>`, `update: no release (<why>)`, `update: release <tag> rejected: <why>` | The check (one per day in a real run; the fake feed shows the URL it stands in for and opens no socket) |
+| `update: disclosure shown (<first-run card\|ready screen\|paused card\|finished card>)`, `update: offer shown on <menu\|ready screen\|finished card>`, `update: notice "<text>" shown (<where>)` | Where the one-time disclosure, the offer and the after-update notice appeared |
+| `update: card opened (<from>, <offer\|pageonly\|downloading\|verified\|failed>)`, `update: card closed (<why>)`, `update: card not opened (<from>): <why>` | The update card; `card closed (playback resumed)` is a Play over an open card |
+| `update: user chose <update\|install\|skip <X>\|not now\|release page>`, `update: dev: would open <url>`, `update: this copy offers the release page only, nothing downloads` | The card's buttons (the portable kind never downloads) |
+| `update: downloading <file> (<MB>)`, `update: verified sha256 <abbrev> (SHA256SUMS, digest)`, `update: checksum mismatch, file deleted`, `update: download failed: <why>`, `update: download cancelled (<reason>)` | The download and its checks |
+| `update: starting the installer (update mode), Marquee exits`, `update: dev: would start <setup> /VERYSILENT … /MARQUEEUPDATE=1 /MARQUEEPID=<pid>`, `update: cancelled, a launch arrived while closing (installer kept for later)`, `update: not started, <why>` | The hand-over; a Debug run only logs what it would start |
+| `update: installed <X> (was <Y>)`, `update: <X> did not install, still <Y> (attempt <n>, installer log kept)`, `update: install in progress, no verdict yet`, `update: swept <n> file(s), <n> left in use` | The verdict at the next launch, and the sweep of `updates\` |
+| `update: a launch arrived during the install, handed to the reopened Marquee`, `update: playing a source handed over during the install`, `update: source handed off`, `update: hand-off …` | A Stremio Play during an install, through `update-handoff.json` |
+| `update: state unreadable (…)`, `update: state not saved (…)`, `update: settings unreadable, switch not saved`, `update: off for the rest of this session (the switch could not be saved)` | `update.json` or `settings.json` problems; the switch fails closed |
 
 ## Keys and mouse (M4)
 
@@ -143,6 +153,9 @@ or `hh:mm:ss[.fff]`.
 | `audio-offset <±ms>` (`+0`, `-150`, `+2000`: the sign is required) | The same setter, rounded to 50 ms and clamped to ±2 s | As above |
 | `subtitle-offset earlier` / `later` / `reset` / `<±ms>` | One G / H / Shift+G press, or the set value (100 ms steps; files ±30 s, built-in −1 s … +30 s), on the shown track | The shown track's re-time is done: `dev script: <n> subtitle offset <±ms> ms re-timed`; at once `… not applied (no subtitles)` with subtitles off |
 | `chapter next` / `prev` / `<n>` (n ≥ 1, no sign) | PgDn / PgUp, or the menu's pick of chapter n | A seek: its landing (`dev script: <n> landed, position <s>`). Otherwise at once: `dev script: <n> chapter: no seek (within 0.5 s\|last chapter\|<why ignored>)` |
+| `update-offer` (M10) | Runs the update check now, as the daily one (the gates are skipped under the fake feed) | The offer is in: `dev script: <n> update offered <X.Y.Z>`, or `… no offer` |
+| `update-card` (M10) | Opens the update card, as the menu item does | The card is open and either no item plays or the pause landed: `dev script: <n> update card open (<offer\|pageonly\|…>)`. Waits up to 30 s for the pause (`… update card: no pause after 30 s; the script goes on`). Put `state` after it |
+| `update-choose update\|skip\|notnow\|page` (M10) | A button of the open card: Update and restart (or Install and restart), Skip this version, Not now, the release page | At once. `page` logs `update: dev: would open <url>` and opens no browser. `update` ends the run (the window closes for the update) on an installed kind with the assets; the portable kind's card only offers the page |
 | `quit` | The window's normal close | — |
 
 Each step logs `dev script: <n> <step text>` as it starts. A parse error logs `dev script: line <n>: <reason>` and nothing runs; the
@@ -154,14 +167,15 @@ A scripted run never touches the owner's app data: there is no resume (nothing r
 Cinemeta lookup (the cards show the cleaned file name, and the cache is not written). The state line has a fixed form:
 
 ```
-dev script: state pos=<s.fff> playing=<bool> picture=<none|event <id> stream <s> start <s.fff>> overlay=<none|<id> [x,y,w,h; …]> text=<none|"…"> bar=<bool> fullscreen=<bool> host=<w>x<h> video=<x,y,w,h|none> audio=<idx|none> subtitle=<idx|off> awake=<bool> audio_offset=<±ms> audio_offset_in_effect=<±ms> subtitle_offset=<±ms|off> chapter=<n>/<count>|none
+dev script: state pos=<s.fff> playing=<bool> picture=<none|event <id> stream <s> start <s.fff>> overlay=<none|<id> [x,y,w,h; …]> text=<none|"…"> bar=<bool> fullscreen=<bool> host=<w>x<h> video=<x,y,w,h|none> audio=<idx|none> subtitle=<idx|off> awake=<bool> audio_offset=<±ms> audio_offset_in_effect=<±ms> subtitle_offset=<±ms|off> chapter=<n>/<count>|none update=<none|offered:X.Y.Z|downloading:N|verified|failed>
 ```
 
 `picture` is the router's current picture, `overlay` what `PictureOverlay` draws (host rectangles), `text` the subtitle line (60
 characters at most, quotes escaped), `video` the picture's rectangle (`PicturePlacement.PictureRect`), `awake` whether the display is held awake (`DisplayAwake`), `playing` the play intent (no
 card up). `audio_offset` is the wanted audio offset and `audio_offset_in_effect` the one the item's audio is served with; both are
 always signed (`+0` for zero). `subtitle_offset` is the shown track's (`off` with subtitles off). `chapter` is the current chapter
-(the landing hint counts), `0/<count>` before the first one, `none` without chapters shown.
+(the landing hint counts), `0/<count>` before the first one, `none` without chapters shown. `update` is the update offer or the
+download phase (`none` with no offer, a skipped version, or a feed that is off).
 
 A scripted run reads and writes no settings: the audio offset starts at 0 (`sync: audio offset 0 ms (a scripted run reads no
 settings)`) and subtitle offsets live for the session only.
@@ -213,6 +227,53 @@ Expect `chapter=2/4` after the first jump, `text="Line two"` at 5.5 s, `text=non
 `"Line two"` again at 7.5 s, then `sync: audio resync seek to …` and `sync: generation <g>: audio offset -150 ms in effect, first
 audio sample stream <t> served <t> …` with served − stream = −0.150 s, and the stats row `Sync=audio −150 ms · subtitles +2.0 s`.
 For one resync per burst: `audio-offset earlier nowait` three times, then `audio-offset earlier`.
+
+### The fake update feed (M10)
+
+M10's update check has a Debug-only seam: a **fake feed** in a folder, served by a `FolderFeedHandler` instead of GitHub (no socket is
+ever opened), the dev files (below) and an installer step that only logs what it would start. `dev-update-feed.ps1` (next to this
+file) makes a feed folder and `dev-run.ps1` points a run at it.
+
+```powershell
+$feed = Join-Path $env:TEMP "marquee-feed"
+.\.claude\skills\run-marquee\dev-update-feed.ps1 -Folder $feed -Version 0.0.2
+.\.claude\skills\run-marquee\dev-run.ps1 -Exe $exe -Source $clip -Script $script `
+  -UpdateFeed $feed -UpdateCurrent 0.0.1 -UpdateKind installed
+```
+
+- **`dev-update-feed.ps1 -Folder <outside the repo> -Version X.Y.Z`** writes `latest.json` (a GitHub-shaped latest release with the
+  exact URLs and byte counts the feed validates), `Marquee-X.Y.Z-setup.exe` (4 KB of random bytes, never a program) and `SHA256SUMS`.
+  `-BadChecksum` writes a wrong sums line (the download then fails its checksum). `-NoAssets` writes `latest.json` with no assets and
+  no other file (enough for the portable kind). `-Force` overwrites the files of a feed folder that is not empty.
+  **Never put a real installer in a feed folder**: it would run `--register`.
+- **`dev-run.ps1 -UpdateFeed <folder> -UpdateCurrent <x.y.z> -UpdateKind installed|portable`** set `MARQUEE_DEV_UPDATE_FEED`,
+  `MARQUEE_DEV_UPDATE_CURRENT` and `MARQUEE_DEV_UPDATE_KIND` for that process only; any not given is removed from its environment.
+  The feed turns the check on at once (the daily and disclosure gates are skipped). `-UpdateCurrent` pretends to be that version.
+  Always give `-UpdateKind`: without it the run classifies the build by reading HKCU, and a machine with no matching entry is
+  `portable` (the card then only offers the release page).
+- **The dev files** (a Debug run never writes a file the installed copy reads), in `%LOCALAPPDATA%\Marquee`: `update-dev.json`,
+  `update-handoff-dev.json`, `updates-dev\` and `settings-dev.json`. Delete the first three before an independent run; a follow-up run
+  (the "installed" verdict, "did not install") keeps them.
+- **Steps:** `update-offer`, `update-card`, `update-choose update|skip|notnow|page` and the `state` field `update=` (see the tables above).
+  `update-choose update` downloads, verifies, writes the pending record, closes the window and logs `update: dev: would start …`; the
+  run exits by itself. Every other choice needs a `quit`.
+- **The verdict:** run again with `-UpdateCurrent` set to the new version and no reset for `update: installed 0.0.2 (was 0.0.1)` (and the
+  "Updated to Marquee 0.0.2" notice, which races the first paused card), or unchanged for `update: 0.0.2 did not install, still 0.0.1
+  (attempt 1, installer log kept)`.
+
+A scripted check of the whole flow (installed kind, current 0.0.1, feed 0.0.2):
+
+```
+update-offer
+update-card
+state
+snap card
+update-choose update
+```
+
+Expect the log lines `update: latest v0.0.2, running 0.0.1 → offered`, `card opened (menu, offer)`, `update=offered:0.0.2` with `playing=false`,
+`user chose update`, `downloading …`, `verified sha256 …`, then `update: dev: would start …` and exit code 0. A run must never open a
+browser or log a socket error; check that no Marquee setup process ran (`Get-Process` after the exit shows no `Marquee-*-setup`).
 
 If the run ends any other way than by the app exiting (the timeout, an error, Ctrl+C), `dev-run.ps1` closes the window; a Marquee
 that still won't exit is reported as `dev-run: WARNING Marquee pid <n> is still running`. Delete the PNGs and logs afterwards; never

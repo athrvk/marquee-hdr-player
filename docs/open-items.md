@@ -14,7 +14,7 @@ release pipeline. Left over:
   Marquee (or the other way round); check what the user sees.
 - Releases are unsigned (SmartScreen and Smart App Control warn). Options when the owner is ready: Certum's open-source certificate
   or SignPath; the workflow has an empty signing step waiting. See `docs/research/distribution.md`.
-- winget, once the first release is published (`wingetcreate new`, by the owner); the Microsoft Store and auto-update are later.
+- winget, once the first release is published (`wingetcreate new`, by the owner); the Microsoft Store is later. (Auto-update is closed by M10: GitHub builds get an update check and the installed copy an in-place update. See "M10 follow-ups".)
 - TMDB is the fallback title source if Cinemeta (Stremio's undocumented metadata add-on, with no stated terms or rate limits) ever changes or throttles. TMDB is a documented API, but it needs an API key (one shipped in an open-source binary, or per-user keys) and an attribution line. Owner decision 2026-12-01: keep Cinemeta for M5.
 - The give-up freeze (resume tracker, Retry's start point) runs at the first failure signal: `SourceState.Failed` for an HTTP
   source, which is strictly before the pump ends the streams. A source with no such state (a failed local file read) and a
@@ -326,6 +326,30 @@ M9 adds an audio offset, applied by one resync seek per settled change, and a su
 - **The pump's `AddCue` may wait one re-time chunk** (pre-flight F14): the retimer holds its lock across one chunk of 32 cues (at
   most 64 Media Foundation calls). The `sync: subtitle offset` line logs the time per re-time; if a track with thousands of cues makes it noticeable, shrink
   `CueRetimer.ChunkSize`.
+
+## M10 follow-ups (the update check)
+
+M10 adds a daily update check for GitHub builds and an in-place update for the installed copy (`docs/design/m10-update-check.md`,
+architecture section 15). winget submission and the Store are unchanged. Left over:
+
+- **A Play during a manual or winget install** (the Setup mutex held, no pending record) is handed off and plays only at the next
+  launch without a source.
+- **The abandon race.** If an update is abandoned while another launch has already read the pending record, that launch's source
+  waits in the hand-off file until the next launch without a source. This is inherent to the file-based gate.
+- **Real-world checks.** `WindowsInstallProbe.WaitForExitAsync` waiting on a real Setup that Marquee didn't start is verified only in
+  owner check 11 (the real update).
+- **CI.** The install check's `Start-Process -Wait` has no timeout, and the job has no `timeout-minutes`.
+- **Signing, then an Authenticode check.** Once releases are signed, the updater should require the installer's signer to match the
+  running exe's.
+- **A Stremio launch whose exe Windows can't start while Setup copies it is lost;** the user presses Play again (owner check 12).
+- **The repository name `athrvk/marquee-hdr-player` is hard-coded** in the feed's validation. A rename or transfer would quietly stop
+  every update until a release with the new name is installed by hand.
+- **Deltas and background installs** (Velopack), if the full-installer update ever proves too heavy.
+- **The zip copy can't update itself.** Turning a zip copy into an installed one is not offered.
+- **The first M10 release can't be checked end to end** until the next one is published (owner checks 3 to 7 and 12).
+- **The relaunch's foreground behaviour** after an update (owner check 5).
+- **A Debug build's M9 audio offset now lives in `settings-dev.json`,** apart from the installed copy's (a side effect of keeping
+  every Debug file separate).
 
 ## Docs
 
