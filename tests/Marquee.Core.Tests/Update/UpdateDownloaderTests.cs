@@ -248,7 +248,8 @@ public sealed class UpdateDownloaderTests : IDisposable
         Assert.Equal(DownloadOutcome.Cancelled, r.Outcome);
         Assert.Empty(Files());
         Assert.Null(_store.Load().Ready);
-        Assert.Contains("update: download cancelled", _log);
+        // The caller logs the one line, with the reason it cancelled for (design "The log").
+        Assert.DoesNotContain(_log, l => l.StartsWith("update: download cancelled", StringComparison.Ordinal));
     }
 
     [Fact]

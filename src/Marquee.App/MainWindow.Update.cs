@@ -1,3 +1,4 @@
+using Marquee.Core;
 using Marquee.Core.Screen;
 using Marquee.Core.Update;
 
@@ -7,7 +8,8 @@ namespace Marquee.App;
 /// The update check's surfaces (design M10 "The surfaces", "Consent and disclosure"): the check at calm moments (the ready
 /// screen, an item's first Playing, the Finished card), the one-time disclosure notice, the quiet offer lines on the ready
 /// screen and the Finished card, the menu's "Update to Marquee X…" item and the update card. Nothing shows over a playing film:
-/// an offer found during playback waits in <see cref="_offer"/>. The download and the install are the card's next steps.
+/// an offer found during playback waits in <see cref="_offer"/>. The card's steps: the download (progress, Cancel, Try again), the
+/// install hand-over to <c>Main</c>; and at startup, the verdict on the last install, the sweep and the hand-off file.
 /// <para>
 /// Every check runs on a worker (<see cref="StartUpdateCheck"/>) and only its result comes back to the UI thread. Nothing here
 /// runs in a check mode, or when the build never checks (<see cref="UpdateServices"/> is null). UI thread only, apart from
@@ -25,12 +27,16 @@ public sealed partial class MainWindow
     UpdateCardPhase _cardPhase;
     // The card's view (made by the screen view, as the first-run card is; shown by the model).
     readonly UpdateCard _updateCard;
-    // The window's lifetime for update work (cancelled at close), and the one download's (the card's next step).
+    // The window's lifetime for update work (cancelled at close), and the card's download (one at a time; UI thread).
     readonly CancellationTokenSource _updateCts = new();
-    CancellationTokenSource? _downloadCts = null; // set by the card's download (none yet)
-    // The startup work every check waits for (the verdict and the sweep, the card's next step), so a check never races it.
+    DownloadRun? _download;
+    // The install is under way (a kept installer being checked, or the hand-over to Main): every card pick is ignored.
+    bool _installing;
+    // The startup work every check waits for (the verdict, the sweep and the hand-off file), so a check never races it.
     Task _updateStartup = Task.CompletedTask;
     bool _updateCardOpen;
+    // Counts the card's openings: an await that started under one card never acts on a later one.
+    int _cardGeneration;
     // The disclosure was shown (seeded from the store at startup, then set in memory: never a disk read on the UI thread).
     bool _noticeShown;
     // A notice queued for the next calm moment ("Updated to Marquee X"), shown through the disclosure's gate.
@@ -40,8 +46,64 @@ public sealed partial class MainWindow
     // The offer last logged as shown on each surface (once per offer per surface).
     ReleaseVersion? _offerLoggedReady, _offerLoggedFinished;
 
+    /// <summary>The card's download (UI thread): its cancel, why it was cancelled (null until then) and its progress.</summary>
+    sealed class DownloadRun
+    {
+        public readonly CancellationTokenSource Cts = new();
+        /// <summary>Set once, where the cancel happened (<c>user</c>, <c>new item</c>, <c>playback resumed</c>, <c>window closed</c>).</summary>
+        public string? CancelReason;
+        public int Percent;
+        public bool Done;
+    }
+
     /// <summary>The update services for this window, or null: the build never checks, or the launch is a check mode.</summary>
     UpdateServices? Updates => _launch is { IsCheckMode: true } ? null : _services.Update;
+
+    // ---- The startup work (design "Afterwards: the verdict", "A Stremio Play during an update") ----
+
+    /// <summary>
+    /// The constructor's step, before the ready screen's check can start: the reopened copy's hand-off reads (<c>--after-update</c>),
+    /// the verdict on the last install, the sweep, and the hand-off file for a launch with no source of its own, all on a worker
+    /// (<see cref="UpdateStartup.RunAsync"/>). Every check waits for it. An install verdict queues "Updated to Marquee X" for the
+    /// next calm moment. A launch whose arguments failed counts as one with a source: the error card stays, and the file goes.
+    /// </summary>
+    void StartUpdateStartup(LaunchArgs? launch, string? error)
+    {
+        if (Updates is not { } update) return;
+        bool afterUpdate = launch is { AfterUpdate: true };
+        bool hasSource = launch?.Source is not null || error is not null;
+        var token = _updateCts.Token;
+        _updateStartup = Task.Run(async () =>
+        {
+            try
+            {
+                var verdict = await UpdateStartup.RunAsync(update.Store, update.Probe, update.Handoff, update.Current, update.UpdatesDir,
+                    afterUpdate, hasSource, PlayHandedOver, AppLog.Info, token).ConfigureAwait(false);
+                if (verdict is { Kind: VerdictKind.Installed } v && ReleaseVersion.TryParse(v.Version, out var installed))
+                    _ui.TryEnqueue(() => QueueUpdatedNotice(installed));
+            }
+            catch (Exception ex)
+            {
+                AppLog.Warn($"update: the startup work failed: {ex.GetType().Name}: {ex.Message}");
+            }
+        });
+    }
+
+    /// <summary>A source handed over during an install (any thread): it replaces what shows, as a redirected launch does.</summary>
+    void PlayHandedOver(string source) => _ui.TryEnqueue(() =>
+    {
+        if (_closed) return;
+        AppLog.Info("update: playing a source handed over during the install");
+        Replace(new LaunchArgs(source, Log: false, OverlayCheck: false));
+    });
+
+    /// <summary>"Updated to Marquee X" waits for the next calm moment (UI thread); the ready screen may be one already.</summary>
+    void QueueUpdatedNotice(ReleaseVersion installed)
+    {
+        if (_closed) return;
+        _updatedNotice = UpdateText.Updated(installed);
+        TryShowCalmNotices();
+    }
 
     /// <summary>The constructor's hooks (before the ready screen or the first-run card can show).</summary>
     void InitUpdate()
@@ -238,6 +300,7 @@ public sealed partial class MainWindow
             return;
         }
         _updateCardOpen = true;
+        _cardGeneration++;
         _cardPhase = UpdateCardModel.InitialPhase(offer);
         _updateCard.Show(UpdateCardModel.For(offer, _cardPhase));
         _ready?.Hide(); // the card takes the ready screen's place at the top-left
@@ -249,15 +312,15 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// Closes the card (<paramref name="why"/>: not now, skip, playback resumed, new item…) and cancels any download with it.
-    /// The ready screen comes back if it exists, and the lines follow.
+    /// Closes the card (<paramref name="why"/>: not now, skip, playback resumed, new item…) and cancels any download with it, for
+    /// <paramref name="cancelReason"/> (else <paramref name="why"/>). The ready screen comes back if it exists, and the lines follow.
     /// </summary>
-    void CloseUpdateCard(string why)
+    void CloseUpdateCard(string why, string? cancelReason = null)
     {
         if (!_updateCardOpen) return;
         _updateCardOpen = false;
         _cardWatch.Closed();
-        _downloadCts?.Cancel();
+        CancelDownload(cancelReason ?? why);
         _updateCard.Hide();
         if (!_closed) _screen.SetUpdateCardOpen(false);
         _ready?.Show();
@@ -265,15 +328,27 @@ public sealed partial class MainWindow
         RefreshOfferLines();
     }
 
-    /// <summary>A card button (UI thread). The download and the install are the card's next steps.</summary>
+    /// <summary>A card button (UI thread). Nothing is picked while the install is under way.</summary>
     void OnUpdateChoice(UpdateChoice choice)
     {
-        if (_closed || !_updateCardOpen || Updates is not { } update || _offer is not { } offer) return;
+        if (_closed || !_updateCardOpen || _installing || Updates is not { } update || _offer is not { } offer) return;
         switch (choice)
         {
             case UpdateChoice.WhatsNew or UpdateChoice.ReleasePage:
                 AppLog.Info("update: user chose release page");
                 OpenReleasePage(offer.HtmlUrl);
+                break;
+            case UpdateChoice.Update or UpdateChoice.TryAgain or UpdateChoice.Install when offer.PageOnly:
+                AppLog.Info("update: this copy offers the release page only, nothing downloads");
+                break;
+            case UpdateChoice.Install when offer.Ready is { } ready:
+                InstallKept(update, offer, ready);
+                break;
+            case UpdateChoice.Update or UpdateChoice.TryAgain or UpdateChoice.Install:
+                StartDownload(update, offer, choice == UpdateChoice.TryAgain ? "try again" : "update");
+                break;
+            case UpdateChoice.Cancel:
+                CloseUpdateCard("cancel", cancelReason: "user");
                 break;
             case UpdateChoice.Skip:
                 SkipOffer(update, offer);
@@ -283,10 +358,167 @@ public sealed partial class MainWindow
                 _offerNotNow = true;
                 CloseUpdateCard("not now");
                 break;
-            default:
-                AppLog.Info($"update: {choice.ToString().ToLowerInvariant()} is not available yet");
+        }
+    }
+
+    // ---- The download and the install (design "Download and verify", "Launch, and why Marquee has exited first") ----
+
+    /// <summary>
+    /// "Update and restart" or "Try again": the card shows the progress, and the download runs on a worker. A pick while a
+    /// download runs (or the last one is still stopping) does nothing. Verified goes straight to the install; a failure shows
+    /// its face; a cancel was logged, and the card closed, where it happened.
+    /// </summary>
+    async void StartDownload(UpdateServices update, UpdateOffer offer, string choice)
+    {
+        if (_download is { Done: false })
+        {
+            AppLog.Info($"update: {choice} ignored, a download is {(_download.CancelReason is null ? "running" : "still stopping")}");
+            return;
+        }
+        AppLog.Info($"update: user chose {choice}");
+        var run = new DownloadRun();
+        _download = run;
+        ShowCardPhase(offer, UpdateCardPhase.Downloading);
+        var token = run.Cts.Token;
+        var downloader = update.Downloader;
+        DownloadResult result;
+        try
+        {
+            result = await Task.Run(() => downloader.DownloadAsync(offer, p => _ui.TryEnqueue(() => OnDownloadProgress(run, p)), token));
+        }
+        catch (Exception ex) // the downloader never throws; the card must not stay on its progress if it did
+        {
+            AppLog.Warn($"update: download failed: {ex.GetType().Name}: {ex.Message}");
+            result = new DownloadResult(DownloadOutcome.Failed, null, ex.GetType().Name);
+        }
+        run.Done = true;
+        run.Cts.Dispose();
+        OnDownloadDone(update, offer, run, result);
+    }
+
+    /// <summary>A whole-percent change (UI thread), drawn only while this download is the card's.</summary>
+    void OnDownloadProgress(DownloadRun run, int percent)
+    {
+        if (_closed || run.Done || run.CancelReason is not null || !ReferenceEquals(_download, run)) return;
+        run.Percent = percent;
+        _updateCard.SetPercent(percent);
+    }
+
+    /// <summary>
+    /// The download's end (UI thread). A verified installer is kept whatever became of the card (the offer reads "downloaded ·
+    /// Install…" from then on); it is installed only while this download is still the open card's.
+    /// </summary>
+    void OnDownloadDone(UpdateServices update, UpdateOffer offer, DownloadRun run, DownloadResult result)
+    {
+        if (ReferenceEquals(_download, run)) _download = null;
+        if (result is { Outcome: DownloadOutcome.Verified, Ready: { } kept } && _offer is { } current && current.Version == offer.Version)
+            _offer = current with { Ready = kept };
+        if (_closed) return;
+        if (run.CancelReason is not null || !_updateCardOpen)
+        {
+            // Cancelled where it happened (logged there, the card closed with it).
+            if (result.Outcome == DownloadOutcome.Verified) RefreshOfferLines();
+            return;
+        }
+        var shown = _offer ?? offer;
+        switch (result.Outcome)
+        {
+            case DownloadOutcome.Verified when result.Ready is { } ready:
+                InstallAndRestart(update, ready);
+                break;
+            case DownloadOutcome.ChecksumMismatch:
+                ShowCardPhase(shown, UpdateCardPhase.ChecksumFailed);
+                break;
+            case DownloadOutcome.Cancelled:
+                // Not this window's cancel (it records its reason first): nothing to resume, so the card closes.
+                AppLog.Info("update: download cancelled (unknown)");
+                CloseUpdateCard("download cancelled");
+                break;
+            default: // Failed, or Busy (another download still running): Try again is the way on
+                if (result.Outcome == DownloadOutcome.Busy) AppLog.Info("update: download not started, another one is running");
+                ShowCardPhase(shown, UpdateCardPhase.DownloadFailed);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Cancels the running download for <paramref name="reason"/>, logged here, once (the first reason wins): the card's result
+    /// may never come back (the window closed), and the reason is known only here.
+    /// </summary>
+    void CancelDownload(string reason)
+    {
+        if (_download is not { Done: false, CancelReason: null } run) return;
+        run.CancelReason = reason;
+        AppLog.Info($"update: download cancelled ({reason})");
+        run.Cts.Cancel();
+    }
+
+    /// <summary>
+    /// "Install and restart" on a kept installer: it is hashed again on a worker first. A mismatch (or a missing file) offers a
+    /// fresh download; a card closed meanwhile (playback resumed, a new item, the window) installs nothing.
+    /// </summary>
+    async void InstallKept(UpdateServices update, UpdateOffer offer, ReadyInstaller ready)
+    {
+        if (_download is { Done: false }) return;
+        AppLog.Info("update: user chose install");
+        _installing = true;
+        int generation = _cardGeneration;
+        var token = _updateCts.Token;
+        var downloader = update.Downloader;
+        bool usable;
+        try
+        {
+            usable = await Task.Run(() => downloader.VerifyKeptAsync(ready, token));
+        }
+        catch (OperationCanceledException)
+        {
+            _installing = false;
+            return; // the window closed
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn($"update: the kept installer could not be checked: {ex.GetType().Name}: {ex.Message}");
+            usable = false;
+        }
+        _installing = false;
+        if (_closed) return;
+        bool sameCard = _updateCardOpen && generation == _cardGeneration;
+        if (!usable)
+        {
+            // VerifyKeptAsync deleted it and cleared the record: the offer is a fresh download again.
+            if (_offer is { } current && current.Version == offer.Version) _offer = current with { Ready = null };
+            if (sameCard && _offer is { } fresh) ShowCardPhase(fresh, UpdateCardPhase.Offer);
+            RefreshOfferLines();
+            return;
+        }
+        if (!sameCard)
+        {
+            AppLog.Info("update: install not started, the card closed while the installer was checked");
+            return;
+        }
+        InstallAndRestart(update, ready);
+    }
+
+    /// <summary>
+    /// The hand-over to <c>Main</c> (UI thread), in one synchronous step with no await: the in-process flag, update mode for
+    /// single instance (one-way), then the normal close, so the resume point is saved and HDR restored. No Closing handler can
+    /// cancel it (the window has none). <c>Main</c> commits and starts the installer once the window has gone (Task 11).
+    /// </summary>
+    void InstallAndRestart(UpdateServices update, ReadyInstaller ready)
+    {
+        if (_closed || _installing) return;
+        _installing = true;
+        _download = null; // done: nothing for the teardown to cancel
+        update.InstallRequested = ready;
+        SingleInstance.PrepareUpdate();
+        Close();
+    }
+
+    /// <summary>The open card's face for <paramref name="phase"/> (a download starts at 0 %).</summary>
+    void ShowCardPhase(UpdateOffer offer, UpdateCardPhase phase)
+    {
+        _cardPhase = phase;
+        _updateCard.Show(UpdateCardModel.For(offer, phase));
     }
 
     /// <summary>
@@ -348,7 +580,7 @@ public sealed partial class MainWindow
     /// <summary>The teardown's step: the check and any download stop with the window.</summary>
     void CancelUpdateWork()
     {
+        CancelDownload("window closed");
         _updateCts.Cancel();
-        _downloadCts?.Cancel();
     }
 }

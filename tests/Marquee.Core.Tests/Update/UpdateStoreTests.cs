@@ -230,6 +230,29 @@ public sealed class UpdateStoreTests : IDisposable
     }
 
     [Fact]
+    public void TryLoad_is_false_when_the_file_cannot_be_read()
+    {
+        Assert.True(Store().Change(s => s with { NoticeShown = true }));
+        var odd = new UpdateStore(File_, _log.Add) { OpenRead = _ => throw new UnauthorizedAccessException() };
+        Assert.False(odd.TryLoad(out var state));
+        Assert.Equal(new UpdateState(), state);
+    }
+
+    [Fact]
+    public void TryLoad_is_true_for_a_missing_or_unparsable_file()
+    {
+        var store = Store();
+        Assert.True(store.TryLoad(out var missing));
+        Assert.Equal(new UpdateState(), missing);
+        File.WriteAllText(File_, "{ not json");
+        Assert.True(store.TryLoad(out var unparsable));
+        Assert.Equal(new UpdateState(), unparsable);
+        Assert.True(store.Change(s => s with { SkippedVersion = "0.10.1" }));
+        Assert.True(store.TryLoad(out var read));
+        Assert.Equal("0.10.1", read.SkippedVersion);
+    }
+
+    [Fact]
     public void A_bad_path_never_throws_on_load_or_change()
     {
         var store = new UpdateStore(Path.Combine(_dir, "bad\0name.json"), _log.Add);

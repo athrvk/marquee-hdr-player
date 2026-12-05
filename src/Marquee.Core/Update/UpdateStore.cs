@@ -64,6 +64,16 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
     }
 
     /// <summary>
+    /// The state, and whether the file could be read: false only when it exists but can't be read (a sharing violation, a
+    /// permission error), and <paramref name="state"/> is then the defaults. A missing or unparsable file reads as true, with the
+    /// defaults. For a step that must not act on defaults standing in for a file it couldn't see (the startup sweep).
+    /// </summary>
+    public bool TryLoad(out UpdateState state)
+    {
+        lock (_gate) return TryRead(out state);
+    }
+
+    /// <summary>
     /// Applies <paramref name="change"/> to the current state and saves it. False, and logged, when the file can't be read
     /// (never overwritten; that refusal is logged once per store) or can't be written. Never throws.
     /// </summary>

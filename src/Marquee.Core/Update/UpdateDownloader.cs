@@ -87,7 +87,7 @@ public sealed class UpdateDownloader
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            _log?.Invoke("update: download cancelled");
+            // Not logged here: the caller cancelled, and it logs the one line with its reason (design "The log").
             return new DownloadResult(DownloadOutcome.Cancelled, null, "cancelled");
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or UnauthorizedAccessException)

@@ -9,6 +9,7 @@ using Marquee.Core.Stats;
 using Marquee.Core.Subtitles;
 using Marquee.Core.Sync;
 using Marquee.Core.Tracks;
+using Marquee.Core.Update;
 using Microsoft.UI.Windowing;
 using AudioTrack = Marquee.Core.Tracks.AudioTrack;
 
@@ -261,6 +262,14 @@ public sealed partial class MainWindow
             case DevStepKind.Wait:
                 run.Deadline = Environment.TickCount64 + (long)step.Time.TotalMilliseconds;
                 return false;
+            case DevStepKind.UpdateOffer:
+                run.Deadline = Environment.TickCount64 + (long)DevOffsetLimit.TotalMilliseconds;
+                return DevUpdateOfferDone(run);
+            case DevStepKind.UpdateCard:
+                return DevUpdateCardBegin(run);
+            case DevStepKind.UpdateChoose:
+                DevUpdateChoose(run, step);
+                return true;
             case DevStepKind.Quit:
                 run.Done = true;
                 AppLog.Info("dev script: closing the window");
@@ -305,10 +314,99 @@ public sealed partial class MainWindow
                 if (Environment.TickCount64 < run.Deadline) return false;
                 AppLog.Info(string.Create(CultureInfo.InvariantCulture, $"dev script: {run.Number} waited {step.Time.TotalSeconds:0.###} s"));
                 return true;
+            case DevStepKind.UpdateOffer:
+                return DevUpdateOfferDone(run);
+            case DevStepKind.UpdateCard:
+                return DevUpdateCardDone(run);
             default:
                 return true;
         }
     }
+
+    // ---- The update steps (M10) ----
+
+    /// <summary><c>update-offer</c>: complete once a check has offered a version, or after <see cref="DevOffsetLimit"/> (a hang guard).</summary>
+    bool DevUpdateOfferDone(DevScriptRun run)
+    {
+        if (_offer is { } offer)
+        {
+            AppLog.Info($"dev script: {run.Number} update offered {offer.Version}");
+            return true;
+        }
+        if (Updates is null)
+        {
+            AppLog.Info($"dev script: {run.Number} no offer (this build never checks); the script goes on");
+            return true;
+        }
+        if (Environment.TickCount64 < run.Deadline) return false;
+        AppLog.Warn(string.Create(CultureInfo.InvariantCulture,
+            $"dev script: {run.Number} no offer after {DevOffsetLimit.TotalSeconds:0} s; the script goes on"));
+        return true;
+    }
+
+    /// <summary>
+    /// <c>update-card</c>: the menu's path (<see cref="OnMenuInvoked"/>), which pauses a playing item. Complete once the card is
+    /// open and nothing plays (the menu's pause has landed: pre-flight U7), or at once when the card did not open.
+    /// </summary>
+    bool DevUpdateCardBegin(DevScriptRun run)
+    {
+        OnMenuInvoked(MenuAction.Update, null);
+        if (!_updateCardOpen)
+        {
+            AppLog.Info($"dev script: {run.Number} update card: not opened; the script goes on");
+            return true;
+        }
+        run.Deadline = Environment.TickCount64 + (long)DevOffsetLimit.TotalMilliseconds;
+        return DevUpdateCardDone(run);
+    }
+
+    bool DevUpdateCardDone(DevScriptRun run)
+    {
+        if (!_updateCardOpen)
+        {
+            AppLog.Info($"dev script: {run.Number} update card: closed before the pause; the script goes on");
+            return true;
+        }
+        if (!PlaybackReady || _screen.State.Card == Card.Paused)
+        {
+            AppLog.Info($"dev script: {run.Number} update card open ({_cardPhase.ToString().ToLowerInvariant()})");
+            return true;
+        }
+        if (Environment.TickCount64 < run.Deadline) return false;
+        AppLog.Warn(string.Create(CultureInfo.InvariantCulture,
+            $"dev script: {run.Number} update card: no pause after {DevOffsetLimit.TotalSeconds:0} s; the script goes on"));
+        return true;
+    }
+
+    /// <summary>
+    /// <c>update-choose</c>: the open card's button, as a click picks it (<see cref="OnUpdateChoice"/>): update is "Install and
+    /// restart" when the offer's installer is kept, else "Update and restart". Under the script, page only logs the URL.
+    /// </summary>
+    void DevUpdateChoose(DevScriptRun run, DevStep step)
+    {
+        if (!_updateCardOpen || _offer is not { } offer)
+        {
+            AppLog.Info($"dev script: {run.Number} update choose: no card is open");
+            return;
+        }
+        var choice = step.Pick switch
+        {
+            DevUpdatePick.Update => offer.Ready is not null ? UpdateChoice.Install : UpdateChoice.Update,
+            DevUpdatePick.Skip => UpdateChoice.Skip,
+            DevUpdatePick.NotNow => UpdateChoice.NotNow,
+            _ => UpdateChoice.ReleasePage,
+        };
+        AppLog.Info($"dev script: {run.Number} update choose {choice}");
+        OnUpdateChoice(choice);
+    }
+
+    /// <summary>The <c>state</c> line's <c>update=</c> field (ruling R-G: <c>offered:X.Y.Z</c>, <c>downloading:N</c>, no spaces).</summary>
+    string DevUpdateState() =>
+        _download is { Done: false, CancelReason: null } download ? string.Create(CultureInfo.InvariantCulture, $"downloading:{download.Percent}")
+        : _updateCardOpen && _cardPhase is UpdateCardPhase.DownloadFailed or UpdateCardPhase.ChecksumFailed ? "failed"
+        : _offer is { Ready: not null } ? "verified"
+        : _offer is { } offer ? $"offered:{offer.Version}"
+        : "none";
 
     /// <summary>The seek or press just made started nothing (no seek in flight or queued, none landed): logged, complete.</summary>
     bool DevSeekIgnored(DevScriptRun run)
@@ -585,7 +683,8 @@ public sealed partial class MainWindow
             $"dev script: state pos={DevPosition()} playing={Bool(playing)} picture={picture} overlay={drawn} text={text} " +
             $"bar={Bool(_view.BarShown)} fullscreen={Bool(fullscreen)} host={hostWidth:0.##}x{hostHeight:0.##} video={video} " +
             $"audio={audio} subtitle={subtitle} awake={Bool(_awake.Held)} " +
-            $"audio_offset={DevSigned(_audioWanted)} audio_offset_in_effect={inEffect} subtitle_offset={subtitleOffset} chapter={chapter}");
+            $"audio_offset={DevSigned(_audioWanted)} audio_offset_in_effect={inEffect} subtitle_offset={subtitleOffset} chapter={chapter} " +
+            $"update={DevUpdateState()}");
     }
 
     static string DevRect(PixelRect r) =>

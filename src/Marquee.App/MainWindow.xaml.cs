@@ -291,6 +291,8 @@ public sealed partial class MainWindow : Window
         AppWindow.Changed += OnAppWindowChanged;
         ToggleFullscreen();
 
+        // M10: the verdict, the sweep and the hand-off file, on a worker; set before the ready screen's check, which waits for it.
+        StartUpdateStartup(launch, error);
         if (error is not null) ShowError(error);
         else if (launch?.Source is null) ShowReady();
         else _ = StartAsync();
