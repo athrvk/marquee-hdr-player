@@ -29,9 +29,9 @@ public sealed class UpdateStoreTests : IDisposable
             NoticeShown: true,
             LastCheckUtc: T0,
             SkippedVersion: "0.10.1",
-            Latest: new CachedRelease("0.10.2", "v0.10.2", "https://example.test/rel",
-                new ReleaseAsset("Marquee-0.10.2-setup.exe", "https://example.test/a", 1234, Hex("a")),
-                new ReleaseAsset("SHA256SUMS", "https://example.test/b", 99, null)),
+            Latest: new CachedRelease("0.10.2", "v0.10.2", GitHubReleaseFeed.ReleasePageUrl("v0.10.2"),
+                new ReleaseAsset("Marquee-0.10.2-setup.exe", GitHubReleaseFeed.AssetUrl("v0.10.2", "Marquee-0.10.2-setup.exe"), 1234, Hex("a")),
+                new ReleaseAsset("SHA256SUMS", GitHubReleaseFeed.AssetUrl("v0.10.2", "SHA256SUMS"), 99, null)),
             Ready: new ReadyInstaller("0.10.2", "Marquee-0.10.2-setup.exe", Hex("b"), 1234),
             Pending: new PendingInstall("0.10.2", "0.10.1", 4242, 133000000000000000L, 77, 133000000000000001L),
             FailedInstalls: new Dictionary<string, int> { ["0.10.0"] = 2 });
@@ -103,7 +103,24 @@ public sealed class UpdateStoreTests : IDisposable
         Assert.Empty(Directory.GetFiles(_dir, "*.tmp"));
         Assert.True(store.Change(s => s with { SkippedVersion = "0.10.1" }));
         Assert.Empty(Directory.GetFiles(_dir, "*.tmp"));
-        Assert.False(File.Exists(File_ + ".bak"));
+        Assert.Empty(Directory.GetFiles(_dir, "*.bak"));
+    }
+
+    [Fact]
+    public void A_change_sweeps_stale_backups_of_dead_processes_and_keeps_a_live_writers()
+    {
+        var writtenAt = new DateTime(2026, 12, 5, 10, 0, 0, DateTimeKind.Utc);
+        var dead = File_ + ".123.bak";
+        var live = File_ + ".777.bak";
+        foreach (var f in new[] { dead, live })
+        {
+            File.WriteAllText(f, "{}");
+            File.SetLastWriteTimeUtc(f, writtenAt);
+        }
+        var store = new UpdateStore(File_, _log.Add) { ProcessStart = pid => pid == 777 ? writtenAt.AddHours(-1) : null };
+        Assert.True(store.Change(s => s with { NoticeShown = true }));
+        Assert.False(File.Exists(dead));
+        Assert.True(File.Exists(live));
     }
 
     [Fact]
@@ -200,16 +217,71 @@ public sealed class UpdateStoreTests : IDisposable
     public void A_bad_cached_release_is_dropped_and_a_bad_asset_only_itself()
     {
         File.WriteAllText(File_,
-            "{\"latestRelease\":{\"version\":\"nope\",\"tag\":\"v0.10.2\",\"htmlUrl\":\"https://example.test/r\"}}");
+            "{\"latestRelease\":{\"version\":\"nope\",\"tag\":\"v0.10.2\",\"htmlUrl\":\"" + Page + "\"}}");
         Assert.Null(Store().Load().Latest);
-        File.WriteAllText(File_,
-            "{\"latestRelease\":{\"version\":\"0.10.2\",\"tag\":\"v0.10.2\",\"htmlUrl\":\"https://example.test/r\","
-            + "\"setup\":{\"name\":\"Marquee-0.10.2-setup.exe\",\"url\":\"https://example.test/a\",\"size\":-4},"
-            + "\"sums\":{\"name\":\"SHA256SUMS\",\"url\":\"https://example.test/b\",\"size\":9}}}");
+        File.WriteAllText(File_, CachedJson(Page,
+            "\"setup\":{\"name\":\"Marquee-0.10.2-setup.exe\",\"url\":\"" + SetupUrl + "\",\"size\":-4},"
+            + "\"sums\":{\"name\":\"SHA256SUMS\",\"url\":\"" + SumsUrl + "\",\"size\":9}"));
         var l = Store().Load().Latest;
         Assert.NotNull(l);
         Assert.Null(l!.Setup);
         Assert.NotNull(l.Sums);
+    }
+
+    private const string Tag = "v0.10.2";
+    private static readonly string Page = GitHubReleaseFeed.ReleasePageUrl(Tag);
+    private static readonly string SetupUrl = GitHubReleaseFeed.AssetUrl(Tag, "Marquee-0.10.2-setup.exe");
+    private static readonly string SumsUrl = GitHubReleaseFeed.AssetUrl(Tag, "SHA256SUMS");
+
+    private static string CachedJson(string htmlUrl, string assets) =>
+        "{\"latestRelease\":{\"version\":\"0.10.2\",\"tag\":\"" + Tag + "\",\"htmlUrl\":\"" + htmlUrl + "\""
+        + (assets.Length > 0 ? "," + assets : "") + "}}";
+
+    [Fact]
+    public void A_cached_release_with_this_repositorys_urls_loads()
+    {
+        File.WriteAllText(File_, CachedJson(Page,
+            "\"setup\":{\"name\":\"Marquee-0.10.2-setup.exe\",\"url\":\"" + SetupUrl + "\",\"size\":4},"
+            + "\"sums\":{\"name\":\"SHA256SUMS\",\"url\":\"" + SumsUrl + "\",\"size\":9}"));
+        var l = Store().Load().Latest;
+        Assert.NotNull(l);
+        Assert.Equal(Page, l!.HtmlUrl);
+        Assert.Equal(SetupUrl, l.Setup!.Url);
+        Assert.Equal(SumsUrl, l.Sums!.Url);
+    }
+
+    [Theory]
+    [InlineData("file:///C:/Windows/System32/calc.exe")]
+    [InlineData("ms-settings:privacy")]
+    [InlineData("https://example.test/releases/tag/v0.10.2")]
+    [InlineData("https://github.com/someone-else/marquee-hdr-player/releases/tag/v0.10.2")]
+    [InlineData("https://github.com/athrvk/marquee-hdr-player/releases/tag/v0.10.1")]
+    public void A_cached_release_page_that_is_not_this_releases_page_drops_the_cache(string htmlUrl)
+    {
+        // "What's new" and "Open the release page" launch this URL: a hand-edited or corrupted file must not choose it.
+        File.WriteAllText(File_, CachedJson(htmlUrl, ""));
+        Assert.Null(Store().Load().Latest);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_cached_asset_url_that_is_not_this_releases_download_url_drops_the_cache(bool setup)
+    {
+        var elsewhere = "https://example.test/download/x";
+        File.WriteAllText(File_, CachedJson(Page,
+            "\"setup\":{\"name\":\"Marquee-0.10.2-setup.exe\",\"url\":\"" + (setup ? elsewhere : SetupUrl) + "\",\"size\":4},"
+            + "\"sums\":{\"name\":\"SHA256SUMS\",\"url\":\"" + (setup ? SumsUrl : elsewhere) + "\",\"size\":9}"));
+        Assert.Null(Store().Load().Latest);
+    }
+
+    [Fact]
+    public void A_cached_asset_url_for_another_asset_name_drops_the_cache()
+    {
+        // The URL is this repository's, but for a different file than the asset claims to be.
+        File.WriteAllText(File_, CachedJson(Page,
+            "\"setup\":{\"name\":\"Marquee-0.10.2-setup.exe\",\"url\":\"" + SumsUrl + "\",\"size\":4}"));
+        Assert.Null(Store().Load().Latest);
     }
 
     [Theory]

@@ -36,6 +36,26 @@ public sealed class AtomicFileTests : IDisposable
     }
 
     [Fact]
+    public void The_backup_is_per_process_so_another_writers_backup_never_blocks_a_replace()
+    {
+        // Another writer's backup, held open (its old content still has a reader): under one shared ".bak" name this replace
+        // could neither delete nor reuse it. Per process, the two never meet, and the other one is left alone.
+        var shared = Target + ".bak";
+        var theirs = Target + "." + (Environment.ProcessId + 1) + ".bak";
+        File.WriteAllText(Target, "old");
+        File.WriteAllText(Temp, "new");
+        using (new FileStream(shared, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        using (new FileStream(theirs, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            AtomicFile.Replace(Temp, Target);
+        }
+        Assert.Equal("new", File.ReadAllText(Target));
+        Assert.True(File.Exists(theirs));
+        Assert.False(File.Exists(AtomicFile.BackupOf(Target)));
+        Assert.Equal(Target + "." + Environment.ProcessId + ".bak", AtomicFile.BackupOf(Target));
+    }
+
+    [Fact]
     public void A_target_that_vanishes_after_the_check_still_gets_the_content()
     {
         File.WriteAllText(Target, "old");

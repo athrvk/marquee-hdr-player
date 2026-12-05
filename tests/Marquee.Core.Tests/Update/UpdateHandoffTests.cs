@@ -112,17 +112,52 @@ public sealed class UpdateHandoffTests : IDisposable
         File.WriteAllText(other, "x");
         File.WriteAllText(HandoffPath + $".{DeadPid}.tmp", "{\"source\":\"s\"}");
         File.WriteAllText(HandoffPath + $".{DeadPid}.take.tmp", "{\"source\":\"s\"}");
+        File.WriteAllText(HandoffPath + $".{DeadPid}.bak", "{\"source\":\"s\"}");
         File.WriteAllText(HandoffPath + ".bak", "{\"source\":\"s\"}");
         Assert.Null(Handoff(_ => null).Take());
         Assert.Equal([other], Directory.GetFiles(_dir));
 
         File.WriteAllText(HandoffPath, "{\"source\":\"s\"}");
         File.WriteAllText(HandoffPath + $".{DeadPid}.tmp", "{\"source\":\"s\"}");
-        File.WriteAllText(HandoffPath + ".bak", "{\"source\":\"s\"}");
+        File.WriteAllText(HandoffPath + $".{DeadPid}.bak", "{\"source\":\"s\"}");
         Handoff(_ => null).Delete();
         Assert.Equal([other], Directory.GetFiles(_dir));
     }
 
+    [Fact]
+    public void A_backup_follows_the_live_pid_rule_of_the_temps()
+    {
+        // Per-process backups: a dead process's is a crash leftover holding a source; a live writer's (started before the
+        // file's last write) is left for that writer, which deletes its own.
+        var dead = HandoffPath + $".{DeadPid}.bak";
+        var live = HandoffPath + $".{LiveOtherPid}.bak";
+        var own = AtomicFile.BackupOf(HandoffPath);
+        foreach (var f in new[] { dead, live, own })
+        {
+            File.WriteAllText(f, "{\"source\":\"s\"}");
+            File.SetLastWriteTimeUtc(f, WrittenAt);
+        }
+        Func<int, DateTime?> started = pid => pid == LiveOtherPid || pid == Environment.ProcessId ? WrittenAt.AddHours(-1) : null;
+        Assert.Null(Handoff(started).Take());
+        Assert.False(File.Exists(dead));
+        Assert.True(File.Exists(live));
+        Assert.False(File.Exists(own)); // this process's own backup is never a write in flight once Take runs
+    }
+
+    [Fact]
+    public void Two_writers_use_their_own_backup_names()
+    {
+        // Another launch's backup, held open by a reader of the old content, never blocks this launch's write.
+        var h = Handoff(_ => null);
+        Assert.True(h.Write("a"));
+        var theirs = HandoffPath + $".{LiveOtherPid}.bak";
+        using (new FileStream(theirs, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        using (new FileStream(HandoffPath + ".bak", FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.True(h.Write("b"));
+        }
+        Assert.Equal("b", h.Take());
+    }
 
 
     [Fact]
@@ -373,15 +408,18 @@ public sealed class UpdateHandoffTests : IDisposable
         Assert.Equal("b", h.Take());
     }
 
+    // A failed start, as UpdateLaunch.Abandon composes it through SingleInstance.AbandonUpdate: ForgetPending first (before the
+    // key is released), then Take (once it is released).
     [Fact]
-    public void A_failed_start_clears_the_record_and_returns_the_newest_source()
+    public void A_failed_start_clears_the_record_then_takes_the_newest_source()
     {
         var store = Store();
         Assert.True(store.Change(s => s with { Pending = Pending(setupPid: 200), NoticeShown = true }));
         var h = Handoff();
         h.Write("old");
         h.Write("s");
-        Assert.Equal("s", UpdateHandoff.OnStartFailed(store, h));
+        Assert.True(UpdateHandoff.ForgetPending(store));
+        Assert.Equal("s", h.Take());
         var after = store.Load();
         Assert.Null(after.Pending);
         Assert.True(after.NoticeShown);
@@ -389,11 +427,12 @@ public sealed class UpdateHandoffTests : IDisposable
     }
 
     [Fact]
-    public void A_failed_start_with_no_source_returns_null()
+    public void A_failed_start_with_no_source_takes_nothing()
     {
         var store = Store();
         store.Change(s => s with { Pending = Pending() });
-        Assert.Null(UpdateHandoff.OnStartFailed(store, Handoff()));
+        Assert.True(UpdateHandoff.ForgetPending(store));
+        Assert.Null(Handoff().Take());
         Assert.Null(store.Load().Pending);
     }
 

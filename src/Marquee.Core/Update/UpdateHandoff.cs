@@ -85,13 +85,15 @@ public sealed partial class HandoffFile(string path, Action<string>? log = null)
     [GeneratedRegex(@"^(?<pid>[0-9]{1,10})(?<kind>\.[A-Za-z]+)?\.tmp\z", RegexOptions.CultureInvariant)]
     private static partial Regex TempSuffix();
 
-    // Leftovers of a crash hold a source too: "<file>.<pid>[.take].tmp" and the ".bak" a replace leaves. A temp of another live
-    // process is that process's write in flight (a hand-off writer racing this read), and stays.
+    // Leftovers of a crash hold a source too: "<file>.<pid>[.take].tmp" and the "<file>.<pid>.bak" a replace leaves (and the
+    // shared ".bak" of earlier builds). A temp or backup of another live process is that process's write in flight (a hand-off
+    // writer racing this read), and stays (AtomicFile.MayBeInFlight).
     private void Sweep()
     {
         try
         {
             try { File.Delete(path + ".bak"); } catch (Exception) { }
+            AtomicFile.SweepBackups(path, ProcessStart);
             if (!Directory.Exists(_dir)) return;
             foreach (var f in Directory.EnumerateFiles(_dir, _name + ".*.tmp"))
             {
@@ -101,7 +103,7 @@ public sealed partial class HandoffFile(string path, Action<string>? log = null)
                     // This process's own temp is a Write in flight, except the one Take moved aside.
                     var inFlight = pid == Environment.ProcessId
                         ? m.Groups["kind"].Value != ".take"
-                        : ProcessStart(pid) is { } started && started <= File.GetLastWriteTimeUtc(f);
+                        : AtomicFile.MayBeInFlight(pid, f, ProcessStart);
                     if (inFlight) continue;
                 }
                 try { File.Delete(f); } catch (Exception) { }
@@ -154,16 +156,10 @@ public static class UpdateHandoff
     /// </summary>
     public static bool HandOffAtLaunch(string? source, HandoffFile handoff) => source is null || handoff.Write(source);
 
-    /// <summary>The installer could not be started: forget the record, and return the newest source that arrived meanwhile (null if none).</summary>
-    public static string? OnStartFailed(UpdateStore store, HandoffFile handoff)
-    {
-        ForgetPending(store);
-        return handoff.Take();
-    }
-
     /// <summary>
     /// The installer won't run: clears only the pending record (the ready installer and any handed-off source stay). False when it
-    /// could not be saved. Never throws.
+    /// could not be saved. Never throws. A failed start runs it first, then takes the hand-off file only once the instance key is
+    /// released (<c>SingleInstance.AbandonUpdate</c>).
     /// </summary>
     public static bool ForgetPending(UpdateStore store) => store.Change(s => s with { Pending = null });
 

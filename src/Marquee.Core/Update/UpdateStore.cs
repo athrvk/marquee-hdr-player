@@ -54,6 +54,9 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
     internal Func<string, Stream> OpenRead { get; init; } =
         p => new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
+    /// <summary>When a process started (UTC), or null when it is gone; a seam for tests (the stale-backup sweep's live-pid rule).</summary>
+    internal Func<int, DateTime?> ProcessStart { get; init; } = HandoffFile.ProcessStartUtc;
+
     /// <summary>The file this store reads and writes.</summary>
     public string Path { get; } = path;
 
@@ -97,6 +100,8 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 File.WriteAllText(temp, Serialize(next).ToJsonString());
                 AtomicFile.Replace(temp, Path);
+                // A crash between a replace and its backup's delete leaves "<file>.<pid>.bak"; a dead process's goes now.
+                AtomicFile.SweepBackups(Path, ProcessStart);
                 return true;
             }
             catch (Exception ex)
@@ -184,6 +189,9 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
         return new ReleaseAsset(name, url, size.Value, digest);
     }
 
+    // The URLs are checked again as the feed checks them: "What's new" and "Open the release page" launch htmlUrl, so a hand-edited
+    // or corrupted file must not choose what opens. A URL that isn't this release's drops the whole cache (the next check fetches
+    // it again); a malformed asset drops only itself.
     private static CachedRelease? ParseLatest(JsonObject? o)
     {
         if (o is null) return null;
@@ -191,8 +199,15 @@ public sealed partial class UpdateStore(string path, Action<string>? log = null)
         var tag = Get(o, "tag");
         var html = Get(o, "htmlUrl");
         if (version is null || !ReleaseVersion.TryParseTag(tag, out _) || string.IsNullOrEmpty(html)) return null;
-        return new CachedRelease(version, tag!, html, ParseAsset(o["setup"] as JsonObject), ParseAsset(o["sums"] as JsonObject));
+        if (!string.Equals(html, GitHubReleaseFeed.ReleasePageUrl(tag!), StringComparison.Ordinal)) return null;
+        var setup = ParseAsset(o["setup"] as JsonObject);
+        var sums = ParseAsset(o["sums"] as JsonObject);
+        if (!FromThisRelease(setup, tag!) || !FromThisRelease(sums, tag!)) return null;
+        return new CachedRelease(version, tag!, html, setup, sums);
     }
+
+    private static bool FromThisRelease(ReleaseAsset? asset, string tag) =>
+        asset is null || string.Equals(asset.Url, GitHubReleaseFeed.AssetUrl(tag, asset.Name), StringComparison.Ordinal);
 
     private static ReadyInstaller? ParseReady(JsonObject? o)
     {
