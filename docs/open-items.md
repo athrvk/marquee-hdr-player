@@ -338,7 +338,6 @@ architecture section 15). winget submission and the Store are unchanged. Left ov
   waits in the hand-off file until the next launch without a source. This is inherent to the file-based gate.
 - **Real-world checks.** `WindowsInstallProbe.WaitForExitAsync` waiting on a real Setup that Marquee didn't start is verified only in
   owner check 11 (the real update).
-- **CI.** The install check's `Start-Process -Wait` has no timeout, and the job has no `timeout-minutes`.
 - **Signing, then an Authenticode check.** Once releases are signed, the updater should require the installer's signer to match the
   running exe's.
 - **A Stremio launch whose exe Windows can't start while Setup copies it is lost;** the user presses Play again (owner check 12).

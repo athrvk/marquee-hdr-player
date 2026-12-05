@@ -41,6 +41,8 @@ jobs:
   package:
     needs: test
     runs-on: windows-2025
+    # It runs on every PR: a hung install or build never holds a runner for the default 6 hours.
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -111,6 +113,8 @@ jobs:
       # Silent install and uninstall on the runner's own profile. Update mode is not run here (it is an owner check).
       # Nothing is written into dist: the SHA256SUMS step hashes every file there.
       - name: Install check
+        # Bounds both Start-Process -Wait calls (Setup or the uninstaller waiting on a prompt that never comes).
+        timeout-minutes: 10
         shell: pwsh
         run: |
           $setup = (Resolve-Path "dist/Marquee-$env:VERSION-setup.exe").Path
