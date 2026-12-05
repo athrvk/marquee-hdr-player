@@ -21,7 +21,7 @@ public static class FirstLaunch
                 if (index + 1 < args.Length) source = args[index + 1];
                 break;
             }
-            if (IsFlag(arg)) continue;
+            // Every flag starts with "--", so a "--..." argument is never the source.
             if (source is null && !arg.StartsWith("--", StringComparison.Ordinal)) source = arg;
         }
         return !string.IsNullOrWhiteSpace(source);
@@ -43,13 +43,4 @@ public static class FirstLaunch
         var flags = cut < 0 ? args : args[..cut];
         return [.. flags, .. fromFile];
     }
-
-    private static bool IsFlag(string arg) =>
-        arg.Equals("--log", StringComparison.OrdinalIgnoreCase)
-        || arg.Equals("--overlay-check", StringComparison.OrdinalIgnoreCase)
-        || arg.Equals("--seek-test", StringComparison.OrdinalIgnoreCase)
-        || arg.Equals("--volume-check", StringComparison.OrdinalIgnoreCase)
-        || arg.Equals("--register", StringComparison.OrdinalIgnoreCase)
-        || arg.Equals("--unregister", StringComparison.OrdinalIgnoreCase)
-        || arg.Equals("--after-update", StringComparison.OrdinalIgnoreCase);
 }
