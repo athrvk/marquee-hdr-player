@@ -1,4 +1,5 @@
 using System.Globalization;
+using Marquee.Core.Screen;
 
 namespace Marquee.Core.Dev;
 
@@ -18,6 +19,8 @@ public enum DevStepKind
     UpdateCard,
     /// <summary><c>update-choose</c> (M10): picks a button of the open update card (<see cref="DevStep.Pick"/>).</summary>
     UpdateChoose,
+    /// <summary><c>wake</c> (OLED care): the model's input of a kind (<see cref="DevStep.Wake"/>), with no real input sent.</summary>
+    Wake,
 }
 
 /// <summary>Which button an <c>update-choose</c> step picks: "Update and restart" or "Install and restart", Skip this version, Not now, the release page.</summary>
@@ -42,6 +45,7 @@ public enum DevMove { None, Earlier, Later, Reset, Set, Next, Prev, Number }
 /// <item><see cref="Name"/>: <c>snap</c>'s name (a plain file name).</item>
 /// <item><see cref="Move"/> and <see cref="Value"/>: the offsets' and <c>chapter</c>'s move; for <see cref="DevMove.Set"/>
 /// the signed offset in milliseconds, for <see cref="DevMove.Number"/> the 1-based chapter.</item>
+/// <item><see cref="Wake"/>: <c>wake</c>'s kind of input (<c>mouse</c>, <c>click</c> or <c>key</c>).</item>
 /// <item><see cref="NoWait"/>: a trailing <c>nowait</c> on <c>seek</c>, <c>skip</c>, <c>audio-offset</c> and
 /// <c>subtitle-offset</c>: the step completes once issued or staged, without waiting for the landing, the resync or the
 /// re-time (pre-flight F2: so a burst, or a change during a skip in flight, can be scripted).</item>
@@ -49,7 +53,8 @@ public enum DevMove { None, Earlier, Later, Reset, Set, Next, Prev, Number }
 /// </summary>
 public sealed record DevStep(int Line, TimeSpan? At, DevStepKind Kind, string Text, TimeSpan Time = default,
     bool Forward = false, int? Stream = null, bool On = false, int Width = 0, int Height = 0, string? Name = null,
-    DevMove Move = DevMove.None, int Value = 0, bool NoWait = false, DevUpdatePick Pick = DevUpdatePick.None);
+    DevMove Move = DevMove.None, int Value = 0, bool NoWait = false, DevUpdatePick Pick = DevUpdatePick.None,
+    InputKind Wake = InputKind.Mouse);
 
 /// <summary>The first error in a dev script: its line (1-based) and why.</summary>
 public sealed record DevScriptError(int Line, string Reason);
@@ -68,7 +73,8 @@ public sealed record DevScriptParse(IReadOnlyList<DevStep> Steps, DevScriptError
 /// <c>quit</c>; and (M9) <c>audio-offset</c> / <c>subtitle-offset</c> with <c>earlier</c>, <c>later</c>, <c>reset</c> or a
 /// signed whole number of milliseconds (<c>+0</c>, <c>-150</c>, <c>+2000</c>), and <c>chapter next</c> / <c>prev</c> /
 /// <c>&lt;n&gt;</c> (n ≥ 1, no sign). <c>seek</c>, <c>skip</c> and the offsets take a trailing <c>nowait</c>. And (M10)
-/// <c>update-offer</c>, <c>update-card</c> and <c>update-choose &lt;update|skip|notnow|page&gt;</c>.
+/// <c>update-offer</c>, <c>update-card</c> and <c>update-choose &lt;update|skip|notnow|page&gt;</c>. And (OLED care)
+/// <c>wake &lt;mouse|click|key&gt;</c>: the OLED care model's input, with nothing sent to the desktop.
 /// </para>
 /// <para>
 /// A time is seconds (<c>95</c>, <c>95.5</c>), <c>mm:ss</c> or <c>hh:mm:ss[.fff]</c> (the last part may have a fraction;
@@ -232,9 +238,30 @@ public static class DevScript
                 if (pick == DevUpdatePick.None) return Fail($"bad choice \"{args[0]}\": update-choose takes update, skip, notnow or page");
                 return Ok(step with { Kind = DevStepKind.UpdateChoose, Pick = pick });
             }
+            case "wake":
+            {
+                if (Arity(1, "mouse, click or key") is { } f) return f;
+                InputKind? kind = Is(args[0], "mouse") ? InputKind.Mouse : Is(args[0], "click") ? InputKind.Click : Is(args[0], "key") ? InputKind.Key : null;
+                if (kind is not { } k) return Fail($"bad argument \"{args[0]}\": wake takes mouse, click or key");
+                return Ok(step with { Kind = DevStepKind.Wake, Wake = k });
+            }
             default:
                 return Fail($"unknown step \"{words[next]}\"");
         }
+    }
+
+    /// <summary>
+    /// A whole number of seconds with an <c>s</c> (<c>5s</c>, <c>180s</c>; at least 1, no sign, no fraction, no space): the
+    /// dev env vars' time (<c>MARQUEE_DEV_OLED_IDLE</c> and <c>_STEP</c>). Anything else is false.
+    /// </summary>
+    public static bool TryParseEnvSeconds(string? text, out TimeSpan value)
+    {
+        value = default;
+        if (text is not { Length: > 1 } || text[^1] != 's' || !AllDigits(text[..^1])
+            || !int.TryParse(text[..^1], NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) || seconds < 1)
+            return false;
+        value = TimeSpan.FromSeconds(seconds);
+        return true;
     }
 
     /// <summary>

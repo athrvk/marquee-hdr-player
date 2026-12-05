@@ -20,9 +20,10 @@ enum RetryButton { Enabled, Disabled, Hidden }
 /// drawn like the chips; they are not XAML Buttons, so they never take keyboard focus (or Space and Enter) from the window.
 /// Its type and button helpers are shared with the ready screen and the first-run card (M5), so every card speaks one style.
 /// <para>
-/// Two layers: the dim goes directly above the video layer (the root's child that is or holds the
-/// <see cref="MediaPlayerElement"/>), under the buffering and subtitle lines, and is never hit-testable; the card's text and
-/// buttons sit above the bottom bar (<see cref="ZIndex"/>) and take clicks, so a click on the card never reaches the picture.
+/// Two layers: the dim goes on the root, directly above the video layer (the root's child that is or holds the
+/// <see cref="MediaPlayerElement"/>), so under the overlay layer and its buffering and subtitle lines, and is never
+/// hit-testable; the card's text and buttons go in the overlay layer, above the bottom bar (<see cref="ZIndex"/>), and take
+/// clicks, so a click on the card never reaches the picture.
 /// M5 adds what's playing: the paused card's title block and the Finished line's title. UI thread only.
 /// </para>
 /// <para>
@@ -46,7 +47,9 @@ sealed class IntermissionCard
     /// <summary>The Finished card's update line (M10) while it shows, else null.</summary>
     OfferLine? _updateLine;
 
-    public IntermissionCard(Grid root)
+    /// <param name="root">The window's root: the dim goes on it, right after the video (full-window, never shifted).</param>
+    /// <param name="layer">The overlay layer: the card goes in it.</param>
+    public IntermissionCard(Grid root, Grid layer)
     {
         _dim = new Border
         {
@@ -54,7 +57,7 @@ sealed class IntermissionCard
             Visibility = Visibility.Collapsed,
             IsHitTestVisible = false,
         };
-        // Directly above the picture, so the buffering and subtitle lines (added later at the default z-index) draw over it.
+        // Directly above the picture, so the overlay layer (the buffering and subtitle lines among it) draws over it.
         var video = root.Children.FirstOrDefault(c =>
             c is MediaPlayerElement || c is Panel panel && panel.Children.OfType<MediaPlayerElement>().Any());
         root.Children.Insert(video is null ? 0 : root.Children.IndexOf(video) + 1, _dim);
@@ -70,7 +73,7 @@ sealed class IntermissionCard
         };
         _card.SizeChanged += (_, _) => SizeChanged?.Invoke();
         Canvas.SetZIndex(_card, ZIndex);
-        root.Children.Add(_card);
+        layer.Children.Add(_card);
     }
 
     /// <summary>A chip that opens the panel (the language chip) was clicked.</summary>

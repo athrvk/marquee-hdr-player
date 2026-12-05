@@ -100,7 +100,8 @@ static class Program
                 log: AppLog.Info),
             // Read on first use (on a worker, when an item opens), never at startup.
             new ResumeStore(paths.ResumeStore, TimeProvider.System, AppLog.Info),
-            // Read at the first open of the launch (on a worker), written when an audio offset change settles.
+            // The audio offset: read at the first open of the launch (on a worker), written when a change settles. OLED care: read
+            // at launch (on a worker), written on a toggle.
             new SettingsStore(paths.Settings, AppLog.Info),
             packaged,
             aumid);

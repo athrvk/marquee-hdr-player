@@ -147,6 +147,8 @@ public sealed partial class MainWindow : Window
     // target; read through HdrUserOn). A failing tick is logged once.
     bool _statsFailing;
     readonly StatsPanel _stats;
+    // OLED care (docs/design/oled-care.md): the black cover, the stats panel's fade and the overlay shift (UI thread).
+    readonly OledView _oledView;
     bool _statsTextHeld;
     readonly StatsModel _statsModel = new(TimeProvider.System);
     readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _statsTimer;
@@ -194,19 +196,22 @@ public sealed partial class MainWindow : Window
         }
         AppWindow.Resize(new Windows.Graphics.SizeInt32(1600, 900));
         Player.SetMediaPlayer(_player);
-        // The screen's views come first (the card's dim goes directly above the picture), then the panel above them all. In
-        // the overlay check the view draws nothing of its own: the check's phases are the only overlays.
+        // The screen's views come first (the card's dim goes on the root, directly above the picture; the views go in the
+        // overlay layer), then the panel and the stats panel in the layer above them all. In the overlay check the view draws
+        // nothing of its own: the check's phases are the only overlays.
         // A launch-argument error has nothing to reopen: its error card has no Retry, until a later launch hands a source over.
-        _view = new ScreenView(Root, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
+        _view = new ScreenView(Root, OverlayLayer, _screen, DispatcherQueue, live: launch is not { OverlayCheck: true }, ShownTimes, PausedChips,
             () => _title, UpNextLine, canRetry: () => _launch?.Source is not null && !Volatile.Read(ref _noRetry),
             chapterTitleAt: ChapterTitleAt, updateLine: FinishedUpdateLine);
         _subtitleOverlay = _view.Subtitles;
         _statusOverlay = new StatusOverlay(_status, _screen, DispatcherQueue, ShowPlaybackError);
-        _panel = new TrackPanel(Root);
+        _panel = new TrackPanel(OverlayLayer);
         _panel.Picked += OnPanelPicked;
-        _stats = new StatsPanel(Root);
+        _stats = new StatsPanel(OverlayLayer);
         _stats.CloseClicked += () => ToggleStats("[×]");
         _stats.LeftEdgeChanged += KeepTextLeftOfStats;
+        // OLED care's applier: its cover goes on the root last, above the video, the dims and the overlay layer.
+        _oledView = new OledView(Root, OverlayLayer, OverlayShift, _stats);
         _statsTimer = DispatcherQueue.CreateTimer();
         _statsTimer.Interval = TimeSpan.FromSeconds(1);
         _statsTimer.IsRepeating = true;
@@ -262,6 +267,8 @@ public sealed partial class MainWindow : Window
         {
             if (_menuOpen) _ui.TryEnqueue(CloseMenuIfCovered);
         };
+        // OLED care: made before anything below can show the ready screen, open an item or show the stats panel.
+        InitOled(launch);
         // M6: a video or a playlist dropped anywhere on the window opens (no drop overlay over the picture).
         Root.AllowDrop = true;
         Root.DragEnter += OnDragEnter;
@@ -400,6 +407,7 @@ public sealed partial class MainWindow : Window
                 ready.Hide();
                 _ready = null; // CloseFirstRun shows it again only while it exists
                 _screen.SetReady(false);
+                RefreshOled();
                 AppLog.Info($"ready screen: a {SourceKind(args.Source!)} was handed over; it opens as a first launch (the ready screen is gone)");
             }
             else AppLog.Info($"replace: the {DescribeItem()} item is replaced by a {SourceKind(args.Source!)}");
@@ -607,7 +615,7 @@ public sealed partial class MainWindow : Window
     /// <summary>A launch without a source: the ready screen. Closing the window exits, as always.</summary>
     void ShowReady()
     {
-        _ready = new ReadyScreen(Root);
+        _ready = new ReadyScreen(OverlayLayer);
         _ready.SetupClicked += () => ShowFirstRun("the Setup link");
         _ready.OpenClicked += () => OpenPicker("the Open file link");
         _ready.UpdateClicked += () => OpenUpdateCard("ready screen"); // M10: the offer line's link
@@ -616,6 +624,7 @@ public sealed partial class MainWindow : Window
         _ready.KeepLeftOf(StatsTextRight()); // the panel may already show
         _ready.Show();
         _screen.SetReady(true);
+        RefreshOled();
         AppLog.Info("ready screen shown");
         StartUpdateCheck("ready screen"); // M10: a calm moment
     }
@@ -824,6 +833,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     async void OnDragEnter(object sender, DragEventArgs e)
     {
+        _oled.Input(InputKind.Mouse); // OLED care: a drag coming over the window is a move (it raises no pointer move)
         // The answer is replaced only once worked out (DragEnter can come again as the pointer crosses the window's own
         // elements; clearing it first would drop the copy cursor meanwhile). A stale "yes" can't open the wrong thing: the
         // drop reads the items again.
@@ -1558,11 +1568,13 @@ public sealed partial class MainWindow : Window
         {
             _statsTimer.Stop();
             _stats.Show(false);
+            _oled.SetStatsOpen(_stats.IsShown);
             AppLog.Info($"stats: hidden ({why})");
             return;
         }
         _statsModel.Reset(); // no speed averaged over the hidden time, no graph spliced across it
         _stats.Show(true);
+        _oled.SetStatsOpen(_stats.IsShown);
         RenderStats();
         _statsTimer.Start();
         AppLog.Info($"stats: shown ({why})");
@@ -1717,7 +1729,7 @@ public sealed partial class MainWindow : Window
         _menuPipeline = _pipeline;
         var items = ContextMenuModel.Build(hasItem, playing: hasItem && card != Card.Paused, PanelRows() ?? [], _stats.IsShown,
             fullscreen: AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen, sync: MenuSyncNow(),
-            chapters: hasItem ? MenuChaptersNow() : null, updateVersion: _offer?.Version.ToString());
+            chapters: hasItem ? MenuChaptersNow() : null, updateVersion: _offer?.Version.ToString(), oledCare: _oled.Enabled);
         try
         {
             _menu.Show(items, Root, at);
@@ -1798,6 +1810,10 @@ public sealed partial class MainWindow : Window
             case MenuAction.Fullscreen:
                 AppLog.Info("menu: toggle full screen");
                 ToggleFullscreen();
+                break;
+            case MenuAction.ToggleOledCare:
+                AppLog.Info("menu: OLED care");
+                ToggleOledCare("menu");
                 break;
             case MenuAction.CopyDebugInfo:
                 AppLog.Info("menu: copy debug info");
@@ -2478,7 +2494,7 @@ public sealed partial class MainWindow : Window
             RequestPlay();
             if (launch.OverlayCheck)
             {
-                _overlayCheck = new OverlayCheck(this, Root, _player, DispatcherQueue, _subtitleOverlay);
+                _overlayCheck = new OverlayCheck(this, Root, OverlayLayer, _player, DispatcherQueue, _subtitleOverlay, _oledView);
                 _overlayCheck.Start();
             }
         }
@@ -3490,6 +3506,8 @@ public sealed partial class MainWindow : Window
         Teardown("overlay check stop", () => _overlayCheck?.Stop());
         Teardown("seek test stop", () => _seekTest?.Stop());
         Teardown("volume check stop", () => _volumeCheck?.Stop());
+        // OLED care: no more input or scene reaches it, and its timers stop (before the screen and the stats panel go).
+        Teardown("oled dispose", DisposeOled);
         // Before the player and the source go: the stats tick reads both.
         Teardown("stats stop", () =>
         {

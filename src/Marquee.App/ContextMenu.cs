@@ -85,8 +85,9 @@ sealed class ContextMenu
             }
             return sub;
         }
-        // Stats for nerds is the one on/off entry: a toggle item, ticked while the panel shows.
-        MenuFlyoutItem entry = item.Action == MenuAction.ToggleStats || item.Checked
+        // The two on/off entries, Stats for nerds and OLED care, are toggle items, ticked while on (and unticked, with the
+        // same check column, while off).
+        MenuFlyoutItem entry = item.Action is MenuAction.ToggleStats or MenuAction.ToggleOledCare || item.Checked
             ? new ToggleMenuFlyoutItem { IsChecked = item.Checked }
             : new MenuFlyoutItem();
         entry.Text = item.Label;

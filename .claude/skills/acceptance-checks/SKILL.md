@@ -25,7 +25,7 @@ they see and hear, and you record the result.
 | Atmos objects | Play Dolby's JOC "special" test track (its 5.1 bed is pure noise) | **Patterned noise** = objects decoded; **flat static** = bed only (wrong) |
 | Auto-HDR | Windows HDR **off**, play DV, close; then HDR **on**, play, close | It switches on, shows the DV logo, and turns back off on close; with HDR already on it's untouched |
 | Crash restore | HDR off, play DV, force-kill the process, relaunch on an SDR clip | The log says "restoring … left on by a previous run"; HDR ends up off |
-| Overlays (M1) | `--overlay-check` on a DV stream | DV stays on in every phase; text brightness comfortable (M4: 9 phases, below) |
+| Overlays (M1) | `--overlay-check` on a DV stream | DV stays on in every one of the 13 phases (none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, title block, finished, error, black layer, near-black layer, shift); text brightness comfortable (M4, below) |
 | Seeking | `--seek-test` on a long DV + Atmos stream | The summary shows 20/20 within one GOP; the owner confirms DV stays on and A/V is in sync by eye |
 | Stall while playing | Suspend Stremio's server for 20 s while playing | Video keeps playing from the buffer, **no** "Buffering…" line, recovers by itself |
 | Stall after a seek | Suspend, the owner presses ← once, resume after 20 s | "Buffering…" about 1 s after the freeze, resumes at the new spot by itself |
@@ -34,7 +34,8 @@ they see and hear, and you record the result.
 | Audio switch (M3) | `A`, pick another audio track, then switch back | DV stays on; the picture jumps back at most one GOP; Atmos objects return (patterned noise on the JOC test file) |
 | Subtitles (M3) | Foreign audio, or pick a subtitle track | Readable and comfortable over DV; DV logo stays on; at most 2 lines |
 | Panel (M3) | `T` (M4; `A` in M3) over a DV stream | DV stays on; the 72 % black sheet is comfortable to look at; text no brighter than the subtitle line |
-| Overlays (M4) | `--overlay-check` on a DV stream | DV stays on in all 9 phases (none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, finished, error); text brightness comfortable |
+| Overlays (M4) | `--overlay-check` on a DV stream | DV stays on in all 13 phases (none, buffering line, subtitle line, bottom bar, bar while scrubbing, notice line, paused, title block, finished, error, black layer, near-black layer, shift); text brightness comfortable |
+| OLED care | The list in `docs/acceptance/oled-care.md` section 3 (a DV title over the real 3 min fade, the fade and wake by eye, the stats fade over 10 min, Space and a click on a dark screen, Windows' display-off, the orbit's edges, the setting across a restart, whether `PreviewKeyDown` reaches the root) | Each answer recorded there; a failure goes back to the code that owns it |
 | Volume by ear (M4) | `--volume-check` on an Atmos stream with Dolby's decoder present (compressed route), then on a file whose audio FFmpeg decodes to PCM | Each phase is heard on both routes: 100 %, quieter at 40 %, 100 %, silence when muted, back when unmuted |
 | Cards (M4) | Pause (Space), let a short clip reach its end, then cause an error | Paused: 45 % dim, "PAUSED" and the chips, the bar stays up. Finished: "Finished" with Watch again and Close; Watch again plays from 0. Error: one friendly line with Retry and Close, no type names |
 | Retry (M4) | Suspend Stremio's server until the source gives up (90 s), then resume it and press Retry | The error card comes after the give-up; Retry plays on from where it failed, with the same tracks; DV and HDR stay on |

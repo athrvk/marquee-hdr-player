@@ -71,7 +71,7 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     private readonly object _gate = new();
     private bool _started, _userPaused, _buffering, _ended;
     private PlayIntent _intent; // paused: the player reports Paused and no Play is pending
-    private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying, _ready, _setupCard, _updateCard, _noticeCalmOnly;
+    private bool _pointerActive, _overBar, _panelOpen, _disposed, _lastTapToggled, _retrying, _ready, _setupCard, _updateCard, _noticeCalmOnly, _dark;
     // The opening phase: an open is under way (until the item opens, or an error card ends it); its second has passed; the
     // source reported a stall during it.
     private bool _opening, _openingDue, _openStalled;
@@ -274,6 +274,12 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
     /// </summary>
     public void SetUpdateCardOpen(bool open) => Update(() => _updateCard = open);
 
+    /// <summary>
+    /// OLED care has the screen black (true): no cursor shows, wherever it would (a static cursor would burn in). Nothing else
+    /// changes. False when it wakes.
+    /// </summary>
+    public void SetDark(bool dark) => Update(() => _dark = dark);
+
     public void ShowNotice(string text) => ShowNotice(text, NoticeLife);
 
     public void ShowNotice(string text, TimeSpan life) => Update(() =>
@@ -351,7 +357,7 @@ public sealed class ScreenModel(TimeProvider clock) : IDisposable
         bool bar = !_ready && (_pointerActive || paused || _overBar || _panelOpen) && card is not (Card.Finished or Card.Error);
         // The cursor shows wherever there is something to click: the cards' buttons, the open panel, the bar under the pointer,
         // the ready screen and the first-run card.
-        bool cursor = _pointerActive || card != Card.None || _panelOpen || _overBar || _ready || _setupCard || _updateCard;
+        bool cursor = !_dark && (_pointerActive || card != Card.None || _panelOpen || _overBar || _ready || _setupCard || _updateCard);
         bool buffering = _buffering && card == Card.None;
         // The opening line: in the buffering line's place, never with it, and under any card (as the buffering line is).
         string? opening = _opening && _openingDue && !buffering && card == Card.None && !_ready

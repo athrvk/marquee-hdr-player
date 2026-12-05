@@ -66,7 +66,9 @@ sealed class FirstRunCard
     readonly SwitchRow _autoHdr;
     readonly SwitchRow _updateCheck;
 
-    public FirstRunCard(Grid root)
+    /// <param name="root">The window's root: the dim goes on it, right after the video (full-window, never shifted).</param>
+    /// <param name="layer">The overlay layer: the panel goes in it.</param>
+    public FirstRunCard(Grid root, Grid layer)
     {
         _dim = new Border
         {
@@ -140,7 +142,7 @@ sealed class FirstRunCard
         };
         _panel.SizeChanged += (_, _) => SizeChanged?.Invoke();
         Canvas.SetZIndex(_panel, ZIndex);
-        root.Children.Add(_panel);
+        layer.Children.Add(_panel);
         _autoHdr.On = true;
     }
 

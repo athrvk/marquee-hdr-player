@@ -1192,4 +1192,32 @@ public class ScreenModelTests
         s.SetUpdateCardOpen(false);
         Assert.False(s.State.UpdateCard);
     }
+
+    // ---- OLED care: a dark screen ----
+
+    [Fact]
+    public void A_dark_screen_hides_the_cursor()
+    {
+        var (m, _, _) = Create();
+        m.SetReady(true);
+        Assert.True(m.State.CursorVisible);
+        m.SetDark(true);
+        Assert.False(m.State.CursorVisible);
+        m.PointerMoved();
+        Assert.False(m.State.CursorVisible);
+        m.SetDark(false);
+        Assert.True(m.State.CursorVisible);
+    }
+
+    [Fact]
+    public void A_dark_screen_hides_the_update_cards_cursor()
+    {
+        var (m, _, _) = Create();
+        m.SetUpdateCardOpen(true);
+        Assert.True(m.State.CursorVisible);
+        m.SetDark(true);
+        Assert.False(m.State.CursorVisible);
+        m.SetDark(false);
+        Assert.True(m.State.CursorVisible);
+    }
 }

@@ -279,4 +279,65 @@ public class SettingsStoreTests : IDisposable
         Assert.False(s.SaveUpdateCheck(false));
         Assert.Equal(before, File.ReadAllBytes(PathOf));
     }
+
+    [Fact]
+    public void OledCare_reads_true_when_missing()
+    {
+        Assert.True(new SettingsStore(PathOf).LoadOledCare());
+        Assert.False(File.Exists(PathOf));
+    }
+
+    [Fact]
+    public void OledCare_round_trips_false()
+    {
+        Assert.True(new SettingsStore(PathOf).SaveOledCare(false));
+        Assert.Contains("\"oledCare\":false", File.ReadAllText(PathOf));
+        Assert.False(new SettingsStore(PathOf).LoadOledCare());
+    }
+
+    [Theory]
+    [InlineData("\"no\"")]
+    [InlineData("0")]
+    [InlineData("null")]
+    [InlineData("{}")]
+    public void OledCare_not_a_boolean_reads_true(string json)
+    {
+        File.WriteAllText(PathOf, "{\"oledCare\": " + json + "}");
+        Assert.True(new SettingsStore(PathOf).LoadOledCare());
+    }
+
+    [Fact]
+    public void A_corrupt_file_reads_oled_care_on_and_is_never_overwritten()
+    {
+        File.WriteAllText(PathOf, "{ not json");
+        var before = File.ReadAllBytes(PathOf);
+        var log = new List<string>();
+        var store = new SettingsStore(PathOf, log.Add);
+
+        Assert.True(store.LoadOledCare());
+        Assert.False(store.SaveOledCare(false));
+        Assert.Equal(before, File.ReadAllBytes(PathOf));
+        Assert.NotEmpty(log);
+    }
+
+    [Fact]
+    public void Saving_oled_care_keeps_the_audio_offset_and_unknown_fields()
+    {
+        File.WriteAllText(PathOf, "{\"audioOffsetMs\":-150,\"updateCheck\":false}");
+        var store = new SettingsStore(PathOf);
+        Assert.True(store.SaveOledCare(false));
+
+        Assert.Equal(Ms(-150), new SettingsStore(PathOf).LoadAudioOffset());
+        Assert.Contains("\"updateCheck\":false", File.ReadAllText(PathOf));
+    }
+
+    [Fact]
+    public void Saving_the_audio_offset_keeps_oled_care()
+    {
+        var store = new SettingsStore(PathOf);
+        Assert.True(store.SaveOledCare(false));
+        Assert.True(store.SaveAudioOffset(Ms(50)));
+        Assert.False(store.LoadOledCare());
+        Assert.False(new SettingsStore(PathOf).LoadOledCare());
+    }
 }

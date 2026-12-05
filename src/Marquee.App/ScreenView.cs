@@ -11,9 +11,9 @@ namespace Marquee.App;
 /// and its dim, the buffering line (or the opening line, in its place and look), the subtitle line's lift, the notice line,
 /// the bottom bar and its times (whole before an item opens: 0:00, no fill, "--:--"), and the cursor.
 /// It also feeds the model the pointer moves and the pointer over the bar. The views are created here in their z-order: the
-/// dim directly above the picture, then the buffering line, the subtitle line and the picture subtitles (z 0, in that order),
-/// the notice line (10), the bar (20), the card (30) and the first-run card (50, M5, with its own dim); the panel (100) is
-/// added after.
+/// dim directly above the picture (on the root), then, in the overlay layer, the buffering line, the subtitle line and the
+/// picture subtitles (z 0, in that order), the notice line (10), the bar (20), the card (30) and the first-run card (50, M5,
+/// with its own dim on the root) and the update card (50, M10, its dim on the root too); the panel (100) is added after. The pointer-move filter and the cursor stay on the root.
 /// <para>
 /// The first-run card shows when the model says so (<see cref="ScreenState.SetupCard"/>: open, and no error card). While it
 /// shows, the Finished or Paused card is not drawn (it shares its corner), and the buffering line and the notice line move
@@ -93,7 +93,10 @@ sealed class ScreenView
     /// <param name="updateLine">M10: the Finished card's update line (the text and the link), or null when no offer line
     /// shows; read each time the Finished card is drawn (UI thread). When it changes, the window calls <see cref="Refresh"/>.
     /// A trailing optional argument, passed by name (pre-flight U19).</param>
-    public ScreenView(CursorGrid root, ScreenModel model, DispatcherQueue queue, bool live,
+    /// <param name="root">The window's root: the dims go on it (right after the video), and it takes the pointer-move filter
+    /// and the cursor.</param>
+    /// <param name="layer">The overlay layer (the root's child above the video and the dims): every view goes in it.</param>
+    public ScreenView(CursorGrid root, Microsoft.UI.Xaml.Controls.Grid layer, ScreenModel model, DispatcherQueue queue, bool live,
         Func<(TimeSpan Position, TimeSpan Duration)?> times, Func<IReadOnlyList<Chip>> chips, Func<TitleInfo?> title,
         Func<string?> upNext, Func<bool> canRetry, Func<TimeSpan, string?>? chapterTitleAt = null,
         Func<(string Text, string Link)?>? updateLine = null)
@@ -111,32 +114,34 @@ sealed class ScreenView
         _upNext = upNext;
         if (live)
         {
-            _card = new IntermissionCard(root); // first: its dim goes directly above the picture
+            _card = new IntermissionCard(root, layer); // its dim goes on the root, directly above the picture
             // The notice under the paused card follows the card's laid-out height (a title block makes it taller).
             _card.SizeChanged += () => _notice?.MoveTo(NoticeTop());
             _bufferingLine = StatusOverlay.BuildBufferingLine();
             _bufferingMargin = _bufferingLine.Margin;
             _bufferingLine.Visibility = Visibility.Collapsed;
-            root.Children.Add(_bufferingLine);
+            layer.Children.Add(_bufferingLine);
         }
-        Subtitles = new SubtitleOverlay(root, queue); // above the buffering line (same z-index, added later)
-        Pictures = new PictureOverlay(root); // the picture subtitles: the subtitle line's layer, never both showing
+        Subtitles = new SubtitleOverlay(layer, queue); // above the buffering line (same z-index, added later)
+        Pictures = new PictureOverlay(layer); // the picture subtitles: the subtitle line's layer, never both showing
         // Made in every mode, so the window can wire it; drawn only when live (never shown in a check mode).
-        FirstRun = new FirstRunCard(root);
+        FirstRun = new FirstRunCard(root, layer);
         FirstRun.SizeChanged += OnSetupCardSizeChanged;
-        // M10: the update card, made as the first-run card is (its dim right above the picture, its panel in the same corner).
-        Update = new UpdateCard(root);
+        // M10: the update card, made as the first-run card is (its dim on the root right above the picture, its panel in the
+        // overlay layer, in the same corner).
+        Update = new UpdateCard(root, layer);
         Update.SizeChanged += OnSetupCardSizeChanged;
         if (live)
         {
-            _notice = new NoticeLine(root);
-            _bar = new BottomBar(root);
+            _notice = new NoticeLine(layer);
+            _bar = new BottomBar(layer);
             _bar.PointerOverChanged += over => _model.SetPointerOverBar(over);
             _bar.PanelButtonClicked += () => PanelButtonClicked?.Invoke();
             _bar.RightTimeClicked += OnRightTimeClicked;
             _bar.FullscreenButtonClicked += () => FullscreenButtonClicked?.Invoke();
             _bar.ScrubHover += OnScrubHover;
             _bar.ScrubCommit += OnScrubCommit;
+            _bar.DragChanged += dragging => ScrubbingChanged?.Invoke(dragging);
             _card!.ChipClicked += chip => ChipClicked?.Invoke(chip);
             _card.WatchAgainClicked += () => WatchAgainClicked?.Invoke();
             _card.PlayNextClicked += () => PlayNextClicked?.Invoke();
@@ -265,6 +270,15 @@ sealed class ScreenView
     /// <summary>A scrub on the bar's line (a click, or a drag's release): the position to seek to. Never for an unknown duration.</summary>
     public event Action<TimeSpan>? ScrubCommitted;
 
+    /// <summary>A drag along the bar's line started (true) or ended (false), however it ended (live only; UI thread).</summary>
+    public event Action<bool>? ScrubbingChanged;
+
+    /// <summary>
+    /// A real pointer move over the window (UI thread): the same filter as the bar's and cursor's (a move with no motion, or
+    /// the first one, is none), so OLED care wakes on exactly what shows the bar.
+    /// </summary>
+    public event Action? RealPointerMove;
+
     /// <summary>
     /// Every 5 s on the bar's tick, shown or not (live only; UI thread): the window updates the media flyout's timeline
     /// (design M6 "Media keys and the media flyout"), with no timer of its own.
@@ -293,11 +307,15 @@ sealed class ScreenView
         // XAML can raise a move with no motion (an element appearing under a still pointer, a layout pass): only a real move
         // counts, or the bar and cursor would never hide.
         // The first event only records where the pointer is: the window appearing under a still pointer raises one.
+        // On the root, never the overlay layer: OLED care's shift moves the layer, and a step under a still pointer must not
+        // read as a move (it would wake the bar every step). It is a motion test, not a hit test: the layer's own controls
+        // (the bar's line and buttons) take their pointer events through XAML's hit testing, which follows the shift.
         var at = e.GetCurrentPoint(_root).Position;
         var last = _lastPointer;
         _lastPointer = at;
         if (last is null || last == at) return;
         _model.PointerMoved();
+        RealPointerMove?.Invoke();
     }
 
     void QueueRender()

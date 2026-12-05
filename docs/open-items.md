@@ -397,6 +397,24 @@ artifact only; the owner submits it in Partner Center. Left over:
   `GetActivatedEventArgs()` is read twice when a launch redirects. Both are expected to be harmless, and unverified until owner
   check 4.
 
+## OLED care follow-ups
+
+OLED care fades a static screen to black after 3 min without input, fades the stats panel while playing, and orbits the overlays
+a few DIPs (`docs/design/oled-care.md`, architecture section 16). Left over:
+
+- **The stats fade and the ready and error scenes are not scriptable.** The driver can reach the paused and Finished scenes
+  (check A and B); the 3 min stats fade needs a real stats panel left alone while playing, and the ready screen and the error
+  card need a run with no source or a failing one. They are owner checks (acceptance record, section 3).
+- **A key acts and a click only wakes** (design R3) is open for the owner: if every first press should only wake, it is a
+  one-line change in `OledCare.Input`.
+- **A second click right after a wake click is a normal click.** Only the click that lifts the black is swallowed.
+- **A move that wakes still shows the bar and the cursor** as the cover lifts: a move has no target to press.
+- **An open update card fades with its scene** (even with a download under way, like the first-run card), and any input wakes it.
+- **The cover's held opacity** stays at full: the Dolby Vision check passed at 1.0, so the 0.98 fallback was never needed.
+- **Not yet run:** HDR10 under the cover (the owner had no title); a key with no accelerator (Shift) on a dark paused screen with nothing
+  focused (whether `PreviewKeyDown` reaches the root; only keys with an accelerator wake the screen if it does not, and the log
+  reads `woke (key)` either way); a click on a black screen on real hardware.
+
 ## Docs
 
 - Confirm that the Flaticon free licence's redistribution terms allow the app icon file in a public repository.

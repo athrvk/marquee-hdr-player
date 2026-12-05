@@ -18,11 +18,22 @@
     -UpdateKind installed|portable set MARQUEE_DEV_UPDATE_FEED, _CURRENT and _KIND for that process only. Any of the three
     not given is removed from its environment, so a variable left in this shell never reaches the run.
 
+    -OverlayCheck adds --overlay-check before -- (flags are read only before it), so the run is the overlay check's 13
+    phases (10 s each). The script is still required but a check mode never runs it: no snaps come, and the run ends at
+    -TimeoutSec.
+
+    OLED care's dev timings: -OledIdle <n>s and -OledStep <n>s set MARQUEE_DEV_OLED_IDLE and _STEP (the idle-to-black and
+    stats-fade time, and the orbit's step; whole seconds with an s, at least 1) for that process only. Either not given is
+    removed from its environment.
+
 .EXAMPLE
     .\dev-run.ps1 -Exe $exe -Source $clip -Script "$env:TEMP\check.txt"
 
 .EXAMPLE
     .\dev-run.ps1 -Exe $exe -Source $clip -Script "$env:TEMP\check.txt" -UpdateFeed "$env:TEMP\marquee-feed" -UpdateKind portable -UpdateCurrent 0.0.1
+
+.EXAMPLE
+    .\dev-run.ps1 -OverlayCheck -Exe $exe -Source $clip -Script "$env:TEMP\check.txt" -TimeoutSec 150
 #>
 param(
     [Parameter(Mandatory)] [string] $Exe,
@@ -32,7 +43,10 @@ param(
     [int] $TimeoutSec = 900,
     [string] $UpdateFeed,
     [string] $UpdateCurrent,
-    [ValidateSet('installed', 'portable')] [string] $UpdateKind
+    [ValidateSet('installed', 'portable')] [string] $UpdateKind,
+    [switch] $OverlayCheck,
+    [string] $OledIdle,
+    [string] $OledStep
 )
 
 $ErrorActionPreference = 'Stop'
@@ -111,7 +125,12 @@ foreach ($name in 'MARQUEE_DEV_UPDATE_FEED', 'MARQUEE_DEV_UPDATE_CURRENT', 'MARQ
 if ($UpdateFeed) { $psi.Environment['MARQUEE_DEV_UPDATE_FEED'] = $UpdateFeed }
 if ($UpdateCurrent) { $psi.Environment['MARQUEE_DEV_UPDATE_CURRENT'] = $UpdateCurrent }
 if ($UpdateKind) { $psi.Environment['MARQUEE_DEV_UPDATE_KIND'] = $UpdateKind }
+# OLED care's dev timings: only what this run gives.
+foreach ($name in 'MARQUEE_DEV_OLED_IDLE', 'MARQUEE_DEV_OLED_STEP') { [void]$psi.Environment.Remove($name) }
+if ($OledIdle) { $psi.Environment['MARQUEE_DEV_OLED_IDLE'] = $OledIdle }
+if ($OledStep) { $psi.Environment['MARQUEE_DEV_OLED_STEP'] = $OledStep }
 $psi.ArgumentList.Add('--log')
+if ($OverlayCheck) { $psi.ArgumentList.Add('--overlay-check') }
 $psi.ArgumentList.Add('--')
 $psi.ArgumentList.Add($Source)
 $process = [System.Diagnostics.Process]::Start($psi)

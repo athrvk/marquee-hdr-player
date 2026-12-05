@@ -5,8 +5,8 @@ using Marquee.Core.Sync;
 namespace Marquee.Core.AppData;
 
 /// <summary>
-/// The user's global settings, as <c>{ "audioOffsetMs": -150, "updateCheck": false }</c>: the audio sync offset (M9) and the
-/// update-check switch (M10). Thread-safe and never throws. A file it can't read (missing is fine; corrupt, not an object or
+/// The user's global settings, as <c>{ "audioOffsetMs": -150, "updateCheck": false, "oledCare": true }</c>: the audio sync
+/// offset (M9), the update-check switch (M10) and the OLED care switch. Thread-safe and never throws. A file it can't read (missing is fine; corrupt, not an object or
 /// locked is not) reads as the defaults and is never overwritten, like <c>ResumeStore</c>. Every load and every save reads the
 /// file again under the lock, so a hand edit made while the app runs is never overwritten by a stale copy; a save sets one key
 /// and refuses when the file can't be read. Fields it doesn't know are kept.
@@ -14,6 +14,7 @@ namespace Marquee.Core.AppData;
 public sealed class SettingsStore(string path, Action<string>? log = null)
 {
     private const string AudioOffsetKey = "audioOffsetMs";
+    private const string OledCareKey = "oledCare";
 
     /// <summary>The key of the update-check switch in the file.</summary>
     public const string UpdateCheckKey = "updateCheck";
@@ -61,6 +62,23 @@ public sealed class SettingsStore(string path, Action<string>? log = null)
 
     /// <summary>Saves the update-check switch. False, and logged, when the file is unreadable (never overwritten) or the write failed.</summary>
     public bool SaveUpdateCheck(bool on) => SaveKey(UpdateCheckKey, JsonValue.Create(on));
+
+    /// <summary>
+    /// Whether OLED care is on: true when the file is missing or unreadable, or <c>"oledCare"</c> is absent or not a JSON
+    /// boolean (on is the default); else its value.
+    /// </summary>
+    public bool LoadOledCare()
+    {
+        lock (_gate)
+        {
+            if (!TryRead(out var root)) return true;
+            try { return root[OledCareKey] is JsonValue node && node.TryGetValue<bool>(out var on) ? on : true; }
+            catch (Exception) { return true; } // never throws, whatever the value holds
+        }
+    }
+
+    /// <summary>Saves the OLED care switch. False, and logged, when it could not be saved, as <see cref="SaveAudioOffset"/>.</summary>
+    public bool SaveOledCare(bool on) => SaveKey(OledCareKey, JsonValue.Create(on));
 
     // Reads the file again, sets one key and writes through a temp file. Refuses when the file can't be read.
     private bool SaveKey(string key, JsonNode? value)

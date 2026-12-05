@@ -185,6 +185,8 @@ public sealed partial class MainWindow
     void TryShowCalmNotices()
     {
         if (_closed || Updates is not { } update || ((_noticeShown || _disclosureHeld) && _updatedNotice is null)) return;
+        // Not under OLED care's black cover: a consent notice must be seen. The wake's SetDark(false) raises Changed and retries.
+        if (_oled.State.Dim == OledDim.Black) return;
         if (UpdateSurfaces.CalmSpot(_screen.State, ready: _ready is not null) is not { } spot) return;
         if (_updatedNotice is { } updated)
         {

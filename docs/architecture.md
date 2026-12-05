@@ -478,6 +478,9 @@ stateDiagram-v2
 **Precedence:** Error > Finished > Paused > buffering line (or, in its place, the opening line; section 5). At most one card
 shows. The panel sits above everything.
 
+The root's z-order is the video, the dims, `OverlayLayer` (every overlay, each with its own z-index, moved together by OLED care's
+orbit), then OLED care's black cover (section 16).
+
 | Element | Behaviour |
 |---|---|
 | Bottom bar | Shows on pointer move; fades after 2 s still. Stays while paused, while the pointer is over it, or the panel is open. Hidden on the Finished and Error cards |
@@ -1451,3 +1454,95 @@ only at the next launch without a source (`docs/open-items.md`, "M10 follow-ups"
 | `UpdateCardModel.cs`, `UpdateSurfaces.cs`, `UpdateText.cs` | The card's phases and buttons, where an offer shows, every user-facing string |
 | `UpdateSwitch.cs` | The settings switch that fails closed |
 | `DevUpdateSeam.cs`, `FolderFeedHandler.cs` | The Debug-only fake feed: environment variables, and a handler that serves a folder instead of GitHub |
+
+## 16. OLED care
+
+Marquee's own static pixels (the paused card, the Finished and error cards, the ready screen, the bar, the stats panel) are the
+burn-in risk on an OLED monitor. OLED care fades a screen that has sat static for 3 minutes to black, fades the stats panel while
+playing, and moves every overlay a few DIPs in a slow orbit. Playback is never touched, and the video element is never dimmed,
+moved or resized. [The design](design/oled-care.md) is the authority; this is the map. The model is
+`Marquee.Core/Screen/OledCare.cs` (pure, tested with a fake clock); the App applies its state (`OledView`, `MainWindow.Oled.cs`).
+
+### The states
+
+```mermaid
+stateDiagram-v2
+    [*] --> Awake
+    Awake --> Counting: scene is static, or stats open while playing
+    Counting --> Counting: input, scene change (restart 3 min)
+    Counting --> Black: 3 min, static scene (faded: reason)
+    Counting --> StatsHidden: 3 min, playing with stats open (faded: stats)
+    Black --> Awake: input (woke: mouse, click, key)
+    Black --> Awake: scene no longer static (woke: playback)
+    StatsHidden --> Awake: input (woke: any)
+    StatsHidden --> Black: pause or end, then 3 min
+    Awake --> Awake: care off (shift back to 0,0)
+```
+
+The orbit runs beside it, on its own 2 min clock, in every state while care is on. A step due during a scrub or a drag waits for
+its end and is taken once, with no catch-up; a step due while black is taken at once, unseen.
+
+### Who feeds the model
+
+```mermaid
+flowchart LR
+  SC["ScreenModel.Changed"] -->|"SceneOf(card, ready, item)"| M["OledCare"]
+  K["Root PreviewKeyDown, accelerator Invoked"] -->|"Input(Key)"| M
+  P["Root PointerPressed (handled or not)"] -->|"Input(Click)"| M
+  V["ScreenView: a real pointer move"] -->|"Input(Mouse)"| M
+  D["A file dragged over the window"] -->|"Input(Mouse)"| M
+  B["Bar drag"] -->|"SetScrubbing"| M
+  MN["Context menu open / close"] -->|"SetMenuOpen"| M
+  ST["Stats panel shown / hidden"] -->|"SetStatsOpen"| M
+  S["the settings file oledCare, the menu item"] -->|"SetEnabled"| M
+  M -->|"OledState: Dim, X, Y"| A["MainWindow.ApplyOled"]
+  A --> OV["OledView: the cover, the stats fade, the shift"]
+  A -->|"SetDark(Dim = Black)"| SC
+```
+
+`ApplyOled` always runs on the UI thread, queued even from it, so a wake applies after the cover's own press handler has taken the
+press. A black screen hides the cursor (`ScreenModel.SetDark`).
+
+### What `OledView` applies
+
+| State | On screen |
+|---|---|
+| `Dim.Black` | A full-window black `Border` (the cover, z-index 1000, on the root above everything) fades in over 2 s and holds at full opacity; it takes the pointer from then on, so the click that wakes lands on it and is swallowed. A key is not swallowed: it wakes, then acts |
+| `Dim.Stats` | Only the stats panel fades, over 1 s; its `[x]` takes no clicks while faded. It never closes the panel |
+| `Dim.None` | The cover is gone at once (no fade out), the stats panel is back at once |
+| `X, Y` | One `TranslateTransform` on `OverlayLayer`, in whole physical pixels at the window's scale (a half pixel blurs text) |
+
+The root's z-order is video, the dims (the card's, the first-run card's and the update card's, full-window and just above the picture,
+so they are never shifted), `OverlayLayer` (every other overlay, each with its own z-index, all moving with the one transform), then
+the cover. The bar's gradient and the track panel's sheet reach 4 DIP past the window edge, so the shift never opens a gap beside them.
+
+### The ring
+
+| Step | Shift (x, y) in DIP |
+|---|---|
+| 0 | 0, 0 (home) |
+| 1, 2 | 0, -1 then 0, -2 (the lead-in onto the ring) |
+| 3 to 6 | 0, -3 then 1, -3, 2, -3, 3, -3 (the top edge, left to right) |
+| 7 to 12 | 3, -2 down to 3, 3 (the right edge) |
+| 13 to 18 | 2, 3 along to -3, 3 (the bottom edge, right to left) |
+| 19 to 26 | -3, 2 up to -3, -3, then -2, -3 and -1, -3 (the left edge), and the ring repeats from 0, -3 |
+
+Each step moves exactly 1 DIP in one axis, 24 positions on the ring, one step every 2 min, so 48 min a lap.
+
+### In the log
+
+| Line | When |
+|---|---|
+| `oled: faded (paused\|finished\|error\|ready\|stats)` | The black cover starts (the reason is the scene), or the stats panel fades |
+| `oled: woke (mouse\|click\|key\|playback)` | Input lifted it, or the scene stopped being static (a Play, Watch again, a Retry, a dropped file) |
+| `oled: care on`, `oled: care off` | The setting changed; `care off` is also logged once at launch when the stored setting is off |
+| `settings: oledCare=<bool> saved` | The choice was written to the settings file (`AppPaths.Settings`: `settings.json`, `settings-dev.json` in a Debug build, in `LocalState` in a Store build) |
+| `oled: shift <x>,<y>` | **Only with `--log`**, per orbit step |
+
+### What is verified where
+
+Core tests drive the model with a fake clock (exact boundaries, one tick before and at); the App has no unit tests. The dev driver
+(`wake <mouse|click|key>`, `MARQUEE_DEV_OLED_IDLE` and `_STEP`, the `oled=` and `shift=` fields of the `state` line) covers the fade,
+the wake, the Finished card, the orbit and its edges on an SDR clip. The owner checks Dolby Vision under the cover, the fade by
+eye, the stats fade, a key and a click on a dark screen, and Windows' own display-off (the keep-awake hold is released while
+paused, ended or failed, so it still happens over a faded Marquee).
