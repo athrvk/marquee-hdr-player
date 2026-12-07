@@ -37,6 +37,17 @@ flowchart LR
    update that renames them would bring the 44 MB back with no error. The package check now fails on `onnxruntime*.dll`,
    `DirectML.dll`, `Microsoft.Windows.AI.*` or `NpuDetect\` in the `.msix`, as it does on a `.lib` or `.pdb` (N6). It fails on a
    0.9.0-style package and passes on the new one (42 checks).
+4. **`[InstallDelete]` in `installer/Marquee.iss`,** so an update over 0.9.0 doesn't keep the old files. The installer copies the
+   publish folder over the install folder and removed nothing before, so the 49 files (44 MB) would stay behind, unused. The section
+   names each of the 49 files by its exact path under `{app}` (`Type: files`, no wildcards, so nothing else in the folder can match)
+   and removes `{app}\NpuDetect` only if it is then empty (`Type: dirifempty`). Inno Setup processes `[InstallDelete]` at the start of
+   the install step, after the Preparing page has closed a running Marquee (`CloseApplications`; in update mode `InitializeSetup`
+   first waits for the Marquee that started Setup), and before `[Files]`. On a fresh install, or a second update, the files aren't
+   there and the entries do nothing. The uninstaller still lists them from the 0.9.0 install and skips them when missing.
+
+   Checked by a dry reading, not a run (the installer is never run on the owner's machine, and the Inno compiler isn't installed
+   here): the section has 50 well-formed entries with no wildcard, the 49 file names equal the comparison's gone list, each one is
+   in the 0.9.0 output, and none is in the new output. The `Release` workflow compiles the script, so a syntax error fails there.
 
 ## Options not taken
 
@@ -70,7 +81,5 @@ Release publish, the 0.9.0 csproj against the new one (`.superpowers/`, not comm
 
 ## Notes
 
-- **An update over 0.9.0 keeps the old files.** The installer copies the publish folder and has no `[InstallDelete]`, so the 44 MB
-  stays in the install folder (unused: nothing registers or loads it). The uninstall still removes it. Open item for the owner.
 - **A local MSIX built after a zip publish, without a clean `obj`,** writes a `resources.pri` without the logos' scale and target-size
   qualifiers. That is not from this change (the baseline did the same), and CI builds from a clean checkout.

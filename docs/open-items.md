@@ -402,10 +402,10 @@ artifact only; the owner submits it in Partner Center. Left over:
 The release after 0.9.0 ships without the Windows App SDK's AI and ML runtime (onnxruntime, DirectML, `Microsoft.Windows.AI.*`:
 49 files, 44 MB; `docs/design/winappsdk-ai-ml-removal.md`). Left over:
 
-- **An installer update over 0.9.0 leaves the 49 files in the install folder.** The script copies the publish folder and has no
-  `[InstallDelete]`, so the old files stay (unused: the new exe registers none of their classes). The uninstall still removes them.
-  For the owner: an `[InstallDelete]` list of those files (they are in the design doc) would clean them up, at the cost of one more
-  list to keep in step with the csproj's `WindowsAppSdkAiMlFile` items.
+- **The installer's `[InstallDelete]` list is checked only by a dry reading.** It removes the 49 files on an update over 0.9.0
+  (owner-approved, design note item 4). Not yet seen on a real update: after the first installer update from 0.9.0, check that
+  the install folder has no `onnxruntime.dll`, `DirectML.dll`, `Microsoft.Windows.AI.*` or `NpuDetect\`. The portable zip has no
+  such step: unzipping over a 0.9.0 folder keeps the old files.
 - **A Windows App SDK update** needs the component pins copied from the new metapackage's nuspec, and the AI/ML list checked
   against the new AI and ML packages (a file they add would ship again until it is listed). The trim hooks a private SDK target:
   `Test-Package.ps1` fails the MSIX job if the main AI/ML files come back, but the zip and the installer have no such check.
