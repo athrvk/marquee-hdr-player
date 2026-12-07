@@ -18,7 +18,8 @@
     - Marquee.exe, resources.pri (the pinned PRI name), the 7 FFmpeg DLLs, LICENSE.txt and THIRD-PARTY\FFmpeg\*.txt;
     - self-contained: no PackageDependency on the Windows App SDK runtime, and Microsoft.WindowsAppRuntime.dll and coreclr.dll in
       the package;
-    - no .lib and no .pdb anywhere in the .msix (a guard on the build's payload-trim target, which hooks a private target).
+    - no .lib and no .pdb anywhere in the .msix (a guard on the build's payload-trim target, which hooks a private target);
+    - no Windows App SDK AI/ML runtime (onnxruntime, DirectML, Microsoft.Windows.AI.*, NpuDetect\), a guard on the AI/ML trim.
 
 .PARAMETER PackageDir
     The build's output folder (MarqueeMsixOut).
@@ -203,6 +204,10 @@ try {
     # N6: the payload-trim target hooks a private tooling target. If a tooling update renames it, these come back silently.
     $stray = @($names | Where-Object { $_ -like '*.lib' -or $_ -like '*.pdb' })
     Check ($stray.Count -eq 0) 'import library or symbol file in the package' 'payload'
+
+    # The AI/ML trim (RemoveWindowsAppSdkAiMl) hooks a private Windows App SDK target too: the same guard for it.
+    $aiMl = @($names | Where-Object { $_ -like 'onnxruntime*.dll' -or $_ -like 'DirectML.dll' -or $_ -like 'Microsoft.Windows.AI.*' -or $_ -like 'NpuDetect/*' })
+    Check ($aiMl.Count -eq 0) 'Windows App SDK AI/ML runtime in the package' 'payload'
 }
 finally { $msix.Dispose(); $mem.Dispose() }
 

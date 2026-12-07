@@ -749,7 +749,7 @@ flowchart LR
 The `msix` job runs on `v*` tags and manual runs, independent of `package` and `release`, so an MSIX failure never blocks the GitHub
 draft. It needs `needs: test` only. The identity (name, publisher) comes from repo variables and is never in the repo: with none set,
 the job builds a placeholder package and names the artifact `…-placeholder-not-for-upload`. `Test-Package.ps1` pins what the Store
-needs (the identity, the associations, the logos, `resources.pri`, the FFmpeg DLLs and licences, no `.lib` or `.pdb`) and installs
+needs (the identity, the associations, the logos, `resources.pri`, the FFmpeg DLLs and licences, no `.lib`, `.pdb` or AI/ML runtime file) and installs
 nothing. `Invoke-Wack.ps1` refuses to run outside CI. The listing text, certification notes and screenshot plan are in
 `docs/store/`, and the privacy policy is `PRIVACY.md`.
 

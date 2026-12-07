@@ -397,6 +397,21 @@ artifact only; the owner submits it in Partner Center. Left over:
   `GetActivatedEventArgs()` is read twice when a launch redirects. Both are expected to be harmless, and unverified until owner
   check 4.
 
+## Windows App SDK AI/ML removal follow-ups
+
+The release after 0.9.0 ships without the Windows App SDK's AI and ML runtime (onnxruntime, DirectML, `Microsoft.Windows.AI.*`:
+49 files, 44 MB; `docs/design/winappsdk-ai-ml-removal.md`). Left over:
+
+- **The installer's `[InstallDelete]` list is checked only by a dry reading.** It removes the 49 files on an update over 0.9.0
+  (owner-approved, design note item 4). Not yet seen on a real update: after the first installer update from 0.9.0, check that
+  the install folder has no `onnxruntime.dll`, `DirectML.dll`, `Microsoft.Windows.AI.*` or `NpuDetect\`. The portable zip has no
+  such step: unzipping over a 0.9.0 folder keeps the old files.
+- **A Windows App SDK update** needs the component pins copied from the new metapackage's nuspec, and the AI/ML list checked
+  against the new AI and ML packages (a file they add would ship again until it is listed). The trim hooks a private SDK target:
+  `Test-Package.ps1` fails the MSIX job if the main AI/ML files come back, but the zip and the installer have no such check.
+- **A local MSIX built after a zip publish in the same `obj`** has a `resources.pri` without the logos' scale and target-size
+  qualifiers (seen with the 0.9.0 csproj too). CI builds clean; locally, delete `obj\x64\Release` before an MSIX build you'll keep.
+
 ## OLED care follow-ups
 
 OLED care fades a static screen to black after 3 min without input, fades the stats panel while playing, and orbits the overlays
