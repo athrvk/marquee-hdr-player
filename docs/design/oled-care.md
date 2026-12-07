@@ -1,6 +1,6 @@
 # OLED care: design
 
-Date: 2026-12-04. **Status: built** (owner checks pending, `acceptance/oled-care.md`). The owner approved the direction (idle fade to black, a stats fade, a pixel shift, one setting, on by
+Date: 2026-12-04. **Status: built and accepted** (the owner checks passed on 2026-12-07, `acceptance/oled-care.md`). The owner approved the direction (idle fade to black, a stats fade, a pixel shift, one setting, on by
 default). The rulings below are the orchestrator's reading of it, and the owner may override any of them. It refines
 [playback-design.md](playback-design.md) and follows [m4-ui-states.md](m4-ui-states.md), whose rule that overlays keep Dolby Vision on
 (M4 "Anti-goals", line 59; "DV safety", lines 269-273) governs here. **Build after M9 merges:** the setting lives in M9's `settings.json`.
