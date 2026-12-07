@@ -2,6 +2,8 @@
 
 Three blocks, each ready to paste. The display-settings block was checked sentence by sentence against the code (the spec's Build notes hold the table).
 
+Where they go in Partner Center (as of the first submission, 2026-12-07): blocks 1 and 3 together, as plain text, in "Notes for Certification" on the product's Additional Testing Information page (6,000 characters at most). Block 2 goes in Submission options, under Restricted capabilities, in the box that asks why the app needs `runFullTrust`; that box appears only after a package is uploaded and holds 500 characters at most.
+
 ## 1. Notes for certification
 
 Marquee needs no sign-in, so there are no reviewer credentials.
@@ -16,7 +18,9 @@ Marquee needs no sign-in, so there are no reviewer credentials.
 
 ## 2. runFullTrust justification
 
-Marquee is a Win32 desktop app (WinUI 3, Windows App SDK) packaged with MSIX. It needs full trust to run its media engine: FFmpeg libraries for demuxing and audio decoding, Windows Media Foundation for video and Dolby audio, and the Win32 display configuration API for HDR (below). It also opens playlist and video files passed to it by the shell. It installs no services or drivers, and it writes only inside its own package data folder (or, if Windows can't give it that folder, a private temporary folder).
+Marquee is a Win32 desktop app (WinUI 3, Windows App SDK) packaged with MSIX. It needs full trust for its media engine: FFmpeg libraries for demuxing and audio decoding, Media Foundation for video and Dolby audio, and the Win32 display configuration API to switch Windows HDR (see the certification notes). It opens playlist and video files passed by the shell. It installs no services or drivers and writes only inside its own package data folder.
+
+(448 characters, under the box's 500. Not in the box: if Windows can't give Marquee its package data folder, it writes to a private temporary folder instead.)
 
 ## 3. The display-settings justification (policy 10.2.8)
 
