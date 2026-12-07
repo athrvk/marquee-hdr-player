@@ -54,7 +54,8 @@ dotnet test tests/Marquee.Core.Tests -c Debug
     folder: **never run anything in it.**
   - **The pinned output check** is `Test-Package.ps1`. It reads the upload and its `.msix` in memory (no install) and pins the
     identity, the file associations, the logos, `resources.pri` (the package's PRI name; the zip's is `Marquee.pri`), the FFmpeg DLLs
-    and licences, and that no `.lib` or `.pdb` is in the package.
+    and licences, and that no `.lib`, `.pdb` or Windows App SDK AI/ML runtime file (`onnxruntime`, `DirectML`,
+    `Microsoft.Windows.AI.*`) is in the package.
   - **The identity** (name, publisher) is never in the repo: the committed manifest is a placeholder, and CI fills a copy from repo
     variables with `Set-Identity.ps1`. Use invented values for local checks.
 - **Launch contract:**

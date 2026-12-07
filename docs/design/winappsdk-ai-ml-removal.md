@@ -33,6 +33,10 @@ flowchart LR
    It deletes the AI/ML files from `MsixContent` and drops their `InProcessServer` and `ProxyStub` extensions from that folder's
    `AppxManifest.xml`. The exe manifest is generated from that file, so no class stays registered for a DLL that doesn't ship. The
    file list (`WindowsAppSdkAiMlFile`) is the AI and ML packages' `runtimes-framework\win-x64` files and winmds, as found in the MSIX.
+3. **A guard in `installer/msix/Test-Package.ps1`.** The target hooks a private SDK target and names private properties, so an SDK
+   update that renames them would bring the 44 MB back with no error. The package check now fails on `onnxruntime*.dll`,
+   `DirectML.dll`, `Microsoft.Windows.AI.*` or `NpuDetect\` in the `.msix`, as it does on a `.lib` or `.pdb` (N6). It fails on a
+   0.9.0-style package and passes on the new one (42 checks).
 
 ## Options not taken
 
@@ -62,7 +66,7 @@ Release publish, the 0.9.0 csproj against the new one (`.superpowers/`, not comm
   the 27 registrations for the 8 AI/ML DLLs (7 in-process servers and one proxy stub), and every DLL it still registers ships.
   `Marquee.dll`'s metadata (types, type and assembly references) is unchanged. `Marquee.deps.json` loses the AI/ML entries. In
   the MSIX, `AppxManifest.xml` is identical, and `AppxBlockMap.xml` and `[Content_Types].xml` (entry order only) follow the file list.
-- `Test-Package.ps1` passes (41 checks) on the new package.
+- `Test-Package.ps1` passes on the new package (42 checks with the guard).
 
 ## Notes
 
