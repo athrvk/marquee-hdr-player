@@ -17,7 +17,19 @@
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
+    <!--
+      The Windows App SDK 1.8.260921001 metapackage's components, minus Microsoft.WindowsAppSDK.AI and .ML, which Marquee never
+      uses (docs/design/winappsdk-ai-ml-removal.md). Base comes in through the others. The versions are the metapackage's exact
+      pins and move together: on an SDK update, copy them from the new Microsoft.WindowsAppSDK nuspec (the Runtime package's
+      build check fails the build on a mismatch). Runtime stays: self-contained, it supplies the runtime files themselves (from
+      its framework MSIX). That MSIX still holds the AI/ML files, so RemoveWindowsAppSdkAiMl below takes them out.
+    -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" Version="1.8.260803002" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.InteractiveExperiences" Version="1.8.260708001" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.DWrite" Version="1.8.25122902" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Widgets" Version="1.8.251231004" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="1.8.260921001" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="Assets\Marquee.ico" CopyToOutputDirectory="PreserveNewest" />
@@ -58,6 +70,67 @@
     <!-- At Images\ in the package, where the manifest names them. -->
     <Content Include="Packaging\Images\*.png" Link="Images\%(Filename)%(Extension)" />
   </ItemGroup>
+  <!--
+    The Windows App SDK's AI and machine-learning runtime (the Microsoft.WindowsAppSDK.AI and .ML components) never ships. The
+    self-contained build unpacks the Runtime package's framework MSIX into obj\...\MsixContent, copies its files next to the exe
+    (zip, installer and MSIX alike) and writes the exe's WinRT registrations from its AppxManifest.xml. This runs right after the
+    unpack: it deletes the AI/ML files there and drops their registrations from that AppxManifest.xml, so no class is registered
+    for a DLL that isn't shipped. The list is the AI and ML packages' runtimes-framework\win-x64 files, as found in the MSIX.
+    The unpack's output is that AppxManifest.xml, so once trimmed it is not unpacked again; on a clean build it is, and trimmed again.
+  -->
+  <ItemGroup>
+    <WindowsAppSdkAiMlFile Include="DirectML.dll;onnxruntime.dll;onnxruntime_providers_shared.dll" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Windows.AI.AICapabilities.dll;Microsoft.Windows.AI.ContentSafety.dll;Microsoft.Windows.AI.Imaging.dll" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Windows.AI.MachineLearning.dll;Microsoft.Windows.AI.Text.dll;Microsoft.Graphics.Imaging.dll" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Windows.Workloads.dll;Microsoft.Windows.Workloads.Resources.dll;Microsoft.Windows.Workloads.Resources_ec.dll" />
+    <WindowsAppSdkAiMlFile Include="SessionHandleIPCProxyStub.dll;NpuDetect\NPUDetect.dll" />
+    <WindowsAppSdkAiMlFile Include="workloads.json;workloads.365.json;workloads.j32.json;workloads.lnl.json;workloads.qnn.json;workloads.stx.json" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Windows.AI.winmd;Microsoft.Windows.AI.ContentSafety.winmd;Microsoft.Windows.AI.ContentModerationInternal.winmd" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Windows.AI.Foundation.winmd;Microsoft.Windows.AI.FoundationInternal.winmd;Microsoft.Windows.AI.GenerativeInternal.winmd" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Windows.AI.Imaging.winmd;Microsoft.Windows.AI.MachineLearning.winmd;Microsoft.Windows.AI.Text.winmd" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Windows.Internal.AI.ContentModeration.winmd;Microsoft.Windows.Internal.AI.Generative.winmd" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Graphics.Imaging.winmd;Microsoft.Graphics.ImagingInternal.winmd;Microsoft.Graphics.ImagingInternal.ImageObjectRemover.winmd" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Graphics.Internal.Imaging.winmd;Microsoft.Windows.Internal.Vision.winmd;Microsoft.Windows.Vision.winmd" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Windows.VisionInternal.winmd;Microsoft.Windows.PrivateCommon.winmd;Microsoft.Windows.SemanticSearch.winmd" />
+    <WindowsAppSdkAiMlFile Include="Microsoft.Windows.Workloads.winmd;Microsoft.Windows.Private.Workloads.SessionManager.winmd;Microsoft.Windows.Workloads.pri" />
+  </ItemGroup>
+  <UsingTask TaskName="RemoveAppxServerExtensions" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <AppxManifest ParameterType="System.String" Required="true" />
+      <DllNames ParameterType="System.String[]" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Linq" />
+      <Using Namespace="System.Xml" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        // Removes each Package/Extensions/Extension whose InProcessServer or ProxyStub Path names one of DllNames. Writes only on a change.
+        var doc = new XmlDocument { PreserveWhitespace = true };
+        doc.Load(AppxManifest);
+        var ns = new XmlNamespaceManager(doc.NameTable);
+        ns.AddNamespace("m", "http://schemas.microsoft.com/appx/manifest/foundation/windows10");
+        var names = new System.Collections.Generic.HashSet<string>(DllNames.Select(Path.GetFileName), System.StringComparer.OrdinalIgnoreCase);
+        var removed = 0;
+        foreach (var path in doc.SelectNodes("/m:Package/m:Extensions/m:Extension/*[self::m:InProcessServer or self::m:ProxyStub]/m:Path", ns).OfType<XmlNode>().ToList())
+        {
+          if (!names.Contains(path.InnerText.Trim())) continue;
+          var extension = path.ParentNode.ParentNode;
+          extension.ParentNode.RemoveChild(extension);
+          removed++;
+        }
+        if (removed > 0)
+        {
+          doc.Save(AppxManifest);
+          Log.LogMessage(MessageImportance.High, "Windows App SDK AI/ML: " + removed + " registrations removed");
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="RemoveWindowsAppSdkAiMl" AfterTargets="ExtractMicrosoftWindowsAppSDKMsixFiles" Condition="'$(MicrosoftWindowsAppSDKMsixContent)' != '' and Exists('$(WindowsAppSDKAppxManifest)')">
+    <Delete Files="@(WindowsAppSdkAiMlFile->'$(MicrosoftWindowsAppSDKMsixContent)\%(Identity)')" />
+    <RemoveDir Directories="$(MicrosoftWindowsAppSDKMsixContent)\NpuDetect" />
+    <RemoveAppxServerExtensions AppxManifest="$(WindowsAppSDKAppxManifest)" DllNames="@(WindowsAppSdkAiMlFile->WithMetadataValue('Extension', '.dll'))" />
+  </Target>
   <!-- The FFmpeg package's .lib import libraries (link-time only) come in with its native DLLs; they don't ship. -->
   <Target Name="ExcludeImportLibrariesFromPublish" AfterTargets="ComputeResolvedFilesToPublishList">
     <ItemGroup>
