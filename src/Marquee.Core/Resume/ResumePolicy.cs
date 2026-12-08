@@ -2,9 +2,9 @@ namespace Marquee.Core.Resume;
 
 public static class ResumePolicy
 {
-    private static readonly TimeSpan MinPosition = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan MinPosition = TimeSpan.FromSeconds(30);
 
-    /// <summary>The saved position when it is past 2 minutes and under 95 % of a known duration; otherwise null.</summary>
+    /// <summary>The saved position when it is more than 30 seconds in and under 95 % of a known duration; otherwise null.</summary>
     public static TimeSpan? StartFor(ResumeEntry? entry)
     {
         if (entry is null || entry.Duration <= TimeSpan.Zero) return null;

@@ -82,8 +82,8 @@ unchanged: video, dims, the layer (holding everything else with its z-indexes).
 
 | # | Ruling |
 |---|---|
-| R1 | **Static** means the Paused, Finished or Error card, or the ready screen (the first-run card sits on one of these). Anything else never fades the screen: playing, buffering, opening, retrying while playing |
-| R2 | **3 min** with no input in a static scene: the black layer fades in over about 2 s. A scene change (pause, Finished, error, ready) restarts the 3 min, so a pause never dims at once |
+| R1 | **Static** means the Paused, Finished or Error card, or the ready screen (the first-run card sits on one of these). Anything else never fades the screen: playing, opening, retrying while playing. (Changed by buffering-fade-resume.md, 2026-12-08: a stall, the "Buffering…" line up with no card, is now a static `Buffering` scene, so it fades; see R2.) |
+| R2 | **3 min** with no input in a static scene: the black layer fades in over about 2 s. A scene change (pause, Finished, error, ready) restarts the 3 min, so a pause never dims at once. (Changed by buffering-fade-resume.md, 2026-12-08: the `Buffering` scene takes **30 s** (`OledCare.BufferingIdle`) instead of 3 min, and wakes with `woke (playback)` when the line goes.) |
 | R3 | **Wake:** any real mouse move, click, key or touch lifts the layer at once, with no fade out. A **move or click only wakes**: the click that wakes is swallowed, so it cannot press Close or Retry blind. A **key wakes and then does its normal action** |
 | R4 | A scene that stops being static (Play from Windows' media keys, Watch again, a Retry, a dropped file) wakes it too (`playback`) |
 | R5 | **Stats panel:** while playing with the panel open, 3 min with no input fades only the panel (about 1 s); any input restores it at once. It never closes the panel. A static scene covers it with the black layer instead |
@@ -128,12 +128,12 @@ The orbit runs beside it, on its own 2 min clock, in every state while care is o
 **Core: `Marquee.Core/Screen/OledCare.cs`, pure, no UI types.** It follows `ScreenModel`'s shape (`ScreenModel.cs:48-90`: one lock, timers
 from the injected clock, a per-timer epoch, `Changed` raised outside the lock).
 
-- Inputs: `SetEnabled(bool)`, `SetScene(Scene)` with `Scene` = `Playing | Paused | Finished | Error | Ready | None`, `SetStatsOpen(bool)`,
+- Inputs: `SetEnabled(bool)`, `SetScene(Scene)` with `Scene` = `Playing | Paused | Finished | Error | Ready | Buffering | None`, `SetStatsOpen(bool)`,
   `SetMenuOpen(bool)`, `SetScrubbing(bool)`, and `Input(InputKind)` for `Mouse | Click | Key`.
 - `Input` returns `Wake { WasBlack, Swallow }`. `Swallow` is true for a `Click` or `Mouse` that woke from black, never for a `Key`.
 - Output, `OledState(Dim, X, Y)`, with `Dim` = `None | Black | Stats` and the shift in DIP. `Changed` fires when it changes.
 - A log callback (`Action<string>`, as `DisplayAwake` takes) gets the lines below, transitions only.
-- Constants: `IdleToDim` 3 min, `StatsIdle` 3 min, `OrbitStep` 2 min, `RingHalf` 3.
+- Constants: `IdleToDim` 3 min, `BufferingIdle` 30 s (added by buffering-fade-resume.md), `StatsIdle` 3 min, `OrbitStep` 2 min, `RingHalf` 3.
 
 **App: `OledView`, a thin applier.** It owns the black `Border` (top z-order on the root, hit-testable only while black, so a click lands
 on it and is swallowed) and the `TranslateTransform` on `OverlayLayer`, and applies the model's state: the 2 s opacity animation, the
@@ -142,14 +142,14 @@ instant wake, the stats panel's opacity, the shift (rounded to whole physical pi
 **Input hooks.** The same real-move filter as `ScreenView.cs:242-253` on the root; a root `PreviewKeyDown` for any key (it runs before the
 accelerators, so the wake comes before the action); `PointerPressed` for clicks and touch. `SetScrubbing` follows `BottomBar`'s drag.
 
-**Log lines.** `oled: faded (<paused|finished|error|ready|stats>)`, `oled: woke (<mouse|click|key|playback>)`, `oled: care on`,
+**Log lines.** `oled: faded (<paused|finished|error|ready|buffering|stats>)`, `oled: woke (<mouse|click|key|playback>)`, `oled: care on`,
 `oled: care off`. The orbit is not logged per step; steps appear only in the detailed `--log` lines. The launch logs `oled: care off` once
 if the stored setting is off (an addition for bug reports, not in the rulings).
 
 ## Dev driver additions (Debug only)
 
 - The `state` line gains `oled=<dim|awake> shift=<x,y>` (`dim` for either fade; `x,y` as `0,0`), after `awake=` at `MainWindow.DevScript.cs:403`.
-- `MARQUEE_DEV_OLED_IDLE=<n>s` (default 3 min) and `MARQUEE_DEV_OLED_STEP=<n>s` (default 2 min), read once in Debug builds like
+- `MARQUEE_DEV_OLED_IDLE=<n>s` (default 3 min; it sets the 30 s stall idle too) and `MARQUEE_DEV_OLED_STEP=<n>s` (default 2 min), read once in Debug builds like
   `MARQUEE_DEV_STATS`, so a script does not wait 3 minutes. Release ignores both.
 - A script step `wake <mouse|click|key>` calls the model's `Input`, the same call the hooks make (the driver sends no real input).
 - `dev-run.ps1` keeps SDR clips for unattended runs. Nothing here touches Windows HDR.

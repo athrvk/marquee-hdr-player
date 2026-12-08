@@ -24,7 +24,7 @@ monitor switches to Dolby Vision and Atmos keeps its objects. It never freezes w
   track list, and at the end of an episode the Finished card offers **Play next**.
 - **Knows what it's playing.** The pause and finished cards show the title, episode and synopsis, looked up from the stream's file
   name on Cinemeta (Stremio's metadata service). If the lookup fails you get the cleaned file name, and playback never waits for it.
-- **Resumes where you left off,** per file. Past 2 minutes and before the end, it picks up silently and says so for a moment;
+- **Resumes where you left off,** per file. Past 30 seconds and before the end, it picks up silently and says so for a moment;
   Home starts over.
 - **One window.** Pick another episode in Stremio, or open another file, and it replaces the one playing, in the same window.
 - **A minimal screen.** It opens full screen, with nothing but the picture while playing. Move the mouse for a thin bar. Pause for a small card. Finished and

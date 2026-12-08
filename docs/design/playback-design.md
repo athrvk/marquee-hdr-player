@@ -181,7 +181,7 @@ Vision mode and shows a tone-mapped picture. So:
 - **If Windows refuses:** playback continues, and the log records why.
 
 **Resume:** remember the position per stream identity (file name + size) in local app data. On the next open, resume if the saved
-position is more than 2 min in and less than 95% through. No prompt. A brief "Resumed from 0:42:10" line shows for 3 s with an Undo key
+position is more than 30 s in and less than 95% through (was 2 min; changed by buffering-fade-resume.md, 2026-12-08). No prompt. A brief "Resumed from 0:42:10" line shows for 3 s with an Undo key
 (Home).
 
 **Window:** opens full screen on the current monitor. Esc leaves full screen, and closing the window exits Marquee. A new launch
