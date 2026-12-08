@@ -176,6 +176,26 @@ public sealed class ReleaseNotesScriptTests : IDisposable
         Assert.Contains($"notes: {expected.Length} characters", stdout);
     }
 
+    /// <summary>
+    /// The real-tag path decodes git's output as UTF-8 whatever the console code page is. The message goes in by file
+    /// (UTF-8, no BOM), so only the script's decode can change the text.
+    /// </summary>
+    [Fact]
+    public void NonAsciiTagMessage_KeptAsUtf8WithoutBom()
+    {
+        const string expected = "Café — fix \U0001F3AC\nSecond line";
+        var repo = NewRepo();
+        var messageFile = Path.Combine(_dir, "tag-message.txt");
+        File.WriteAllText(messageFile, expected + "\n", new UTF8Encoding(false));
+        Git(repo, "tag", "-a", "v1.2.3", "-F", messageFile);
+
+        var (exit, stdout, _) = FromTag(repo, "v1.2.3");
+
+        Assert.Equal(0, exit);
+        Assert.Equal(new UTF8Encoding(false).GetBytes(expected), File.ReadAllBytes(OutFile));
+        Assert.Contains($"notes: {expected.Length} characters", stdout);
+    }
+
     [Fact]
     public void WhitespaceOnly_FailsAsEmpty()
     {

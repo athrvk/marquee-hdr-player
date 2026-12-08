@@ -165,14 +165,44 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  # Checks the tag's notes at the start of a tag push, so a bad message fails in a minute instead of after the ~40 min of
+  # test, package and msix. It needs nothing and has no concurrency group; `release` needs it. Same condition as the
+  # publishing jobs, so a manual run skips it (the preflight checks the notes of a run started on a tag ref). `release`
+  # still reads the notes itself: that step writes the file it publishes.
+  notes:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      # As in `release`: the forced fetch of the tag's own ref brings the annotated tag object.
+      - name: Fetch the tag object
+        shell: pwsh
+        run: |
+          $global:LASTEXITCODE = 0
+          git fetch --no-tags origin "+refs/tags/$($env:GITHUB_REF_NAME):refs/tags/$($env:GITHUB_REF_NAME)"
+          if ($LASTEXITCODE -ne 0) { throw "git fetch of the tag failed (exit $LASTEXITCODE)" }
+
+      - name: Check the notes
+        shell: pwsh
+        run: |
+          $global:LASTEXITCODE = 0
+          $out = @(& ./installer/release/Get-ReleaseNotes.ps1 -Tag $env:GITHUB_REF_NAME -Out (Join-Path $env:RUNNER_TEMP 'early-notes.md'))
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "The tag's notes failed the check (exit $code). Nothing will be published: fix the message and tag again." }
+
   # Publishes the GitHub Release (auto-release.md, "release"). The publishing jobs (`release`, `store`, `winget`) run only on
   # a tag push: the condition reads the event, not only the ref, so a manual run started on a tag ref builds and checks but
   # never publishes, and a pull request never does. With no status function in the `if`, the implicit success() also means
-  # nothing publishes unless `test`, `package` and `msix` all passed. Each of the three has its own concurrency group
+  # nothing publishes unless `test`, `package`, `msix` and `notes` all passed. Each of the three has its own concurrency group
   # (marquee-publish-<surface>) that never cancels a running job, so each surface publishes one run at a time. GitHub keeps
   # one pending job per group: a third run queued for the same surface replaces the pending one, which then needs a re-run.
   release:
-    needs: [package, msix]
+    needs: [package, msix, notes]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-2025
     timeout-minutes: 20
@@ -228,8 +258,8 @@ jobs:
           name: marquee-dist
           path: dist
 
-      # Created as a draft, every asset uploaded, then published as Latest: an update check never sees a Latest release
-      # without its installer and SHA256SUMS. The notes go in by file, so no shell quoting touches the text.
+      # Created as a draft, every asset uploaded, then published (as Latest when it is the highest version): an update check
+      # never sees a Latest release without its installer and SHA256SUMS. The notes go in by file, so no shell quoting touches the text.
       # A re-run finishes a draft an earlier attempt left behind, and leaves an already published release alone.
       - name: Publish the GitHub Release
         shell: pwsh
@@ -271,10 +301,45 @@ jobs:
             throw "gh release view failed (exit $code)"
           }
 
+          # Latest goes to the highest version only: GitHub copies' update check reads /releases/latest, so an older tag whose
+          # run finishes last must not take Latest from a newer one. `gh release view` with no tag reads the current Latest
+          # (stdout only); "release not found" means there is none yet. A Latest tag that is not vX.Y.Z (none is expected)
+          # does not hold Latest against this version.
+          $latestErr = Join-Path $env:RUNNER_TEMP 'gh-release-latest.err'
           $global:LASTEXITCODE = 0
-          gh release edit $tag --draft=false --latest
+          $latestOut = @(gh release view --json tagName --jq .tagName 2> $latestErr)
+          $code = $LASTEXITCODE
+          $latestErrText = if (Test-Path -LiteralPath $latestErr) { Get-Content -Raw -LiteralPath $latestErr } else { '' }
+          $markLatest = $true
+          if ($code -eq 0) {
+            $latestTag = if ($latestOut.Count -gt 0) { "$($latestOut[-1])".Trim() } else { '' }
+            if ($latestTag -match '^v(\d+)\.(\d+)\.(\d+)$') {
+              $latestVersion = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
+              $markLatest = [version]$env:VERSION -ge $latestVersion
+              Write-Host "release: the current Latest is $latestTag"
+            } else {
+              Write-Host "release: the current Latest tag '$latestTag' is not vX.Y.Z; it does not hold Latest"
+            }
+          } elseif ($latestErrText -match 'release not found') {
+            Write-Host 'release: no Latest release yet'
+          } else {
+            $latestOut | ForEach-Object { Write-Host $_ }
+            Write-Host $latestErrText
+            throw "gh release view (Latest) failed (exit $code)"
+          }
+
+          $global:LASTEXITCODE = 0
+          if ($markLatest) {
+            gh release edit $tag --draft=false --latest
+          } else {
+            gh release edit $tag --draft=false --latest=false
+          }
           if ($LASTEXITCODE -ne 0) { throw "gh release edit --draft=false failed (exit $LASTEXITCODE)" }
-          Write-Host "release: $tag published as Latest with $($assets.Count) assets"
+          if ($markLatest) {
+            Write-Host "release: $tag published as Latest with $($assets.Count) assets"
+          } else {
+            Write-Host "release: $tag published with $($assets.Count) assets, not as Latest (a higher version is Latest)"
+          }
 
   # The Store upload (M11). Tags and manual runs only, never pull requests. `release` needs this job, so an MSIX failure
   # blocks every surface (auto-release.md, decision 2), and its `identity` output (`real` or `placeholder`) lets `release`
@@ -475,11 +540,12 @@ jobs:
           name: Marquee-${{ env.VERSION }}-store-x64
           path: ${{ runner.temp }}/store-upload
 
-      # The CLI binary is pinned too: the commands below were checked against msstore v0.4.4 (`publish` takes the upload as
-      # its path argument because -i names a directory there; `submission update` reads the JSON with --payload).
+      # The action is pinned to the commit of its v1.4 tag, and the CLI binary is pinned too: the commands below were checked
+      # against msstore v0.4.4 (`publish` takes the upload as its path argument because -i names a directory there;
+      # `submission update` reads the JSON with --payload).
       - name: Install the Store CLI
         if: steps.setup.outputs.enabled == 'true'
-        uses: microsoft/microsoft-store-apppublisher@v1.4
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
         with:
           version: v0.4.4
 
@@ -494,6 +560,15 @@ jobs:
           STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
         run: |
           foreach ($v in $env:STORE_TENANT_ID, $env:STORE_CLIENT_ID, $env:STORE_SELLER_ID) { Write-Host "::add-mask::$v" }
+          # msstore's telemetry is on by default; turned off before any other command (v0.4.4: settings --enableTelemetry).
+          $global:LASTEXITCODE = 0
+          $log = @(& msstore settings --enableTelemetry false 2>&1 | ForEach-Object { "$_" })
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $log | ForEach-Object { Write-Host $_ }
+            throw "msstore settings --enableTelemetry false failed (exit $code)"
+          }
+          Write-Host 'store: CLI telemetry off'
           $global:LASTEXITCODE = 0
           $log = @(& msstore reconfigure --tenantId $env:STORE_TENANT_ID --sellerId $env:STORE_SELLER_ID `
             --clientId $env:STORE_CLIENT_ID --clientSecret $env:STORE_CLIENT_SECRET 2>&1 | ForEach-Object { "$_" })
@@ -555,8 +630,9 @@ jobs:
           "next=$next" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
 
       # publish --noCommit makes a draft with the new package (it recreates any uncommitted draft, so it runs before the edit).
-      # `submission update` prints the whole submission on stdout, so its stdout is dropped; the CLI's messages still reach
-      # the log on stderr.
+      # `publish`, `submission update` and `submission publish` may print the submission, whose package upload URL carries a
+      # writable SAS token in its query string. Their stdout and stderr go to files under RUNNER_TEMP, never to the log; on a
+      # failure both are printed with the colour codes stripped and every http(s) URL's query string replaced by "?…".
       - name: Submit to the Store
         if: steps.setup.outputs.enabled == 'true' && steps.state.outputs.next == 'submit'
         shell: pwsh
@@ -571,9 +647,24 @@ jobs:
           $upload = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'store-upload') -Filter *.msixupload -File)
           if ($upload.Count -ne 1) { throw "Expected exactly one .msixupload in the Store artifact, found $($upload.Count)" }
 
-          $global:LASTEXITCODE = 0
-          & msstore publish $upload[0].FullName -id $env:STORE_PRODUCT_ID --noCommit > $null
-          if ($LASTEXITCODE -ne 0) { throw "msstore publish --noCommit failed (exit $LASTEXITCODE)" }
+          function Invoke-Store([string]$name, [string[]]$cliArgs) {
+            $base = Join-Path $dir ('msstore-' + $name)
+            $global:LASTEXITCODE = 0
+            & msstore @cliArgs > "$base.out" 2> "$base.err"
+            $code = $LASTEXITCODE
+            if ($code -ne 0) {
+              foreach ($f in "$base.out", "$base.err") {
+                if (-not (Test-Path -LiteralPath $f)) { continue }
+                foreach ($line in [IO.File]::ReadAllLines($f, $utf8)) {
+                  $line = $line -replace '\x1b\[[0-9;?]*[ -/]*[@-~]', ''
+                  Write-Host ($line -replace '(https?://[^\s?]+)\?\S*', ('$1?' + [char]0x2026))
+                }
+              }
+              throw "msstore $name failed (exit $code)"
+            }
+          }
+
+          Invoke-Store 'publish-nocommit' @('publish', $upload[0].FullName, '-id', $env:STORE_PRODUCT_ID, '--noCommit')
 
           $global:LASTEXITCODE = 0
           $json = @(& msstore submission get $env:STORE_PRODUCT_ID)
@@ -586,24 +677,33 @@ jobs:
           $out | ForEach-Object { Write-Host $_ }
           if ($code -ne 0) { throw "Set-StoreSubmission.ps1 -Mode Edit failed (exit $code)" }
 
-          $global:LASTEXITCODE = 0
-          & msstore submission update $env:STORE_PRODUCT_ID --payload $edited > $null
-          if ($LASTEXITCODE -ne 0) { throw "msstore submission update failed (exit $LASTEXITCODE)" }
-
-          $global:LASTEXITCODE = 0
-          & msstore submission publish $env:STORE_PRODUCT_ID > $null
-          if ($LASTEXITCODE -ne 0) { throw "msstore submission publish failed (exit $LASTEXITCODE)" }
+          Invoke-Store 'submission-update' @('submission', 'update', $env:STORE_PRODUCT_ID, '--payload', $edited)
+          Invoke-Store 'submission-publish' @('submission', 'publish', $env:STORE_PRODUCT_ID)
           Write-Host "store: $env:VERSION committed"
 
       # Waits until Partner Center has accepted the commit (the status leaves CommitStarted), not until certification ends.
+      # Its output is kept out of the log as in the step above, and printed redacted only on a failure.
       - name: Wait for Partner Center to accept the commit
         if: steps.setup.outputs.enabled == 'true' && steps.state.outputs.next == 'submit'
         timeout-minutes: 30
         shell: pwsh
         run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $base = Join-Path $env:RUNNER_TEMP 'store\msstore-submission-poll'
           $global:LASTEXITCODE = 0
-          & msstore submission poll $env:STORE_PRODUCT_ID > $null
-          if ($LASTEXITCODE -ne 0) { throw "msstore submission poll failed (exit $LASTEXITCODE)" }
+          & msstore submission poll $env:STORE_PRODUCT_ID > "$base.out" 2> "$base.err"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            foreach ($f in "$base.out", "$base.err") {
+              if (-not (Test-Path -LiteralPath $f)) { continue }
+              foreach ($line in [IO.File]::ReadAllLines($f, $utf8)) {
+                $line = $line -replace '\x1b\[[0-9;?]*[ -/]*[@-~]', ''
+                Write-Host ($line -replace '(https?://[^\s?]+)\?\S*', ('$1?' + [char]0x2026))
+              }
+            }
+            throw "msstore submission poll failed (exit $code)"
+          }
           Write-Host "store: $env:VERSION accepted; certification usually takes 1 to 3 days"
 
   # Opens the "New version" PR to microsoft/winget-pkgs (auto-release.md, "winget"). Same publishing condition as
@@ -677,18 +777,28 @@ jobs:
           }
           'next=submit' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
 
-      # wingetcreate comes from its official release link. The URL names the architecture: the Inno setup stub is a 32-bit
-      # program, and without it wingetcreate would read x86 and fail to match the manifest's one x64 installer node.
-      # The token is a secret, masked in the log.
+      # wingetcreate is pinned: the v1.28.1.0 release asset of microsoft/winget-create, checked against the SHA-256 that
+      # GitHub lists for that asset before it runs (a mismatch fails the job, and the token never reaches it). That version
+      # has --no-open and the "<url>|<arch>" override (doc/update.md at the tag). The URL names the architecture: the Inno
+      # setup stub is a 32-bit program, and without it wingetcreate would read x86 and fail to match the manifest's one x64
+      # installer node. The token is a secret, masked in the log.
       - name: Open the winget PR
         if: steps.setup.outputs.enabled == 'true' && steps.existing.outputs.next == 'submit'
         shell: pwsh
         env:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          WINGETCREATE_URL: https://github.com/microsoft/winget-create/releases/download/v1.28.1.0/wingetcreate.exe
+          WINGETCREATE_SHA256: 63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f27310413
         run: |
           $id = $env:WINGET_PACKAGE_ID.Trim()
           $exe = Join-Path $env:RUNNER_TEMP 'wingetcreate.exe'
-          Invoke-WebRequest -Uri 'https://aka.ms/wingetcreate/latest' -OutFile $exe
+          Invoke-WebRequest -Uri $env:WINGETCREATE_URL -OutFile $exe
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne $env:WINGETCREATE_SHA256) {
+            Remove-Item -LiteralPath $exe -Force
+            throw "wingetcreate.exe SHA-256 is $hash, expected $env:WINGETCREATE_SHA256. Nothing was run."
+          }
+          Write-Host "winget: wingetcreate v1.28.1.0 (SHA-256 checked)"
           $releases = "https://github.com/$env:GITHUB_REPOSITORY/releases"
           $url = "$releases/download/$env:GITHUB_REF_NAME/Marquee-$env:VERSION-setup.exe"
           $global:LASTEXITCODE = 0
@@ -785,7 +895,7 @@ jobs:
       - name: Install the Store CLI
         id: store_cli
         if: ${{ !cancelled() && steps.store.outputs.enabled == 'true' }}
-        uses: microsoft/microsoft-store-apppublisher@v1.4
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
         with:
           version: v0.4.4
 
@@ -800,6 +910,15 @@ jobs:
           STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
         run: |
           foreach ($v in $env:STORE_TENANT_ID, $env:STORE_CLIENT_ID, $env:STORE_SELLER_ID) { Write-Host "::add-mask::$v" }
+          # msstore's telemetry is on by default; turned off before any other command (v0.4.4: settings --enableTelemetry).
+          $global:LASTEXITCODE = 0
+          $log = @(& msstore settings --enableTelemetry false 2>&1 | ForEach-Object { "$_" })
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $log | ForEach-Object { Write-Host $_ }
+            throw "msstore settings --enableTelemetry false failed (exit $code)"
+          }
+          Write-Host 'store: CLI telemetry off'
           $global:LASTEXITCODE = 0
           $log = @(& msstore reconfigure --tenantId $env:STORE_TENANT_ID --sellerId $env:STORE_SELLER_ID `
             --clientId $env:STORE_CLIENT_ID --clientSecret $env:STORE_CLIENT_SECRET 2>&1 | ForEach-Object { "$_" })

@@ -217,6 +217,11 @@ switch ($Mode) {
         foreach ($word in $words) {
             if ($InFlightStatuses -contains $word) { $inFlight = $true; break }
         }
+        # Rule 5: a status in none of the lists reads as "submit", on purpose (fail-open). That is safe: `msstore publish`
+        # only ever deletes a pending uncommitted submission before it makes its own; Partner Center refuses to replace a
+        # committed one (in flight or not), so the store job then fails red and nothing is lost; and the preflight prints
+        # the real status strings, so a missing word is seen and added to a list. Do not make this fail-closed without
+        # those facts changing: an unknown word would then block every release until the script is edited.
         if (-not $inFlight) {
             Write-Output 'state: submit'
             exit 0
