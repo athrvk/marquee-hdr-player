@@ -560,15 +560,6 @@ jobs:
           STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
         run: |
           foreach ($v in $env:STORE_TENANT_ID, $env:STORE_CLIENT_ID, $env:STORE_SELLER_ID) { Write-Host "::add-mask::$v" }
-          # msstore's telemetry is on by default; turned off before any other command (v0.4.4: settings --enableTelemetry).
-          $global:LASTEXITCODE = 0
-          $log = @(& msstore settings --enableTelemetry false 2>&1 | ForEach-Object { "$_" })
-          $code = $LASTEXITCODE
-          if ($code -ne 0) {
-            $log | ForEach-Object { Write-Host $_ }
-            throw "msstore settings --enableTelemetry false failed (exit $code)"
-          }
-          Write-Host 'store: CLI telemetry off'
           $global:LASTEXITCODE = 0
           $log = @(& msstore reconfigure --tenantId $env:STORE_TENANT_ID --sellerId $env:STORE_SELLER_ID `
             --clientId $env:STORE_CLIENT_ID --clientSecret $env:STORE_CLIENT_SECRET 2>&1 | ForEach-Object { "$_" })
@@ -578,6 +569,16 @@ jobs:
             throw "msstore reconfigure failed (exit $code)"
           }
           Write-Host 'store: signed in'
+          # msstore's telemetry is on by default; turned off right after sign-in (v0.4.4: settings --enableTelemetry). It
+          # can't come first: every command but reconfigure runs the CLI's first-run init, which needs the credentials.
+          $global:LASTEXITCODE = 0
+          $log = @(& msstore settings --enableTelemetry false 2>&1 | ForEach-Object { "$_" })
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $log | ForEach-Object { Write-Host $_ }
+            throw "msstore settings --enableTelemetry false failed (exit $code)"
+          }
+          Write-Host 'store: CLI telemetry off'
 
       # `submission get` prints only the JSON on stdout (the CLI's messages go to stderr); it is read as UTF-8 so the listing
       # text round-trips intact, and kept in a file, never in the log. `submission status` prints "Submission Status = <X>"
@@ -910,15 +911,6 @@ jobs:
           STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
         run: |
           foreach ($v in $env:STORE_TENANT_ID, $env:STORE_CLIENT_ID, $env:STORE_SELLER_ID) { Write-Host "::add-mask::$v" }
-          # msstore's telemetry is on by default; turned off before any other command (v0.4.4: settings --enableTelemetry).
-          $global:LASTEXITCODE = 0
-          $log = @(& msstore settings --enableTelemetry false 2>&1 | ForEach-Object { "$_" })
-          $code = $LASTEXITCODE
-          if ($code -ne 0) {
-            $log | ForEach-Object { Write-Host $_ }
-            throw "msstore settings --enableTelemetry false failed (exit $code)"
-          }
-          Write-Host 'store: CLI telemetry off'
           $global:LASTEXITCODE = 0
           $log = @(& msstore reconfigure --tenantId $env:STORE_TENANT_ID --sellerId $env:STORE_SELLER_ID `
             --clientId $env:STORE_CLIENT_ID --clientSecret $env:STORE_CLIENT_SECRET 2>&1 | ForEach-Object { "$_" })
@@ -928,6 +920,16 @@ jobs:
             throw "msstore reconfigure failed (exit $code)"
           }
           Write-Host 'store: signed in'
+          # msstore's telemetry is on by default; turned off right after sign-in (v0.4.4: settings --enableTelemetry). It
+          # can't come first: every command but reconfigure runs the CLI's first-run init, which needs the credentials.
+          $global:LASTEXITCODE = 0
+          $log = @(& msstore settings --enableTelemetry false 2>&1 | ForEach-Object { "$_" })
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $log | ForEach-Object { Write-Host $_ }
+            throw "msstore settings --enableTelemetry false failed (exit $code)"
+          }
+          Write-Host 'store: CLI telemetry off'
 
       # The submission's key paths (never values) and the fields the store job writes; the status line exactly as the
       # store job reads it (so the in-flight words can be confirmed), and the state it gives for a version never released.

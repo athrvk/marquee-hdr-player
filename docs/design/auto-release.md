@@ -210,7 +210,7 @@ Recorded after the whole-branch review. Each refines the design above without ch
   Latest from a newer one, which GitHub copies' update check (`/releases/latest`) would otherwise stop offering.
 - **Pinned tools.** The `microsoft/microsoft-store-apppublisher` action is pinned to the commit of its `v1.4` tag, and
   `wingetcreate` to one release asset (v1.28.1.0) whose SHA-256 is checked before it runs, so the token only ever reaches that
-  binary. `msstore` telemetry is turned off before sign-in.
+  binary. `msstore` telemetry is turned off right after sign-in (every command but `reconfigure` needs the sign-in first).
 - **The Store CLI's output stays out of the log.** `msstore publish`, `submission update`, `submission publish` and
   `submission poll` write to files under the runner's temp folder; on a failure they are printed with every URL's query string
   replaced by `?…`, since the submission carries a writable upload URL.

@@ -443,8 +443,8 @@ From [auto-release.md](design/auto-release.md) (2026-12-08).
   of its run, a `release` re-run within 3.
 - **Pinned tools.** `wingetcreate` is pinned to the v1.28.1.0 release asset and its SHA-256, and the
   `microsoft/microsoft-store-apppublisher` action to the commit of its `v1.4` tag (CLI v0.4.4). Moving either is a deliberate
-  edit of `release.yml`. `msstore`'s telemetry is turned off before sign-in, but the `settings` call that turns it off is itself
-  counted (the CLI defaults it on at startup and has no environment opt-out in v0.4.4). wingetcreate's own telemetry is left as is.
+  edit of `release.yml`. `msstore`'s telemetry is turned off right after sign-in, so `reconfigure` and the `settings` call that turns it off
+  are counted (the CLI defaults it on at startup and has no environment opt-out in v0.4.4). wingetcreate's own telemetry is left as is.
 - **Store IDs in the log.** The tenant, client and seller IDs show once in the Sign in step's env header before they are masked,
   like the MSIX identity (S6).
 - **"Blocked right after commit".** Before Partner Center has processed a committed package, a `store` re-run can read the
