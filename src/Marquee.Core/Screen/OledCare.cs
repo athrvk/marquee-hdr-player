@@ -1,7 +1,7 @@
 namespace Marquee.Core.Screen;
 
 /// <summary>What the playback screen is, as far as OLED care cares (see <see cref="OledCare.SceneOf"/>).</summary>
-public enum Scene { None, Playing, Paused, Finished, Error, Ready }
+public enum Scene { None, Playing, Paused, Finished, Error, Ready, Buffering }
 
 /// <summary>What kind of input woke the screen: a pointer move, a click or a key.</summary>
 public enum InputKind { Mouse, Click, Key }
@@ -19,7 +19,8 @@ public sealed record OledState(OledDim Dim, int X, int Y);
 
 /// <summary>
 /// OLED care's state machine (design: <c>docs/design/oled-care.md</c>): a static scene (paused, finished, error, the ready screen)
-/// that sits idle for <see cref="IdleToDim"/> goes black, and the stats panel over playback fades after <see cref="StatsIdle"/>.
+/// that sits idle for <see cref="IdleToDim"/> goes black, a stall (the "Buffering…" line up, the <see cref="Scene.Buffering"/> scene)
+/// does so after <see cref="BufferingIdle"/> (<c>docs/design/buffering-fade-resume.md</c>), and the stats panel over playback fades after <see cref="StatsIdle"/>.
 /// Any input wakes it. While on, the overlay also steps one DIP every <see cref="OrbitStep"/> along <see cref="OledGeometry"/>'s orbit
 /// (a step due during a scrub waits for it to end). Pure logic with no UI types.
 /// <para>
@@ -31,13 +32,15 @@ public sealed record OledState(OledDim Dim, int X, int Y);
 public sealed class OledCare : IDisposable
 {
     public static readonly TimeSpan IdleToDim = TimeSpan.FromMinutes(3);
+    /// <summary>How long a stall (the "Buffering…" line up) sits idle before the screen goes black.</summary>
+    public static readonly TimeSpan BufferingIdle = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan StatsIdle = TimeSpan.FromMinutes(3);
     public static readonly TimeSpan OrbitStep = TimeSpan.FromMinutes(2);
     public const int RingHalf = 3;
 
     private readonly TimeProvider _clock;
     private readonly Action<string>? _log;
-    private readonly TimeSpan _idleToDim, _statsIdle, _orbitStep;
+    private readonly TimeSpan _idleToDim, _bufferingIdle, _statsIdle, _orbitStep;
     private readonly object _gate = new();
     private bool _enabled, _statsOpen, _menuOpen, _scrubbing, _stepHeld, _disposed;
     private Scene _scene = Scene.None;
@@ -48,7 +51,7 @@ public sealed class OledCare : IDisposable
     private DateTimeOffset _dueAt;
     private long _step;
 
-    /// <param name="idle">Overrides both idle times (a Debug aid); null uses <see cref="IdleToDim"/> and <see cref="StatsIdle"/>.</param>
+    /// <param name="idle">Overrides all three idle times (a Debug aid); null uses <see cref="IdleToDim"/>, <see cref="BufferingIdle"/> and <see cref="StatsIdle"/>.</param>
     /// <param name="step">Overrides <see cref="OrbitStep"/> (a Debug aid).</param>
     public OledCare(TimeProvider clock, Action<string>? log = null, bool enabled = true, TimeSpan? idle = null, TimeSpan? step = null)
     {
@@ -56,6 +59,7 @@ public sealed class OledCare : IDisposable
         _log = log;
         _enabled = enabled;
         _idleToDim = idle ?? IdleToDim;
+        _bufferingIdle = idle ?? BufferingIdle;
         _statsIdle = idle ?? StatsIdle;
         _orbitStep = step ?? OrbitStep;
         lock (_gate) StartOrbit();
@@ -149,13 +153,15 @@ public sealed class OledCare : IDisposable
 
     /// <summary>
     /// The scene the screen shows: an error card (not a Retry's "Reconnecting…", which counts as playing) is <see cref="Scene.Error"/>,
-    /// then Finished, Paused, the ready screen, playing (an item is open or opening) and none.
+    /// then Finished, Paused, the ready screen, <see cref="Scene.Buffering"/> (the "Buffering…" line is up, no card, an item open), playing
+    /// (an item is open or opening) and none.
     /// </summary>
     public static Scene SceneOf(ScreenState state, bool ready, bool hasItem) =>
         state.Card == Card.Error ? state.Retrying ? Scene.Playing : Scene.Error
         : state.Card == Card.Finished ? Scene.Finished
         : state.Card == Card.Paused ? Scene.Paused
         : ready ? Scene.Ready
+        : hasItem && state.BufferingLine ? Scene.Buffering
         : hasItem ? Scene.Playing
         : Scene.None;
 
@@ -173,7 +179,7 @@ public sealed class OledCare : IDisposable
         }
     }
 
-    private static bool IsStatic(Scene scene) => scene is Scene.Paused or Scene.Finished or Scene.Error or Scene.Ready;
+    private static bool IsStatic(Scene scene) => scene is Scene.Paused or Scene.Finished or Scene.Error or Scene.Ready or Scene.Buffering;
 
     private OledState Compute()
     {
@@ -200,7 +206,7 @@ public sealed class OledCare : IDisposable
             _epoch++;
             return;
         }
-        var due = IsStatic(_scene) ? _idleToDim : _statsIdle;
+        var due = _scene == Scene.Buffering ? _bufferingIdle : IsStatic(_scene) ? _idleToDim : _statsIdle;
         _dueAt = _clock.GetUtcNow() + due;
         if (_timer is not null && _timerDue == due)
         {

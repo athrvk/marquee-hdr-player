@@ -54,7 +54,12 @@ public class OledCareTests
             { S(Card.Finished), false, true, Scene.Finished },
             { S(Card.Paused), false, true, Scene.Paused },
             { S(Card.None), true, false, Scene.Ready },
-            { S(Card.None, buffering: true), false, true, Scene.Playing },
+            { S(Card.None, buffering: true), false, true, Scene.Buffering },
+            { S(Card.Error, buffering: true), false, true, Scene.Error },
+            { S(Card.Error, retrying: true, buffering: true), false, true, Scene.Playing },
+            { S(Card.Finished, buffering: true), false, true, Scene.Finished },
+            { S(Card.Paused, buffering: true), false, true, Scene.Paused },
+            { S(Card.None, buffering: true), true, false, Scene.Ready },
             { S(Card.None, opening: ScreenModel.OpeningText), false, true, Scene.Playing },
             { S(Card.Paused, setup: true), false, true, Scene.Paused },
             { S(Card.Paused, update: true), false, true, Scene.Paused },
@@ -81,6 +86,63 @@ public class OledCareTests
         clock.Advance(Tick);
         Assert.Equal(OledDim.Black, Dim(care));
         Assert.Equal([$"oled: faded ({reason})"], log);
+    }
+
+    [Fact]
+    public void A_buffering_scene_dims_after_exactly_thirty_seconds()
+    {
+        var (care, clock, log, _) = Create(Scene.Buffering);
+        Assert.Equal(TimeSpan.FromSeconds(30), OledCare.BufferingIdle);
+        clock.Advance(OledCare.BufferingIdle - Tick);
+        Assert.Equal(OledDim.None, Dim(care));
+        clock.Advance(Tick);
+        Assert.Equal(OledDim.Black, Dim(care));
+        Assert.Equal(["oled: faded (buffering)"], log);
+    }
+
+    [Fact]
+    public void Input_during_buffering_restarts_the_thirty_seconds()
+    {
+        var (care, clock, _, _) = Create(Scene.Buffering);
+        clock.Advance(TimeSpan.FromSeconds(20));
+        care.Input(InputKind.Mouse);
+        clock.Advance(OledCare.BufferingIdle - Tick);
+        Assert.Equal(OledDim.None, Dim(care));
+        clock.Advance(Tick);
+        Assert.Equal(OledDim.Black, Dim(care));
+    }
+
+    [Fact]
+    public void The_debug_idle_override_sets_the_buffering_idle_too()
+    {
+        var (care, clock, _, _) = Create(Scene.Buffering, idle: TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromSeconds(5) - Tick);
+        Assert.Equal(OledDim.None, Dim(care));
+        clock.Advance(Tick);
+        Assert.Equal(OledDim.Black, Dim(care));
+    }
+
+    [Fact]
+    public void A_black_buffering_screen_wakes_when_playback_resumes()
+    {
+        var (care, clock, log, _) = Create(Scene.Buffering);
+        clock.Advance(OledCare.BufferingIdle);
+        Assert.Equal(OledDim.Black, Dim(care));
+        care.SetScene(Scene.Playing);
+        Assert.Equal(OledDim.None, Dim(care));
+        Assert.Equal(["oled: faded (buffering)", "oled: woke (playback)"], log);
+    }
+
+    [Fact]
+    public void Buffering_then_paused_starts_the_three_minute_count_fresh()
+    {
+        var (care, clock, _, _) = Create(Scene.Buffering);
+        clock.Advance(TimeSpan.FromSeconds(29));
+        care.SetScene(Scene.Paused);
+        clock.Advance(OledCare.IdleToDim - Tick);
+        Assert.Equal(OledDim.None, Dim(care));
+        clock.Advance(Tick);
+        Assert.Equal(OledDim.Black, Dim(care));
     }
 
     [Theory]
