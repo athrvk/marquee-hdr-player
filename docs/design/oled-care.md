@@ -82,8 +82,8 @@ unchanged: video, dims, the layer (holding everything else with its z-indexes).
 
 | # | Ruling |
 |---|---|
-| R1 | **Static** means the Paused, Finished or Error card, or the ready screen (the first-run card sits on one of these). Anything else never fades the screen: playing, buffering, opening, retrying while playing |
-| R2 | **3 min** with no input in a static scene: the black layer fades in over about 2 s. A scene change (pause, Finished, error, ready) restarts the 3 min, so a pause never dims at once |
+| R1 | **Static** means the Paused, Finished or Error card, or the ready screen (the first-run card sits on one of these). Anything else never fades the screen: playing, opening, retrying while playing. (Changed by buffering-fade-resume.md, 2026-12-08: a stall, the "Buffering…" line up with no card, is now a static `Buffering` scene, so it fades; see R2.) |
+| R2 | **3 min** with no input in a static scene: the black layer fades in over about 2 s. A scene change (pause, Finished, error, ready) restarts the 3 min, so a pause never dims at once. (Changed by buffering-fade-resume.md, 2026-12-08: the `Buffering` scene takes **30 s** (`OledCare.BufferingIdle`) instead of 3 min, and wakes with `woke (playback)` when the line goes.) |
 | R3 | **Wake:** any real mouse move, click, key or touch lifts the layer at once, with no fade out. A **move or click only wakes**: the click that wakes is swallowed, so it cannot press Close or Retry blind. A **key wakes and then does its normal action** |
 | R4 | A scene that stops being static (Play from Windows' media keys, Watch again, a Retry, a dropped file) wakes it too (`playback`) |
 | R5 | **Stats panel:** while playing with the panel open, 3 min with no input fades only the panel (about 1 s); any input restores it at once. It never closes the panel. A static scene covers it with the black layer instead |
@@ -133,7 +133,7 @@ from the injected clock, a per-timer epoch, `Changed` raised outside the lock).
 - `Input` returns `Wake { WasBlack, Swallow }`. `Swallow` is true for a `Click` or `Mouse` that woke from black, never for a `Key`.
 - Output, `OledState(Dim, X, Y)`, with `Dim` = `None | Black | Stats` and the shift in DIP. `Changed` fires when it changes.
 - A log callback (`Action<string>`, as `DisplayAwake` takes) gets the lines below, transitions only.
-- Constants: `IdleToDim` 3 min, `StatsIdle` 3 min, `OrbitStep` 2 min, `RingHalf` 3.
+- Constants: `IdleToDim` 3 min, `BufferingIdle` 30 s (added by buffering-fade-resume.md), `StatsIdle` 3 min, `OrbitStep` 2 min, `RingHalf` 3.
 
 **App: `OledView`, a thin applier.** It owns the black `Border` (top z-order on the root, hit-testable only while black, so a click lands
 on it and is swallowed) and the `TranslateTransform` on `OverlayLayer`, and applies the model's state: the 2 s opacity animation, the

@@ -608,7 +608,7 @@ the tests drive it with a fake clock and a fake server. Nothing is read from Str
 ```mermaid
 flowchart LR
   K["Key: file name + length<br/>(stats.json or URL segment)"] --> S[("ResumeStore<br/>500 most recent")]
-  S --> P{"saved position > 2 min<br/>and < 95 % of duration?"}
+  S --> P{"saved position > 30 s<br/>and < 95 % of duration?"}
   P -->|"yes, identity known at open"| O["Open straight at the saved point"]
   P -->|"identity late, within 30 s"| J["Start at 0, jump once"]
   P -->|"no"| Z["Start at 0"]
@@ -1478,6 +1478,9 @@ stateDiagram-v2
     StatsHidden --> Black: pause or end, then 3 min
     Awake --> Awake: care off (shift back to 0,0)
 ```
+
+A stall (the "Buffering…" line up, no card) is a static scene too, but its count is 30 s, not 3 min (`OledCare.BufferingIdle`, changed by
+[buffering-fade-resume.md](design/buffering-fade-resume.md), 2026-12-08); it wakes at once when the line goes (woke: playback).
 
 The orbit runs beside it, on its own 2 min clock, in every state while care is on. A step due during a scrub or a drag waits for
 its end and is taken once, with no catch-up; a step due while black is taken at once, unseen.

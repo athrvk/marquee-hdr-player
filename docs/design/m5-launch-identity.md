@@ -39,7 +39,7 @@ then on every "Play" in Stremio opens in Marquee with the right title on the pau
 | First-run card | Explains the two one-time steps (Stremio's player setting, Windows' `.m3u` default) until Marquee really is the default |
 | Single instance | A new launch hands its source to the running Marquee, which saves the resume point and replaces the item |
 | Title chain | File name from Stremio's `stats.json` `streamName`, else the URL, else `Content-Disposition`, else the MKV title; parsed into title / year / SxxEyy; looked up on Cinemeta; shown on the cards |
-| Resume | Per file (name + size); silent resume past 2 min and under 95 %; "Resumed from 0:42:10" with Home to undo |
+| Resume | Per file (name + size); silent resume past 30 s (was 2 min; changed by buffering-fade-resume.md, 2026-12-08) and under 95 %; "Resumed from 0:42:10" with Home to undo |
 | App data | One service for every path (logs, resume, Cinemeta cache, HDR record, first-run state), ready for a packaged build later |
 | Release | GitHub Actions on a `v*` tag: a self-contained win-x64 zip and a per-user Inno Setup installer on GitHub Releases, with SHA-256 sums |
 
@@ -247,7 +247,7 @@ owner hasn't dismissed it for this version:
   the 500 most recent *(my call)*.
 - **Saving:** on pause, on close, on replacement by a new launch, on reaching the end (clears the entry), and every 30 s while
   playing *(my call, so a crash loses at most 30 s)*; through `TimeProvider`.
-- **Rule:** resume only if the saved position is > 2 min and < 95 % of the duration; the notice line shows "Resumed from
+- **Rule:** resume only if the saved position is > 30 s (was 2 min; changed by buffering-fade-resume.md, 2026-12-08) and < 95 % of the duration; the notice line shows "Resumed from
   0:42:10 · Home to start over" for 3 s.
 - **Home** jumps back to 0 (undo). It works until the first other seek or 60 s after the resume, whichever comes first (owner
   ruling 6; the spec's 3 s line is too short to react to). The 60 s runs on the injected `TimeProvider`.

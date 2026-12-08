@@ -317,7 +317,7 @@ Rules:
   - `Save` keeps an entry's map.
   - New: `SetSubtitleOffset(key, track, offset)`.
   - `Clear` (`ResumeStore.cs:36-43`, called by `OnEnded`) keeps an entry whose map is non-empty, with its position set to 0 (the resume
-    policy refuses positions under 2 min, `ResumePolicy.cs:11`). Otherwise finishing a film would lose its offsets. The kept entry keeps
+    policy refuses positions under 30 s (2 min before buffering-fade-resume.md), `ResumePolicy.cs:11`). Otherwise finishing a film would lose its offsets. The kept entry keeps
     its `LastPlayed`, so it ages normally in the 500-entry LRU (`Trim`). That is intended.
 - **No key, no memory.** A resume key needs a length (`ResumeKey.cs:6-7`), so an item without one keeps its offsets for the session
   only (logged once).
