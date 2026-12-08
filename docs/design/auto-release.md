@@ -196,3 +196,21 @@ re-run rules above make safe.
 - How the "already submitted", "another version in flight" and "already opened" checks read their state.
 - Local checks of the scripts (the notes rules, the JSON edit against a sample submission). No real submission or PR is ever made
   to test.
+
+## Build notes (2026-12-08)
+
+Recorded after the whole-branch review. Each refines the design above without changing a decision.
+
+- **An early `notes` job.** On a tag push a small `notes` job reads and checks the tag's message at the start of the run, and
+  `release` needs it along with `package` and `msix`. A bad message fails in about a minute, not after the builds. It has the
+  publishing condition (so a manual run skips it; the preflight checks a tag run's notes) and no concurrency group. `release`
+  still reads the notes itself, because that step writes the file it publishes.
+- **Latest goes to the highest version.** `release` reads the current Latest release's tag and marks this one Latest only if its
+  version is the same or higher; otherwise it publishes with `--latest=false`. An older tag whose run finishes last never takes
+  Latest from a newer one, which GitHub copies' update check (`/releases/latest`) would otherwise stop offering.
+- **Pinned tools.** The `microsoft/microsoft-store-apppublisher` action is pinned to the commit of its `v1.4` tag, and
+  `wingetcreate` to one release asset (v1.28.1.0) whose SHA-256 is checked before it runs, so the token only ever reaches that
+  binary. `msstore` telemetry is turned off before sign-in.
+- **The Store CLI's output stays out of the log.** `msstore publish`, `submission update`, `submission publish` and
+  `submission poll` write to files under the runner's temp folder; on a failure they are printed with every URL's query string
+  replaced by `?…`, since the submission carries a writable upload URL.

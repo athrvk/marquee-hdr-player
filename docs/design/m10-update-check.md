@@ -97,7 +97,8 @@ Success:
   The workflow sets `-p:AssemblyVersion="X.Y.Z.0"` from the tag and checks the file version (`.github/workflows/release.yml:63`).
   So the assembly version is exactly the tag's X.Y.Z, with no build suffix to strip (O9).
 - **Tags:** the workflow only accepts `vX.Y.Z` (`release.yml:55`). Releases are created as drafts, and the owner publishes them
-  (`release.yml:125`, `CONTRIBUTING.md` "Releasing").
+  (`release.yml:125`, `CONTRIBUTING.md` "Releasing"). (Replaced by [auto-release.md](auto-release.md), 2026-12-08: a tag now
+  publishes the release itself, as Latest only when it is the highest version.)
 - **Assets:** `Marquee-X.Y.Z-win-x64.zip`, `Marquee-X.Y.Z-setup.exe` (`OutputBaseFilename`, `Marquee.iss`) and `SHA256SUMS`.
   Each line of `SHA256SUMS` is `<lowercase hex>  <name>`, with LF line ends (`release.yml:115-118`).
 - **Installer** (`installer/Marquee.iss`):
@@ -1197,7 +1198,8 @@ are.
 - README: "Updates and privacy", and one line in "Install".
 - `docs/architecture.md`: a short section, "The update check (M10)", with the check, install and hand-off diagrams.
 - `CONTRIBUTING.md` "Releasing":
-  - **publishing a draft offers it to every GitHub copy within a day**;
+  - **publishing a draft offers it to every GitHub copy within a day** (replaced by [auto-release.md](auto-release.md),
+    2026-12-08: a tag now publishes the release, and the update check offers it within a day);
   - never re-upload or rename an asset (the checksum and the URLs are a contract);
   - to stop a bad release, unpublish it, and `/releases/latest` falls back to the previous one.
 - AGENTS.md:

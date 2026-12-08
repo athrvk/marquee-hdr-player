@@ -631,10 +631,12 @@ One pushed tag releases on every surface, and only when every check passes. The 
 ```mermaid
 flowchart TD
   T["git push origin vX.Y.Z<br/>(annotated tag)"] --> G["test: 0 failed, 0 skipped"]
+  T --> N["notes: the tag's message, checked early"]
   G --> P["package: zip, installer, install check, SHA256SUMS"]
   G --> M["msix: Store upload, Test-Package.ps1"]
-  P --> R["release: read the tag's notes,<br/>publish the GitHub Release (Latest)"]
+  P --> R["release: read the tag's notes,<br/>publish the GitHub Release<br/>(Latest if the highest version)"]
   M --> R
+  N --> R
   R --> ST["store: submit, set What's new"]
   R --> W["winget: PR to winget-pkgs"]
   R --> U["GitHub copies' update check<br/>offers it within a day"]

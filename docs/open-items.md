@@ -441,8 +441,10 @@ From [auto-release.md](design/auto-release.md) (2026-12-08).
   "Re-run failed jobs".
 - **Artifact retention.** The Store upload is kept 30 days and `marquee-dist` 3 days. A `store` re-run must come within 30 days
   of its run, a `release` re-run within 3.
-- **Unpinned or tag-pinned tools.** `wingetcreate` comes from `aka.ms/wingetcreate/latest`, unpinned. The
-  `microsoft/microsoft-store-apppublisher` action is pinned by tag (`v1.4`, CLI v0.4.4), not by commit SHA.
+- **Pinned tools.** `wingetcreate` is pinned to the v1.28.1.0 release asset and its SHA-256, and the
+  `microsoft/microsoft-store-apppublisher` action to the commit of its `v1.4` tag (CLI v0.4.4). Moving either is a deliberate
+  edit of `release.yml`. `msstore`'s telemetry is turned off before sign-in, but the `settings` call that turns it off is itself
+  counted (the CLI defaults it on at startup and has no environment opt-out in v0.4.4). wingetcreate's own telemetry is left as is.
 - **Store IDs in the log.** The tenant, client and seller IDs show once in the Sign in step's env header before they are masked,
   like the MSIX identity (S6).
 - **"Blocked right after commit".** Before Partner Center has processed a committed package, a `store` re-run can read the

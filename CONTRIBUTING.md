@@ -64,10 +64,12 @@ Store update and opens the winget PR. Nothing is left to do after the push. The 
 ```mermaid
 flowchart TD
     tag["git push origin vX.Y.Z<br/>(annotated tag)"] --> test["test<br/>0 failed, 0 skipped"]
+    tag --> notes["notes<br/>the tag's message, checked early"]
     test --> pkg["package<br/>zip, installer, install check"]
     test --> msix["msix<br/>Store upload, Test-Package.ps1"]
-    pkg --> rel["release<br/>notes from the tag, GitHub Release (Latest)"]
+    pkg --> rel["release<br/>notes from the tag, GitHub Release<br/>(Latest if the highest version)"]
     msix --> rel
+    notes --> rel
     rel --> store["store<br/>submit, What's new"]
     rel --> winget["winget<br/>PR to winget-pkgs"]
 ```
@@ -94,7 +96,8 @@ For every release:
 
 What to know:
 - **Publishing offers the release to every GitHub copy within a day** (the update check reads `/releases/latest`), so tag only a
-  version you would install yourself.
+  version you would install yourself. Latest goes to the highest version: an older tag published after a newer one is not Latest.
+- The tag's notes are checked in the first minute (the `notes` job), so a bad message fails before the 40 minutes of builds.
 - Never re-upload or rename an asset after publishing: the checksum and the download URLs are a contract the update check relies on.
 - To stop a bad release, unpublish it (back to a draft or delete it). `/releases/latest` falls back to the previous release.
 - The install check (a silent install and uninstall on the runner) runs on every PR as well as on a tag. Update mode is not run
@@ -102,7 +105,8 @@ What to know:
 - A manual run (Actions, Release, Run workflow) builds and checks but never publishes, even on a tag.
 - **Store:** Partner Center allows one pending submission. If an earlier version is still in certification, `store` fails and names
   it. Re-run the job once that one is live. Right after a commit, before Partner Center has processed the package, a re-run can
-  read the submission as "blocked" and fail red without submitting anything. Wait a few minutes and re-run.
+  read the submission as "blocked" and fail red without submitting anything. Wait a few minutes and re-run. Re-run an older tag's
+  `store` job only if no newer version was submitted since: it would submit a lower version.
 - **Retention:** the Store upload is kept 30 days and the zip and installer 3 days. Re-run a `store` job within 30 days of its run,
   and a `release` job within 3.
 - **Two tags close together:** each surface publishes one run at a time (its own concurrency group). GitHub keeps one pending job per
