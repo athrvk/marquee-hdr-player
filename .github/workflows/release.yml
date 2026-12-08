@@ -198,7 +198,7 @@ jobs:
   # Publishes the GitHub Release (auto-release.md, "release"). The publishing jobs (`release`, `store`, `winget`) run only on
   # a tag push: the condition reads the event, not only the ref, so a manual run started on a tag ref builds and checks but
   # never publishes, and a pull request never does. With no status function in the `if`, the implicit success() also means
-  # nothing publishes unless `test`, `package`, `msix` and `notes` all passed. Each of the three has its own concurrency group
+  # nothing publishes unless `test`, `package`, `msix` and `notes` all passed. Each publishing job has its own concurrency group
   # (marquee-publish-<surface>) that never cancels a running job, so each surface publishes one run at a time. GitHub keeps
   # one pending job per group: a third run queued for the same surface replaces the pending one, which then needs a re-run.
   release:
@@ -633,7 +633,8 @@ jobs:
       # publish --noCommit makes a draft with the new package (it recreates any uncommitted draft, so it runs before the edit).
       # `publish`, `submission update` and `submission publish` may print the submission, whose package upload URL carries a
       # writable SAS token in its query string. Their stdout and stderr go to files under RUNNER_TEMP, never to the log; on a
-      # failure both are printed with the colour codes stripped and every http(s) URL's query string replaced by "?…".
+      # failure both are printed with the colour codes stripped, every http(s) URL's query string replaced by "?…", and any
+      # other `sig=` value (a URL wrapped onto a second line) replaced by "sig=…".
       - name: Submit to the Store
         if: steps.setup.outputs.enabled == 'true' && steps.state.outputs.next == 'submit'
         shell: pwsh
@@ -658,7 +659,7 @@ jobs:
                 if (-not (Test-Path -LiteralPath $f)) { continue }
                 foreach ($line in [IO.File]::ReadAllLines($f, $utf8)) {
                   $line = $line -replace '\x1b\[[0-9;?]*[ -/]*[@-~]', ''
-                  Write-Host ($line -replace '(https?://[^\s?]+)\?\S*', ('$1?' + [char]0x2026))
+                  Write-Host (($line -replace '(https?://[^\s?]+)\?\S*', ('$1?' + [char]0x2026)) -replace '(?i)\bsig=[^&\s"'']+', ('sig=' + [char]0x2026))
                 }
               }
               throw "msstore $name failed (exit $code)"
@@ -700,7 +701,7 @@ jobs:
               if (-not (Test-Path -LiteralPath $f)) { continue }
               foreach ($line in [IO.File]::ReadAllLines($f, $utf8)) {
                 $line = $line -replace '\x1b\[[0-9;?]*[ -/]*[@-~]', ''
-                Write-Host ($line -replace '(https?://[^\s?]+)\?\S*', ('$1?' + [char]0x2026))
+                Write-Host (($line -replace '(https?://[^\s?]+)\?\S*', ('$1?' + [char]0x2026)) -replace '(?i)\bsig=[^&\s"'']+', ('sig=' + [char]0x2026))
               }
             }
             throw "msstore submission poll failed (exit $code)"
