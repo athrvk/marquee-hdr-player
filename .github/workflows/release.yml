@@ -462,6 +462,10 @@ jobs:
           name: release-notes
           path: ${{ runner.temp }}/notes
 
+      # For installer/release/Set-StoreSubmission.ps1. The downloads above are in runner.temp, outside the workspace.
+      - uses: actions/checkout@v7
+        if: steps.setup.outputs.enabled == 'true'
+
       # The CLI binary is pinned too: the commands below were checked against msstore v0.4.4 (`publish` takes the upload as
       # its path argument because -i names a directory there; `submission update` reads the JSON with --payload).
       - name: Install the Store CLI
@@ -494,7 +498,9 @@ jobs:
       # `submission get` prints only the JSON on stdout (the CLI's messages go to stderr); it is read as UTF-8 so the listing
       # text round-trips intact, and kept in a file, never in the log. `submission status` prints "Submission Status = <X>"
       # as a message; the colour codes are stripped and only that line reaches the state check, so no other text can match
-      # a status word. Set-StoreSubmission.ps1 decides: submit, already-submitted, or blocked by another version.
+      # a status word. An uncommitted draft (left by an earlier attempt, or by the owner) is always replaced, because
+      # `msstore publish` recreates the draft; its new package has no Version yet, so it never reaches the state check.
+      # Otherwise Set-StoreSubmission.ps1 decides: submit, already-submitted, or blocked by another version.
       - name: Read the Store's current submission
         id: state
         if: steps.setup.outputs.enabled == 'true'
@@ -522,6 +528,12 @@ jobs:
           Write-Host "store: $status"
           [IO.File]::WriteAllText($statusFile, $status, $utf8)
 
+          if ($statusValue -match '^(PendingCommit|Draft)$') {
+            Write-Host "store: an uncommitted draft ($statusValue) is replaced; submitting"
+            'next=submit' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+            exit 0
+          }
+
           $global:LASTEXITCODE = 0
           $out = @(& ./installer/release/Set-StoreSubmission.ps1 -Mode State -Submission $current -Status $statusFile -Version $env:VERSION)
           $code = $LASTEXITCODE
@@ -532,10 +544,9 @@ jobs:
           if ($out[0] -ceq 'state: submit') {
             $next = 'submit'
           } elseif ($out[0] -ceq 'state: already-submitted') {
-            # A draft carrying this version that was never committed (an earlier attempt stopped between `publish` and the
-            # commit), or one whose processing failed, is submitted again: `msstore publish` recreates the draft.
-            if ($statusValue -match '^(PendingCommit|Draft|None|Canceled)$' -or $statusValue -match 'Failed$') {
-              Write-Host "store: $env:VERSION is in an uncommitted or failed submission ($statusValue); submitting again"
+            # This version's submission failed (or was cancelled) before going live: it is submitted again.
+            if ($statusValue -match '^(None|Canceled)$' -or $statusValue -match 'Failed$') {
+              Write-Host "store: $env:VERSION is in a failed or cancelled submission ($statusValue); submitting again"
               $next = 'submit'
             } else {
               Write-Host "store: $env:VERSION is already submitted ($statusValue); nothing to do"
@@ -549,8 +560,8 @@ jobs:
           "next=$next" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
 
       # publish --noCommit makes a draft with the new package (it recreates any uncommitted draft, so it runs before the edit).
-      # The draft must carry this version's package before anything is committed. `submission update` prints the whole
-      # submission on stdout, so its stdout is dropped; the CLI's messages still reach the log on stderr.
+      # `submission update` prints the whole submission on stdout, so its stdout is dropped; the CLI's messages still reach
+      # the log on stderr.
       - name: Submit to the Store
         if: steps.setup.outputs.enabled == 'true' && steps.state.outputs.next == 'submit'
         shell: pwsh
@@ -560,7 +571,6 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP 'store'
           $draft = Join-Path $dir 'draft.json'
           $edited = Join-Path $dir 'edited.json'
-          $noStatus = Join-Path $dir 'no-status.txt'
           $notes = Join-Path $env:RUNNER_TEMP 'notes\notes.md'
           if (-not (Test-Path -LiteralPath $notes -PathType Leaf)) { throw 'The release-notes artifact has no notes.md' }
           $upload = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'store-upload') -Filter *.msixupload -File)
@@ -574,15 +584,6 @@ jobs:
           $json = @(& msstore submission get $env:STORE_PRODUCT_ID)
           if ($LASTEXITCODE -ne 0) { throw "msstore submission get failed (exit $LASTEXITCODE)" }
           [IO.File]::WriteAllText($draft, ($json -join "`n"), $utf8)
-
-          [IO.File]::WriteAllText($noStatus, '', $utf8)
-          $global:LASTEXITCODE = 0
-          $check = @(& ./installer/release/Set-StoreSubmission.ps1 -Mode State -Submission $draft -Status $noStatus -Version $env:VERSION)
-          $code = $LASTEXITCODE
-          if ($code -ne 0 -or $check.Count -ne 1 -or $check[0] -cne 'state: already-submitted') {
-            $check | ForEach-Object { Write-Host $_ }
-            throw "store: the draft does not carry the $env:VERSION.0 package"
-          }
 
           $global:LASTEXITCODE = 0
           $out = @(& ./installer/release/Set-StoreSubmission.ps1 -Mode Edit -Submission $draft -Notes $notes -Out $edited)
@@ -842,9 +843,14 @@ jobs:
           Write-Host "store: $($lines[0].Trim())"
           [IO.File]::WriteAllText($statusFile, $lines[0].Trim(), $utf8)
 
-          $global:LASTEXITCODE = 0
-          $out = @(& ./installer/release/Set-StoreSubmission.ps1 -Mode State -Submission $current -Status $statusFile -Version 0.0.0)
-          $code = $LASTEXITCODE
-          $out | ForEach-Object { Write-Host $_ }
-          if ($code -ne 0) { throw "Set-StoreSubmission.ps1 -Mode State failed (exit $code)" }
+          # As in the store job: an uncommitted draft is replaced without a state check (its new package has no Version yet).
+          if ((($lines[0] -split '=', 2)[1].Trim()) -match '^(PendingCommit|Draft)$') {
+            Write-Host 'state: submit (an uncommitted draft is replaced)'
+          } else {
+            $global:LASTEXITCODE = 0
+            $out = @(& ./installer/release/Set-StoreSubmission.ps1 -Mode State -Submission $current -Status $statusFile -Version 0.0.0)
+            $code = $LASTEXITCODE
+            $out | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) { throw "Set-StoreSubmission.ps1 -Mode State failed (exit $code)" }
+          }
           Write-Host 'store: ok'
