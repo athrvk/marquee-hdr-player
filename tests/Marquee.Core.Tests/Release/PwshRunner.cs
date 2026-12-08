@@ -14,9 +14,6 @@ internal static class PwshRunner
     private static readonly TimeSpan HangGuard = TimeSpan.FromSeconds(60);
 
     internal static (int ExitCode, string StdOut, string StdErr) Run(string script, params string[] args)
-        => Run(script, null, args);
-
-    internal static (int ExitCode, string StdOut, string StdErr) Run(string script, IReadOnlyDictionary<string, string>? environment, params string[] args)
     {
         var info = new ProcessStartInfo("pwsh")
         {
@@ -30,8 +27,6 @@ internal static class PwshRunner
         };
         foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-File", script }) info.ArgumentList.Add(a);
         foreach (var a in args) info.ArgumentList.Add(a);
-        if (environment is not null)
-            foreach (var (k, v) in environment) info.Environment[k] = v;
 
         Process process;
         try
