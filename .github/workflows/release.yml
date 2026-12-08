@@ -165,29 +165,186 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-  release:
-    needs: package
-    if: startsWith(github.ref, 'refs/tags/v')
+  # Checks the tag's notes at the start of a tag push, so a bad message fails in a minute instead of after the ~40 min of
+  # test, package and msix. It needs nothing and has no concurrency group; `release` needs it. Same condition as the
+  # publishing jobs, so a manual run skips it (the preflight checks the notes of a run started on a tag ref). `release`
+  # still reads the notes itself: that step writes the file it publishes.
+  notes:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      # As in `release`: the forced fetch of the tag's own ref brings the annotated tag object.
+      - name: Fetch the tag object
+        shell: pwsh
+        run: |
+          $global:LASTEXITCODE = 0
+          git fetch --no-tags origin "+refs/tags/$($env:GITHUB_REF_NAME):refs/tags/$($env:GITHUB_REF_NAME)"
+          if ($LASTEXITCODE -ne 0) { throw "git fetch of the tag failed (exit $LASTEXITCODE)" }
+
+      - name: Check the notes
+        shell: pwsh
+        run: |
+          $global:LASTEXITCODE = 0
+          $out = @(& ./installer/release/Get-ReleaseNotes.ps1 -Tag $env:GITHUB_REF_NAME -Out (Join-Path $env:RUNNER_TEMP 'early-notes.md'))
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "The tag's notes failed the check (exit $code). Nothing will be published: fix the message and tag again." }
+
+  # Publishes the GitHub Release (auto-release.md, "release"). The publishing jobs (`release`, `store`, `winget`) run only on
+  # a tag push: the condition reads the event, not only the ref, so a manual run started on a tag ref builds and checks but
+  # never publishes, and a pull request never does. With no status function in the `if`, the implicit success() also means
+  # nothing publishes unless `test`, `package`, `msix` and `notes` all passed. Each publishing job has its own concurrency group
+  # (marquee-publish-<surface>) that never cancels a running job, so each surface publishes one run at a time. GitHub keeps
+  # one pending job per group: a third run queued for the same surface replaces the pending one, which then needs a re-run.
+  release:
+    needs: [package, msix, notes]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    timeout-minutes: 20
     permissions:
       contents: write
+    concurrency:
+      group: marquee-publish-release
+      cancel-in-progress: false
     steps:
+      # A tag built with the placeholder identity is refused before anything is read or published.
+      - name: Require the real Store identity
+        shell: pwsh
+        env:
+          IDENTITY: ${{ needs.msix.outputs.identity }}
+        run: |
+          if ($env:IDENTITY -cne 'real') {
+            throw "The Store package was built with the placeholder identity (msix output '$env:IDENTITY'). Set the repo variables MSIX_IDENTITY_NAME, MSIX_PUBLISHER and MSIX_PUBLISHER_DISPLAY_NAME, then tag again. Nothing was published."
+          }
+          Write-Host 'identity: real'
+
+      - name: Version from tag
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { throw "Tag '$env:GITHUB_REF_NAME' is not vX.Y.Z" }
+          "VERSION=$($Matches[1]).$($Matches[2]).$($Matches[3])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - uses: actions/checkout@v7
+
+      # On a tag push the checkout may leave only a lightweight ref to the commit. Fetching the tag's own ref again (forced)
+      # brings the annotated tag object, whose message is the release notes.
+      - name: Fetch the tag object
+        shell: pwsh
+        run: |
+          $global:LASTEXITCODE = 0
+          git fetch --no-tags origin "+refs/tags/$($env:GITHUB_REF_NAME):refs/tags/$($env:GITHUB_REF_NAME)"
+          if ($LASTEXITCODE -ne 0) { throw "git fetch of the tag failed (exit $LASTEXITCODE)" }
+
+      # The notes rules (annotated, not empty, at most 1500 characters) live in the script. A failure publishes nothing.
+      - name: Read the notes
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'notes'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $global:LASTEXITCODE = 0
+          $out = @(& ./installer/release/Get-ReleaseNotes.ps1 -Tag $env:GITHUB_REF_NAME -Out (Join-Path $dir 'notes.md'))
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "The tag's notes failed the check (exit $code). Nothing was published." }
+
       - name: Download dist
         uses: actions/download-artifact@v8
         with:
           name: marquee-dist
           path: dist
 
-      - name: Draft GitHub Release
+      # Created as a draft, every asset uploaded, then published (as Latest when it is the highest version): an update check
+      # never sees a Latest release without its installer and SHA256SUMS. The notes go in by file, so no shell quoting touches the text.
+      # A re-run finishes a draft an earlier attempt left behind, and leaves an already published release alone.
+      - name: Publish the GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist -File).FullName --draft --title "Marquee $($env:GITHUB_REF_NAME.TrimStart('v'))"
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $title = "Marquee $env:VERSION"
+          $notes = Join-Path $env:RUNNER_TEMP 'notes\notes.md'
+          $assets = @((Get-ChildItem dist -File).FullName)
+          if ($assets.Count -eq 0) { throw 'No release assets were downloaded' }
 
-  # The Store upload (M11). Tags and manual runs only, never pull requests. It needs only `test`, so an MSIX failure never
-  # blocks the GitHub draft. The .msixupload is a workflow artifact for the owner's Partner Center submission; it is never
-  # signed and never attached to the GitHub Release.
+          # The answer is read from stdout only; stderr (where "release not found" or a gh notice goes) is kept apart.
+          $viewErr = Join-Path $env:RUNNER_TEMP 'gh-release-view.err'
+          $global:LASTEXITCODE = 0
+          $view = @(gh release view $tag --json isDraft --jq .isDraft 2> $viewErr)
+          $code = $LASTEXITCODE
+          $viewErrText = if (Test-Path -LiteralPath $viewErr) { Get-Content -Raw -LiteralPath $viewErr } else { '' }
+          $isDraft = if ($view.Count -gt 0) { "$($view[-1])".Trim() } else { '' }
+          if ($code -eq 0 -and $isDraft -ceq 'false') {
+            Write-Host "release: $tag is already published"
+            exit 0
+          } elseif ($code -eq 0 -and $isDraft -ceq 'true') {
+            Write-Host "release: finishing the draft an earlier attempt left"
+            $global:LASTEXITCODE = 0
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed (exit $LASTEXITCODE)" }
+            $global:LASTEXITCODE = 0
+            gh release edit $tag --title $title --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed (exit $LASTEXITCODE)" }
+          } elseif ($code -ne 0 -and $viewErrText -match 'release not found') {
+            $global:LASTEXITCODE = 0
+            gh release create $tag @assets --draft --title $title --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }
+          } else {
+            $view | ForEach-Object { Write-Host $_ }
+            Write-Host $viewErrText
+            throw "gh release view failed (exit $code)"
+          }
+
+          # Latest goes to the highest version only: GitHub copies' update check reads /releases/latest, so an older tag whose
+          # run finishes last must not take Latest from a newer one. `gh release view` with no tag reads the current Latest
+          # (stdout only); "release not found" means there is none yet. A Latest tag that is not vX.Y.Z (none is expected)
+          # does not hold Latest against this version.
+          $latestErr = Join-Path $env:RUNNER_TEMP 'gh-release-latest.err'
+          $global:LASTEXITCODE = 0
+          $latestOut = @(gh release view --json tagName --jq .tagName 2> $latestErr)
+          $code = $LASTEXITCODE
+          $latestErrText = if (Test-Path -LiteralPath $latestErr) { Get-Content -Raw -LiteralPath $latestErr } else { '' }
+          $markLatest = $true
+          if ($code -eq 0) {
+            $latestTag = if ($latestOut.Count -gt 0) { "$($latestOut[-1])".Trim() } else { '' }
+            if ($latestTag -match '^v(\d+)\.(\d+)\.(\d+)$') {
+              $latestVersion = [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])"
+              $markLatest = [version]$env:VERSION -ge $latestVersion
+              Write-Host "release: the current Latest is $latestTag"
+            } else {
+              Write-Host "release: the current Latest tag '$latestTag' is not vX.Y.Z; it does not hold Latest"
+            }
+          } elseif ($latestErrText -match 'release not found') {
+            Write-Host 'release: no Latest release yet'
+          } else {
+            $latestOut | ForEach-Object { Write-Host $_ }
+            Write-Host $latestErrText
+            throw "gh release view (Latest) failed (exit $code)"
+          }
+
+          $global:LASTEXITCODE = 0
+          if ($markLatest) {
+            gh release edit $tag --draft=false --latest
+          } else {
+            gh release edit $tag --draft=false --latest=false
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release edit --draft=false failed (exit $LASTEXITCODE)" }
+          if ($markLatest) {
+            Write-Host "release: $tag published as Latest with $($assets.Count) assets"
+          } else {
+            Write-Host "release: $tag published with $($assets.Count) assets, not as Latest (a higher version is Latest)"
+          }
+
+  # The Store upload (M11). Tags and manual runs only, never pull requests. `release` needs this job, so an MSIX failure
+  # blocks every surface (auto-release.md, decision 2), and its `identity` output (`real` or `placeholder`) lets `release`
+  # refuse a tag built with the placeholder identity. The .msixupload is a workflow artifact that the `store` job submits;
+  # it is never signed and never attached to the GitHub Release.
   msix:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -196,6 +353,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    outputs:
+      identity: ${{ steps.identity.outputs.identity }}
     steps:
       - uses: actions/checkout@v7
 
@@ -222,7 +381,9 @@ jobs:
 
       # The identity comes from repo variables (Settings > Secrets and variables > Actions > Variables). Any of the first three
       # unset gives the placeholders and an artifact name ending in -placeholder-not-for-upload. No script here echoes a value.
+      # The step output `identity` (real or placeholder) becomes the job's output for `release`.
       - name: Identity
+        id: identity
         shell: pwsh
         env:
           MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
@@ -242,15 +403,18 @@ jobs:
             $suffix = ''
             $name = $env:MSIX_IDENTITY_NAME.Trim()
             $publisher = $env:MSIX_PUBLISHER.Trim()
+            $identity = 'real'
           } elseif ($out[0] -ceq 'identity: placeholder (not for upload)') {
             $suffix = '-placeholder-not-for-upload'
             $name = 'Marquee.Placeholder'
             $publisher = 'CN=Marquee Placeholder'
+            $identity = 'placeholder'
           } else {
             throw 'Set-Identity printed an unexpected line'
           }
           Write-Host $out[0]
           "MSIX_SUFFIX=$suffix", "EXPECT_NAME=$name", "EXPECT_PUBLISHER=$publisher" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "identity=$identity" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
 
       # The command recorded in CONTRIBUTING.md ("Store package (MSIX)"), with the filled manifest and the version as package passes it.
       - name: Build the Store upload
@@ -300,3 +464,515 @@ jobs:
           path: ${{ runner.temp }}/wack
           retention-days: 30
           if-no-files-found: ignore
+
+  # Submits the Store update (auto-release.md, "store"): the .msixupload `msix` built and checked goes in a draft, every
+  # listing gets the tag's notes as "What's new", the publish mode becomes Immediate, and the draft is committed. Same
+  # publishing condition as `release`; its own concurrency group. Off (green, "store: not set up") until STORE_PRODUCT_ID is set;
+  # once it is, a missing Store variable or secret fails the job. A re-run never submits twice: this version already in
+  # flight or published ends green, and another version still in flight fails, naming it, without cancelling anything.
+  #
+  # OFF (owner, 2026-12-08): a Partner Center account on a personal Microsoft account can't get the Entra app this job signs in
+  # with, so the Store upload is manual for now (CONTRIBUTING, "Store: upload by hand"). To turn it back on, restore this `if`:
+  #   if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+  store:
+    needs: release
+    if: false
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    concurrency:
+      group: marquee-publish-store
+      cancel-in-progress: false
+    steps:
+      # Only presence flags reach this step for the IDs and the secret, never their values. The product ID (public: it is
+      # in the Store URL) is trimmed, a blank one meaning "not set up", and handed to later steps through GITHUB_ENV.
+      - name: Settings
+        id: setup
+        shell: pwsh
+        env:
+          PRODUCT_ID: ${{ vars.STORE_PRODUCT_ID }}
+          HAS_TENANT_ID: ${{ vars.STORE_TENANT_ID != '' }}
+          HAS_CLIENT_ID: ${{ vars.STORE_CLIENT_ID != '' }}
+          HAS_SELLER_ID: ${{ vars.STORE_SELLER_ID != '' }}
+          HAS_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET != '' }}
+        run: |
+          $productId = "$env:PRODUCT_ID".Trim()
+          if (-not $productId) {
+            Write-Host 'store: not set up'
+            'enabled=false' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+            exit 0
+          }
+          if ($productId -notmatch '^[A-Za-z0-9]+$') { throw 'store: STORE_PRODUCT_ID is not a Store ID (letters and digits)' }
+          $missing = @()
+          if ($env:HAS_TENANT_ID -ne 'true') { $missing += 'variable STORE_TENANT_ID' }
+          if ($env:HAS_CLIENT_ID -ne 'true') { $missing += 'variable STORE_CLIENT_ID' }
+          if ($env:HAS_SELLER_ID -ne 'true') { $missing += 'variable STORE_SELLER_ID' }
+          if ($env:HAS_CLIENT_SECRET -ne 'true') { $missing += 'secret STORE_CLIENT_SECRET' }
+          if ($missing.Count -gt 0) { throw "store: STORE_PRODUCT_ID is set but these are not: $($missing -join ', ')" }
+          if ($env:GITHUB_REF_NAME -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { throw "Tag '$env:GITHUB_REF_NAME' is not vX.Y.Z" }
+          "VERSION=$($Matches[1]).$($Matches[2]).$($Matches[3])", "STORE_PRODUCT_ID=$productId" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          'enabled=true' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      # For installer/release/*.ps1 and the tag's notes.
+      - uses: actions/checkout@v7
+        if: steps.setup.outputs.enabled == 'true'
+
+      # The notes are read from the tag here, by the release job's rules, so a re-run long after the tag (an earlier
+      # version blocked it in certification) needs no short-lived artifact.
+      - name: Read the notes
+        if: steps.setup.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $global:LASTEXITCODE = 0
+          git fetch --no-tags origin "+refs/tags/$($env:GITHUB_REF_NAME):refs/tags/$($env:GITHUB_REF_NAME)"
+          if ($LASTEXITCODE -ne 0) { throw "git fetch of the tag failed (exit $LASTEXITCODE)" }
+          $dir = Join-Path $env:RUNNER_TEMP 'notes'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $global:LASTEXITCODE = 0
+          $out = @(& ./installer/release/Get-ReleaseNotes.ps1 -Tag $env:GITHUB_REF_NAME -Out (Join-Path $dir 'notes.md'))
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "The tag's notes failed the check (exit $code)" }
+
+      # The release job refused the placeholder identity, so the artifact name has no suffix. Downloaded after the
+      # checkout, into runner.temp, so the checkout's workspace clean never touches it.
+      - name: Download the Store upload
+        if: steps.setup.outputs.enabled == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: Marquee-${{ env.VERSION }}-store-x64
+          path: ${{ runner.temp }}/store-upload
+
+      # The action is pinned to the commit of its v1.4 tag, and the CLI binary is pinned too: the commands below were checked
+      # against msstore v0.4.4 (`publish` takes the upload as its path argument because -i names a directory there;
+      # `submission update` reads the JSON with --payload).
+      - name: Install the Store CLI
+        if: steps.setup.outputs.enabled == 'true'
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+        with:
+          version: v0.4.4
+
+      # The IDs are masked before the CLI runs, and its output is shown only on a failure.
+      - name: Sign in to Partner Center
+        if: steps.setup.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          STORE_TENANT_ID: ${{ vars.STORE_TENANT_ID }}
+          STORE_CLIENT_ID: ${{ vars.STORE_CLIENT_ID }}
+          STORE_SELLER_ID: ${{ vars.STORE_SELLER_ID }}
+          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
+        run: |
+          foreach ($v in $env:STORE_TENANT_ID, $env:STORE_CLIENT_ID, $env:STORE_SELLER_ID) { Write-Host "::add-mask::$v" }
+          $global:LASTEXITCODE = 0
+          $log = @(& msstore reconfigure --tenantId $env:STORE_TENANT_ID --sellerId $env:STORE_SELLER_ID `
+            --clientId $env:STORE_CLIENT_ID --clientSecret $env:STORE_CLIENT_SECRET 2>&1 | ForEach-Object { "$_" })
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $log | ForEach-Object { Write-Host $_ }
+            throw "msstore reconfigure failed (exit $code)"
+          }
+          Write-Host 'store: signed in'
+          # msstore's telemetry is on by default; turned off right after sign-in (v0.4.4: settings --enableTelemetry). It
+          # can't come first: every command but reconfigure runs the CLI's first-run init, which needs the credentials.
+          $global:LASTEXITCODE = 0
+          $log = @(& msstore settings --enableTelemetry false 2>&1 | ForEach-Object { "$_" })
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $log | ForEach-Object { Write-Host $_ }
+            throw "msstore settings --enableTelemetry false failed (exit $code)"
+          }
+          Write-Host 'store: CLI telemetry off'
+
+      # `submission get` prints only the JSON on stdout (the CLI's messages go to stderr); it is read as UTF-8 so the listing
+      # text round-trips intact, and kept in a file, never in the log. `submission status` prints "Submission Status = <X>"
+      # as a message; the colour codes are stripped and only that line reaches the state check, so no other text can match
+      # a status word. Set-StoreSubmission.ps1 -Mode State holds every rule (an uncommitted draft, a failed or cancelled
+      # submission of this version, another version in flight); this step only acts on its one line.
+      - name: Read the Store's current submission
+        id: state
+        if: steps.setup.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $dir = Join-Path $env:RUNNER_TEMP 'store'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $current = Join-Path $dir 'current.json'
+          $statusFile = Join-Path $dir 'status.txt'
+
+          $global:LASTEXITCODE = 0
+          $json = @(& msstore submission get $env:STORE_PRODUCT_ID)
+          if ($LASTEXITCODE -ne 0) { throw "msstore submission get failed (exit $LASTEXITCODE)" }
+          [IO.File]::WriteAllText($current, ($json -join "`n"), $utf8)
+
+          $global:LASTEXITCODE = 0
+          $raw = @(& msstore submission status $env:STORE_PRODUCT_ID 2>&1 | ForEach-Object { "$_" })
+          if ($LASTEXITCODE -ne 0) { throw "msstore submission status failed (exit $LASTEXITCODE)" }
+          $lines = @($raw | ForEach-Object { $_ -replace '\x1b\[[0-9;?]*[ -/]*[@-~]', '' } | Where-Object { $_ -match '^\s*Submission Status\s*=' })
+          if ($lines.Count -ne 1) { throw "store: expected one 'Submission Status = ...' line from msstore submission status, found $($lines.Count)" }
+          $status = $lines[0].Trim()
+          Write-Host "store: $status"
+          [IO.File]::WriteAllText($statusFile, $status, $utf8)
+
+          $global:LASTEXITCODE = 0
+          $out = @(& ./installer/release/Set-StoreSubmission.ps1 -Mode State -Submission $current -Status $statusFile -Version $env:VERSION)
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "Set-StoreSubmission.ps1 -Mode State failed (exit $code)" }
+          if ($out.Count -ne 1) { throw 'Set-StoreSubmission.ps1 -Mode State printed an unexpected output' }
+
+          if ($out[0] -ceq 'state: submit') {
+            $next = 'submit'
+          } elseif ($out[0] -ceq 'state: already-submitted') {
+            Write-Host "store: $env:VERSION is already submitted; nothing to do"
+            $next = 'done'
+          } elseif ($out[0] -cmatch '^state: blocked (.+)$') {
+            throw "store: version $($Matches[1]) is still in a Store submission ($status). Re-run this job once it is live. Nothing was cancelled."
+          } else {
+            throw 'Set-StoreSubmission.ps1 -Mode State printed an unexpected line'
+          }
+          "next=$next" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      # publish --noCommit makes a draft with the new package (it recreates any uncommitted draft, so it runs before the edit).
+      # `publish`, `submission update` and `submission publish` may print the submission, whose package upload URL carries a
+      # writable SAS token in its query string. Their stdout and stderr go to files under RUNNER_TEMP, never to the log; on a
+      # failure both are printed with the colour codes stripped, every http(s) URL's query string replaced by "?…", and any
+      # other `sig=` value (a URL wrapped onto a second line) replaced by "sig=…".
+      - name: Submit to the Store
+        if: steps.setup.outputs.enabled == 'true' && steps.state.outputs.next == 'submit'
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $dir = Join-Path $env:RUNNER_TEMP 'store'
+          $draft = Join-Path $dir 'draft.json'
+          $edited = Join-Path $dir 'edited.json'
+          $notes = Join-Path $env:RUNNER_TEMP 'notes\notes.md'
+          if (-not (Test-Path -LiteralPath $notes -PathType Leaf)) { throw 'The notes file from the Read the notes step is missing' }
+          $upload = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'store-upload') -Filter *.msixupload -File)
+          if ($upload.Count -ne 1) { throw "Expected exactly one .msixupload in the Store artifact, found $($upload.Count)" }
+
+          function Invoke-Store([string]$name, [string[]]$cliArgs) {
+            $base = Join-Path $dir ('msstore-' + $name)
+            $global:LASTEXITCODE = 0
+            & msstore @cliArgs > "$base.out" 2> "$base.err"
+            $code = $LASTEXITCODE
+            if ($code -ne 0) {
+              foreach ($f in "$base.out", "$base.err") {
+                if (-not (Test-Path -LiteralPath $f)) { continue }
+                foreach ($line in [IO.File]::ReadAllLines($f, $utf8)) {
+                  $line = $line -replace '\x1b\[[0-9;?]*[ -/]*[@-~]', ''
+                  Write-Host (($line -replace '(https?://[^\s?]+)\?\S*', ('$1?' + [char]0x2026)) -replace '(?i)\bsig=[^&\s"'']+', ('sig=' + [char]0x2026))
+                }
+              }
+              throw "msstore $name failed (exit $code)"
+            }
+          }
+
+          Invoke-Store 'publish-nocommit' @('publish', $upload[0].FullName, '-id', $env:STORE_PRODUCT_ID, '--noCommit')
+
+          $global:LASTEXITCODE = 0
+          $json = @(& msstore submission get $env:STORE_PRODUCT_ID)
+          if ($LASTEXITCODE -ne 0) { throw "msstore submission get failed (exit $LASTEXITCODE)" }
+          [IO.File]::WriteAllText($draft, ($json -join "`n"), $utf8)
+
+          $global:LASTEXITCODE = 0
+          $out = @(& ./installer/release/Set-StoreSubmission.ps1 -Mode Edit -Submission $draft -Notes $notes -Out $edited)
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "Set-StoreSubmission.ps1 -Mode Edit failed (exit $code)" }
+
+          Invoke-Store 'submission-update' @('submission', 'update', $env:STORE_PRODUCT_ID, '--payload', $edited)
+          Invoke-Store 'submission-publish' @('submission', 'publish', $env:STORE_PRODUCT_ID)
+          Write-Host "store: $env:VERSION committed"
+
+      # Waits until Partner Center has accepted the commit (the status leaves CommitStarted), not until certification ends.
+      # Its output is kept out of the log as in the step above, and printed redacted only on a failure.
+      - name: Wait for Partner Center to accept the commit
+        if: steps.setup.outputs.enabled == 'true' && steps.state.outputs.next == 'submit'
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $base = Join-Path $env:RUNNER_TEMP 'store\msstore-submission-poll'
+          $global:LASTEXITCODE = 0
+          & msstore submission poll $env:STORE_PRODUCT_ID > "$base.out" 2> "$base.err"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            foreach ($f in "$base.out", "$base.err") {
+              if (-not (Test-Path -LiteralPath $f)) { continue }
+              foreach ($line in [IO.File]::ReadAllLines($f, $utf8)) {
+                $line = $line -replace '\x1b\[[0-9;?]*[ -/]*[@-~]', ''
+                Write-Host (($line -replace '(https?://[^\s?]+)\?\S*', ('$1?' + [char]0x2026)) -replace '(?i)\bsig=[^&\s"'']+', ('sig=' + [char]0x2026))
+              }
+            }
+            throw "msstore submission poll failed (exit $code)"
+          }
+          Write-Host "store: $env:VERSION accepted; certification usually takes 1 to 3 days"
+
+  # Opens the "New version" PR to microsoft/winget-pkgs (auto-release.md, "winget"). Same publishing condition as
+  # `release`; its own concurrency group. Off (green, "winget: not set up") until WINGET_PACKAGE_ID is set; once it is, a missing
+  # WINGET_TOKEN fails the job. A re-run never opens a second PR: the version already on master, or an open PR for it, ends
+  # green.
+  winget:
+    needs: release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    concurrency:
+      group: marquee-publish-winget
+      cancel-in-progress: false
+    env:
+      WINGET_PACKAGE_ID: ${{ vars.WINGET_PACKAGE_ID }}
+    steps:
+      - name: Settings
+        id: setup
+        shell: pwsh
+        env:
+          HAS_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_PACKAGE_ID)) {
+            Write-Host 'winget: not set up'
+            'enabled=false' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+            exit 0
+          }
+          if ($env:HAS_TOKEN -ne 'true') { throw 'winget: WINGET_PACKAGE_ID is set but the secret WINGET_TOKEN is not' }
+          if ($env:WINGET_PACKAGE_ID.Trim() -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+$') { throw 'winget: WINGET_PACKAGE_ID is not Publisher.Name' }
+          if ($env:GITHUB_REF_NAME -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { throw "Tag '$env:GITHUB_REF_NAME' is not vX.Y.Z" }
+          "VERSION=$($Matches[1]).$($Matches[2]).$($Matches[3])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          'enabled=true' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      # The manifest folder is manifests/<first letter, lowercase>/<id with dots as folders>/<version>. A 404 means absent;
+      # any other failure (auth, rate limit) fails the job. PR search is fuzzy, so titles are matched exactly here.
+      - name: Check winget-pkgs for this version
+        id: existing
+        if: steps.setup.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          $id = $env:WINGET_PACKAGE_ID.Trim()
+          $path = "manifests/$($id.Substring(0, 1).ToLowerInvariant())/$($id.Split('.') -join '/')/$env:VERSION"
+          $global:LASTEXITCODE = 0
+          $res = @(gh api "repos/microsoft/winget-pkgs/contents/$($path)?ref=master" --silent 2>&1 | ForEach-Object { "$_" })
+          $code = $LASTEXITCODE
+          if ($code -eq 0) {
+            Write-Host "winget: $id $env:VERSION is already in winget-pkgs; nothing to do"
+            'next=done' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+            exit 0
+          }
+          if (($res -join "`n") -notmatch 'HTTP 404') {
+            $res | ForEach-Object { Write-Host $_ }
+            throw "winget: could not read winget-pkgs (exit $code)"
+          }
+
+          $want = "$id version $env:VERSION"
+          $global:LASTEXITCODE = 0
+          $found = @(gh search prs $want --repo microsoft/winget-pkgs --state open --match title --limit 100 --json title,url)
+          if ($LASTEXITCODE -ne 0) { throw "gh search prs failed (exit $LASTEXITCODE)" }
+          $pattern = '(?<![\w.])' + [regex]::Escape($want) + '(?![\w.])'
+          $hit = @(($found -join "`n") | ConvertFrom-Json | Where-Object { $_.title -match $pattern })
+          if ($hit.Count -gt 0) {
+            Write-Host "winget: an open PR for $want already exists: $($hit[0].url)"
+            'next=done' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+            exit 0
+          }
+          'next=submit' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      # wingetcreate is pinned: the v1.28.1.0 release asset of microsoft/winget-create, checked against the SHA-256 that
+      # GitHub lists for that asset before it runs (a mismatch fails the job, and the token never reaches it). That version
+      # has --no-open and the "<url>|<arch>" override (doc/update.md at the tag). The URL names the architecture: the Inno
+      # setup stub is a 32-bit program, and without it wingetcreate would read x86 and fail to match the manifest's one x64
+      # installer node. The token is a secret, masked in the log.
+      - name: Open the winget PR
+        if: steps.setup.outputs.enabled == 'true' && steps.existing.outputs.next == 'submit'
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          WINGETCREATE_URL: https://github.com/microsoft/winget-create/releases/download/v1.28.1.0/wingetcreate.exe
+          WINGETCREATE_SHA256: 63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f27310413
+        run: |
+          $id = $env:WINGET_PACKAGE_ID.Trim()
+          $exe = Join-Path $env:RUNNER_TEMP 'wingetcreate.exe'
+          Invoke-WebRequest -Uri $env:WINGETCREATE_URL -OutFile $exe
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne $env:WINGETCREATE_SHA256) {
+            Remove-Item -LiteralPath $exe -Force
+            throw "wingetcreate.exe SHA-256 is $hash, expected $env:WINGETCREATE_SHA256. Nothing was run."
+          }
+          Write-Host "winget: wingetcreate v1.28.1.0 (SHA-256 checked)"
+          $releases = "https://github.com/$env:GITHUB_REPOSITORY/releases"
+          $url = "$releases/download/$env:GITHUB_REF_NAME/Marquee-$env:VERSION-setup.exe"
+          $global:LASTEXITCODE = 0
+          & $exe update $id --version $env:VERSION --urls "$url|x64" --release-notes-url "$releases/tag/$env:GITHUB_REF_NAME" `
+            --token $env:WINGET_TOKEN --submit --no-open
+          if ($LASTEXITCODE -ne 0) { throw "wingetcreate update failed (exit $LASTEXITCODE)" }
+          Write-Host "winget: PR opened for $id version $env:VERSION"
+
+  # Manual runs only: a read-only check that proves the settings before the first real tag (auto-release.md, "The
+  # preflight"). It commits nothing, opens nothing and publishes nothing. Each surface prints "<surface>: ok",
+  # "<surface>: not set up", or fails; one surface failing still lets the others report.
+  preflight:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      WINGET_PACKAGE_ID: ${{ vars.WINGET_PACKAGE_ID }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Only a run started on a vX.Y.Z tag has notes to check, by the release job's rules.
+      - name: Notes
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -notlike 'refs/tags/v*') {
+            Write-Host 'notes: not a tag run (start the run on a vX.Y.Z tag to check its notes)'
+            exit 0
+          }
+          $global:LASTEXITCODE = 0
+          git fetch --no-tags origin "+refs/tags/$($env:GITHUB_REF_NAME):refs/tags/$($env:GITHUB_REF_NAME)"
+          if ($LASTEXITCODE -ne 0) { throw "git fetch of the tag failed (exit $LASTEXITCODE)" }
+          $global:LASTEXITCODE = 0
+          $out = @(& ./installer/release/Get-ReleaseNotes.ps1 -Tag $env:GITHUB_REF_NAME -Out (Join-Path $env:RUNNER_TEMP 'preflight-notes.md'))
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "notes: the tag's message failed the check (exit $code)" }
+          Write-Host 'notes: ok'
+
+      # The token authenticates (the login is never printed) and the package already exists in winget-pkgs.
+      - name: winget
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          HAS_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+          GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_PACKAGE_ID)) {
+            Write-Host 'winget: not set up'
+            exit 0
+          }
+          if ($env:HAS_TOKEN -ne 'true') { throw 'winget: WINGET_PACKAGE_ID is set but the secret WINGET_TOKEN is not' }
+          $id = $env:WINGET_PACKAGE_ID.Trim()
+          if ($id -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+$') { throw 'winget: WINGET_PACKAGE_ID is not Publisher.Name' }
+          $global:LASTEXITCODE = 0
+          $login = @(gh api user --jq .login)
+          if ($LASTEXITCODE -ne 0 -or -not ($login -join '').Trim()) { throw "winget: WINGET_TOKEN does not authenticate (exit $LASTEXITCODE)" }
+          Write-Host 'winget: the token authenticates (a login is present)'
+          $path = "manifests/$($id.Substring(0, 1).ToLowerInvariant())/$($id.Split('.') -join '/')"
+          $global:LASTEXITCODE = 0
+          gh api "repos/microsoft/winget-pkgs/contents/$($path)?ref=master" --silent
+          if ($LASTEXITCODE -ne 0) { throw "winget: $id was not found in winget-pkgs ($path, exit $LASTEXITCODE)" }
+          Write-Host 'winget: ok'
+
+      # As in the store job: the product ID is trimmed (blank means not set up) and passed on through GITHUB_ENV.
+      # OFF with the store job (owner, 2026-12-08); restore `if: ${{ !cancelled() }}` to turn the Store checks back on.
+      - name: Store settings
+        id: store
+        if: false
+        shell: pwsh
+        env:
+          PRODUCT_ID: ${{ vars.STORE_PRODUCT_ID }}
+          HAS_TENANT_ID: ${{ vars.STORE_TENANT_ID != '' }}
+          HAS_CLIENT_ID: ${{ vars.STORE_CLIENT_ID != '' }}
+          HAS_SELLER_ID: ${{ vars.STORE_SELLER_ID != '' }}
+          HAS_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET != '' }}
+        run: |
+          $productId = "$env:PRODUCT_ID".Trim()
+          if (-not $productId) {
+            Write-Host 'store: not set up'
+            'enabled=false' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+            exit 0
+          }
+          if ($productId -notmatch '^[A-Za-z0-9]+$') { throw 'store: STORE_PRODUCT_ID is not a Store ID (letters and digits)' }
+          "STORE_PRODUCT_ID=$productId" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $missing = @()
+          if ($env:HAS_TENANT_ID -ne 'true') { $missing += 'variable STORE_TENANT_ID' }
+          if ($env:HAS_CLIENT_ID -ne 'true') { $missing += 'variable STORE_CLIENT_ID' }
+          if ($env:HAS_SELLER_ID -ne 'true') { $missing += 'variable STORE_SELLER_ID' }
+          if ($env:HAS_CLIENT_SECRET -ne 'true') { $missing += 'secret STORE_CLIENT_SECRET' }
+          if ($missing.Count -gt 0) { throw "store: STORE_PRODUCT_ID is set but these are not: $($missing -join ', ')" }
+          'enabled=true' | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Install the Store CLI
+        id: store_cli
+        if: ${{ !cancelled() && steps.store.outputs.enabled == 'true' }}
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+        with:
+          version: v0.4.4
+
+      - name: Sign in to Partner Center
+        id: store_signin
+        if: ${{ !cancelled() && steps.store_cli.outcome == 'success' }}
+        shell: pwsh
+        env:
+          STORE_TENANT_ID: ${{ vars.STORE_TENANT_ID }}
+          STORE_CLIENT_ID: ${{ vars.STORE_CLIENT_ID }}
+          STORE_SELLER_ID: ${{ vars.STORE_SELLER_ID }}
+          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
+        run: |
+          foreach ($v in $env:STORE_TENANT_ID, $env:STORE_CLIENT_ID, $env:STORE_SELLER_ID) { Write-Host "::add-mask::$v" }
+          $global:LASTEXITCODE = 0
+          $log = @(& msstore reconfigure --tenantId $env:STORE_TENANT_ID --sellerId $env:STORE_SELLER_ID `
+            --clientId $env:STORE_CLIENT_ID --clientSecret $env:STORE_CLIENT_SECRET 2>&1 | ForEach-Object { "$_" })
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $log | ForEach-Object { Write-Host $_ }
+            throw "msstore reconfigure failed (exit $code)"
+          }
+          Write-Host 'store: signed in'
+          # msstore's telemetry is on by default; turned off right after sign-in (v0.4.4: settings --enableTelemetry). It
+          # can't come first: every command but reconfigure runs the CLI's first-run init, which needs the credentials.
+          $global:LASTEXITCODE = 0
+          $log = @(& msstore settings --enableTelemetry false 2>&1 | ForEach-Object { "$_" })
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $log | ForEach-Object { Write-Host $_ }
+            throw "msstore settings --enableTelemetry false failed (exit $code)"
+          }
+          Write-Host 'store: CLI telemetry off'
+
+      # The submission's key paths (never values) and the fields the store job writes; the status line exactly as the
+      # store job reads it (so the in-flight words can be confirmed), and the state it gives for a version never released.
+      - name: Store
+        if: ${{ !cancelled() && steps.store_signin.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          $utf8 = [Text.UTF8Encoding]::new($false)
+          $dir = Join-Path $env:RUNNER_TEMP 'preflight-store'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $current = Join-Path $dir 'current.json'
+          $statusFile = Join-Path $dir 'status.txt'
+
+          $global:LASTEXITCODE = 0
+          $json = @(& msstore submission get $env:STORE_PRODUCT_ID)
+          if ($LASTEXITCODE -ne 0) { throw "msstore submission get failed (exit $LASTEXITCODE)" }
+          [IO.File]::WriteAllText($current, ($json -join "`n"), $utf8)
+
+          $global:LASTEXITCODE = 0
+          $out = @(& ./installer/release/Set-StoreSubmission.ps1 -Mode Check -Submission $current)
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "Set-StoreSubmission.ps1 -Mode Check failed (exit $code)" }
+
+          $global:LASTEXITCODE = 0
+          $raw = @(& msstore submission status $env:STORE_PRODUCT_ID 2>&1 | ForEach-Object { "$_" })
+          if ($LASTEXITCODE -ne 0) { throw "msstore submission status failed (exit $LASTEXITCODE)" }
+          $lines = @($raw | ForEach-Object { $_ -replace '\x1b\[[0-9;?]*[ -/]*[@-~]', '' } | Where-Object { $_ -match '^\s*Submission Status\s*=' })
+          if ($lines.Count -ne 1) { throw "store: expected one 'Submission Status = ...' line from msstore submission status, found $($lines.Count)" }
+          Write-Host "store: $($lines[0].Trim())"
+          [IO.File]::WriteAllText($statusFile, $lines[0].Trim(), $utf8)
+
+          $global:LASTEXITCODE = 0
+          $out = @(& ./installer/release/Set-StoreSubmission.ps1 -Mode State -Submission $current -Status $statusFile -Version 0.0.0)
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { throw "Set-StoreSubmission.ps1 -Mode State failed (exit $code)" }
+          if ($out.Count -ne 1 -or $out[0] -cnotmatch '^state: (submit|already-submitted|blocked .+)$') { throw 'Set-StoreSubmission.ps1 -Mode State printed an unexpected output' }
+          Write-Host 'store: ok'

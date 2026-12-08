@@ -26,7 +26,9 @@ Every hit is either fixed or a known exception:
 - synthetic test values: the `DISPLAY#TST…` device paths in the HDR tests, and the invented file path in the launch-argument
   tests;
 - Windows system folder paths in the research notes;
-- public FFmpeg commit hashes in the research notes.
+- public FFmpeg commit hashes in the research notes;
+- in `.github/workflows/release.yml`, the commit SHA a third-party action is pinned to and the published SHA-256 of a pinned
+  tool download (public values, pinned on purpose).
 
 A new exception needs a reason. A machine's own paths (an SDK, a tools folder, a profile) never qualify: write "by its full
 path" instead, as AGENTS.md does.

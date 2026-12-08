@@ -522,6 +522,8 @@ sequenceDiagram
 
 ## CI: the `msix` job
 
+> Replaced by [auto-release.md](auto-release.md) (2026-12-08): a tag publishes the GitHub Release, submits the Store update and opens the winget PR; the draft and manual-submit rules below are history.
+
 A new job in `.github/workflows/release.yml`. It's independent of `release`, so an MSIX failure never blocks the GitHub draft.
 
 | | |
@@ -724,7 +726,8 @@ Numbered, in order. Everything here needs the owner's Partner Center account. No
     from the community `winget-pkgs` manifest, which keeps pointing at the GitHub Inno installer. They are two winget entries for two
     packagings.
 12. **Later releases:** each tag's `msix` artifact is a new submission (Packages → replace, then submit). The version only has to
-    increase, which the tag guarantees.
+    increase, which the tag guarantees. (Replaced by [auto-release.md](auto-release.md), 2026-12-08: a tag now submits the Store
+    update itself.)
 
 ## Owner checks
 

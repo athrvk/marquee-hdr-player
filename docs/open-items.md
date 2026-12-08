@@ -430,6 +430,32 @@ a few DIPs (`docs/design/oled-care.md`, architecture section 16). Left over:
   `PreviewKeyDown` reaches the root) and a click on a black screen on real hardware both passed on 2026-12-07 (acceptance record,
   checks 7 and 8).
 
+## Auto-release follow-ups
+
+From [auto-release.md](design/auto-release.md) (2026-12-08).
+
+- **Expiry.** The Entra client secret (`STORE_CLIENT_SECRET`) and the winget PAT (`WINGET_TOKEN`) lapse. Renew each before it does,
+  or `store` or `winget` fails. Note both expiry dates when they are made.
+- **Concurrency.** Each surface has its own group (`marquee-publish-release`, `-store`, `-winget`) and publishes one run at a
+  time. GitHub keeps one pending job per group, so a third tag queued while two wait replaces the pending one, which then needs
+  "Re-run failed jobs".
+- **Artifact retention.** The Store upload is kept 30 days and `marquee-dist` 3 days. A `store` re-run must come within 30 days
+  of its run, a `release` re-run within 3.
+- **Pinned tools.** `wingetcreate` is pinned to the v1.28.1.0 release asset and its SHA-256, and the
+  `microsoft/microsoft-store-apppublisher` action to the commit of its `v1.4` tag (CLI v0.4.4). Moving either is a deliberate
+  edit of `release.yml`. `msstore`'s telemetry is turned off right after sign-in, so `reconfigure` and the `settings` call that turns it off
+  are counted (the CLI defaults it on at startup and has no environment opt-out in v0.4.4). wingetcreate's own telemetry is left as is.
+- **Store IDs in the log.** The tenant, client and seller IDs show once in the Sign in step's env header before they are masked,
+  like the MSIX identity (S6).
+- **"Blocked right after commit".** Before Partner Center has processed a committed package, a `store` re-run can read the
+  submission as blocked and fail red, submitting nothing. Re-run after a few minutes.
+- **First preflight.** Run the manual `Release` workflow once the settings are in. Its output confirms the real `msstore` status
+  strings and JSON fields the scripts assume.
+- **M11 owner checks, waived on 2026-12-08.** Passed that day: check 1 (the Dolby Vision logo), check 4 (default app set through
+  the card, a cold Stremio Play, no open-with prompt), check 6 (no update row, `update: off (packaged)`), check 7 (logs in
+  `LocalState`), the first part of check 3 (HDR on, then back off), and part of check 5 (the `Marquee-Store` instance key).
+  Waived by the owner: check 2, the rest of checks 3 and 5, and checks 8, 9, 10 and 11.
+
 ## Docs
 
 - Confirm that the Flaticon free licence's redistribution terms allow the app icon file in a public repository.

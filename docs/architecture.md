@@ -625,18 +625,27 @@ two entries.
 
 ### Release
 
+One pushed tag releases on every surface, and only when every check passes. The notes are the tag's message. Design:
+[auto-release.md](design/auto-release.md).
+
 ```mermaid
-flowchart LR
-  T["git tag vX.Y.Z"] --> A["GitHub Actions, windows-2025"]
-  A --> G["Tests (not Category=Playback): 0 failed, 0 skipped"]
-  G --> B["dotnet publish -c Release -r win-x64<br/>self-contained"]
-  B --> Z["Marquee-X.Y.Z-win-x64.zip"]
-  B --> I["Inno Setup, per user<br/>Marquee-X.Y.Z-setup.exe"]
-  Z --> S["Signing step: empty for now"]
-  I --> S
-  S --> R["Draft GitHub Release + SHA256SUMS"]
-  R --> PU["Owner checks the assets and publishes"]
+flowchart TD
+  T["git push origin vX.Y.Z<br/>(annotated tag)"] --> G["test: 0 failed, 0 skipped"]
+  T --> N["notes: the tag's message, checked early"]
+  G --> P["package: zip, installer, install check, SHA256SUMS"]
+  G --> M["msix: Store upload, Test-Package.ps1"]
+  P --> R["release: read the tag's notes,<br/>publish the GitHub Release<br/>(Latest if the highest version)"]
+  M --> R
+  N --> R
+  R -.-> ST["store (off: upload by hand)<br/>submit, set What's new"]
+  R --> W["winget: PR to winget-pkgs"]
+  R --> U["GitHub copies' update check<br/>offers it within a day"]
+  ST --> C["Store certification"]
 ```
+
+Each publishing job runs only on a tag push, never on a manual run or a pull request, and each surface has its own concurrency group.
+`winget` is off until its repo variables are set. `store` is off in the workflow itself for now (`if: false`): the owner uploads the
+`.msixupload` artifact by hand ([auto-release.md](design/auto-release.md), the note at the top). See [CONTRIBUTING.md](../CONTRIBUTING.md) for the setup.
 
 The version comes from the tag. The installer is per user (no administrator), runs `Marquee.exe --register` after copying files and
 `--unregister` before removing them, and keeps `%LOCALAPPDATA%\Marquee` (resume, cache, logs). Hosted Windows runners have no HEVC or
@@ -733,7 +742,7 @@ flowchart LR
   CS -->|"dotnet publish, no switch"| PUB["publish folder<br/>(unchanged)"]
   PUB --> ZIP["Marquee-X.Y.Z-win-x64.zip"]
   PUB --> INNO["Marquee-X.Y.Z-setup.exe"]
-  ZIP --> GHR["Draft GitHub Release<br/>+ SHA256SUMS"]
+  ZIP --> GHR["GitHub Release<br/>+ SHA256SUMS"]
   INNO --> GHR
   MF --> SET["Set-Identity.ps1<br/>repo variables → filled copy in RUNNER_TEMP"]
   SET --> BLD
@@ -743,11 +752,10 @@ flowchart LR
   UP --> W["Invoke-Wack.ps1, CI only:<br/>self-signed copy, appcert<br/>(best effort)"]
   CHK --> ART["Workflow artifact, 30 days<br/>(never on the Release)"]
   W --> REP["WACK report artifact"]
-  ART -.->|"owner downloads"| PC["Partner Center submission<br/>(the Store signs it)"]
+  ART -->|"store job, on a tag"| PC["Partner Center submission<br/>(the Store signs it)"]
 ```
 
-The `msix` job runs on `v*` tags and manual runs, independent of `package` and `release`, so an MSIX failure never blocks the GitHub
-draft. It needs `needs: test` only. The identity (name, publisher) comes from repo variables and is never in the repo: with none set,
+The `msix` job runs on `v*` tags and manual runs and needs `test`. `release` needs both `package` and `msix`, so an MSIX failure now stops the whole release, and the `store` job submits this upload. The identity (name, publisher) comes from repo variables and is never in the repo: with none set,
 the job builds a placeholder package and names the artifact `…-placeholder-not-for-upload`. `Test-Package.ps1` pins what the Store
 needs (the identity, the associations, the logos, `resources.pri`, the FFmpeg DLLs and licences, no `.lib`, `.pdb` or AI/ML runtime file) and installs
 nothing. `Invoke-Wack.ps1` refuses to run outside CI. The listing text, certification notes and screenshot plan are in
