@@ -262,6 +262,90 @@ public sealed class StoreSubmissionScriptTests : IDisposable
         Assert.Equal("state: blocked 0.10.0.0", stdout.Trim());
     }
 
+    // What "msstore publish --noCommit" leaves (msstore v0.4.4): the old package marked for deletion, the new one with no
+    // Version until Partner Center processes it (serialized as null).
+    private const string UncommittedDraft = """
+        {
+          "ApplicationPackages": [
+            { "Version": "0.9.0.0", "FileName": "old.msixupload", "FileStatus": "PendingDelete" },
+            { "Version": null, "FileName": "new.msixupload", "FileStatus": "PendingUpload" }
+          ]
+        }
+        """;
+
+    [Theory]
+    [InlineData("Submission Status = PendingCommit")]
+    [InlineData("Draft")]
+    public void State_UncommittedDraftWithNullVersion_Submit(string status)
+    {
+        var (code, stdout, _) = State(UncommittedDraft, status, "0.9.1");
+
+        Assert.Equal(0, code);
+        Assert.Equal("state: submit", stdout.Trim());
+    }
+
+    [Theory]
+    [InlineData("Submission Status = PendingCommit")]
+    [InlineData("draft")]
+    public void State_UncommittedDraftOfThisVersion_Submit(string status)
+    {
+        // A draft carrying this version was never committed (an earlier attempt stopped before the commit).
+        var (code, stdout, _) = State(TwoListings, status, "0.9.0");
+
+        Assert.Equal(0, code);
+        Assert.Equal("state: submit", stdout.Trim());
+    }
+
+    [Fact]
+    public void State_MissingVersionKey_Tolerated()
+    {
+        const string json = """{ "ApplicationPackages": [ { "FileName": "new.msixupload" }, { "Version": "0.9.0.0" } ] }""";
+        var (code, stdout, _) = State(json, "Published", "0.9.1");
+
+        Assert.Equal(0, code);
+        Assert.Equal("state: submit", stdout.Trim());
+    }
+
+    [Fact]
+    public void State_InFlightWithNullVersionPackage_BlockedNamesTheKnownVersion()
+    {
+        var (code, stdout, _) = State(UncommittedDraft, "Submission Status = Certification", "0.9.1");
+
+        Assert.Equal(0, code);
+        Assert.Equal("state: blocked 0.9.0.0", stdout.Trim());
+    }
+
+    [Theory]
+    [InlineData("Submission Status = CertificationFailed")]
+    [InlineData("CommitFailed")]
+    [InlineData("PreProcessingFailed")]
+    [InlineData("ReleaseFailed")]
+    [InlineData("PublishFailed")]
+    [InlineData("Submission Status = Canceled")]
+    public void State_ThisVersionFailedOrCanceled_Submit(string status)
+    {
+        var (code, stdout, _) = State(TwoListings, status, "0.9.0");
+
+        Assert.Equal(0, code);
+        Assert.Equal("state: submit", stdout.Trim());
+    }
+
+    [Theory]
+    [InlineData("Submission Status = Published")]
+    [InlineData("Submission Status = Certification")]
+    [InlineData("CommitStarted")]
+    [InlineData("PendingPublication")]
+    // "None" is not a failure: msstore v0.4.4 passes Partner Center's status string through and defines no "no submission"
+    // status (with no submission it prints no status line at all).
+    [InlineData("None")]
+    public void State_ThisVersionInFlightOrPublished_AlreadySubmitted(string status)
+    {
+        var (code, stdout, _) = State(TwoListings, status, "0.9.0");
+
+        Assert.Equal(0, code);
+        Assert.Equal("state: already-submitted", stdout.Trim());
+    }
+
     [Fact]
     public void State_MissingApplicationPackages_FailsNamingIt()
     {

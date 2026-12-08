@@ -12,11 +12,19 @@
                  Prints "store: release notes set on <n> listings; publish mode Immediate". The same shape check as Check runs first.
     -Mode Check  Verifies the fields Edit writes exist: at least one listing, each with a BaseListing, and a TargetPublishMode
                  key. Prints the submission's key paths (never values), one per line, then "store: fields ok".
-    -Mode State  Prints exactly one line:
-                   "state: already-submitted"      the packages (ApplicationPackages[*].Version) contain <Version>.0
-                   "state: blocked <version>"      another submission is in flight; <version> is the highest package version
-                   "state: submit"                 otherwise
-                 -Status is the text "msstore submission status <product id>" printed.
+    -Mode State  Prints exactly one line, by the first rule that applies:
+                   1. "state: submit"              the status is an uncommitted draft (PendingCommit or Draft): it is
+                                                   always replaced, since "msstore publish" recreates the draft
+                   2. "state: submit"              the packages (ApplicationPackages[*].Version) contain <Version>.0 and
+                                                   the status is Canceled or any "...Failed"
+                   3. "state: already-submitted"   the packages contain <Version>.0 (any other status)
+                   4. "state: blocked <version>"   another submission is in flight; <version> is the highest package version
+                   5. "state: submit"              otherwise
+                 A package without a Version (missing or null) is skipped: that is a package Partner Center has not
+                 processed yet, such as the one "msstore publish --noCommit" adds to a draft.
+                 -Status is the text "msstore submission status <product id>" printed (or its "Submission Status = <X>"
+                 line). "None" is not treated as a failure: the CLI passes Partner Center's status through, and with no
+                 submission at all it prints no status line.
 
     In flight. The status text is split into words (anything that is not a letter or digit separates them) and a word is
     compared whole, ignoring case, with the list $InFlightStatuses below: the Partner Center submission statuses
@@ -60,6 +68,10 @@ $ErrorActionPreference = 'Stop'
 
 # Statuses that mean a submission is being processed (compared as whole words, case-insensitive).
 $InFlightStatuses = @('CommitStarted', 'PreProcessing', 'Certification', 'Release', 'PendingPublication', 'Publishing')
+# Statuses of a draft that was never committed (whole words, case-insensitive).
+$UncommittedStatuses = @('PendingCommit', 'Draft')
+# Statuses that end a submission without it going live, besides every word ending in "Failed".
+$EndedStatuses = @('Canceled', 'Cancelled')
 
 function Stop-Store([string]$reason) {
     Write-Output "store: $reason"
@@ -176,22 +188,34 @@ switch ($Mode) {
         $packages = $root[$packagesKey]
         if ($packages -isnot [Text.Json.Nodes.JsonArray]) { Stop-Store 'ApplicationPackages is not an array' }
 
+        # A package with no Version (missing or null) has not been processed yet: it is skipped.
         $versions = [Collections.Generic.List[string]]::new()
         foreach ($package in $packages) {
             $versionKey = Find-Key $package 'Version'
-            if ($null -eq $versionKey) { Stop-Store "missing $packagesKey[].Version" }
-            $versions.Add([string]$package[$versionKey].GetValue[string]())
+            if ($null -eq $versionKey) { continue }
+            $value = $package[$versionKey]
+            if ($value -isnot [Text.Json.Nodes.JsonValue]) { continue }
+            $text = [string]$value.ToString()
+            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+            $versions.Add($text)
         }
 
-        if ($versions -contains "$Version.0") {
-            Write-Output 'state: already-submitted'
+        $words = @($statusText -split '[^A-Za-z0-9]+' | Where-Object { $_ })   # -contains and -like below ignore case
+
+        if (@($words | Where-Object { $UncommittedStatuses -contains $_ }).Count -gt 0) {
+            Write-Output 'state: submit'
             exit 0
         }
 
-        $words = @($statusText -split '[^A-Za-z0-9]+' | Where-Object { $_ })
+        if ($versions -contains "$Version.0") {
+            $ended = @($words | Where-Object { $EndedStatuses -contains $_ -or $_ -like '*Failed' }).Count -gt 0
+            if ($ended) { Write-Output 'state: submit' } else { Write-Output 'state: already-submitted' }
+            exit 0
+        }
+
         $inFlight = $false
         foreach ($word in $words) {
-            if ($InFlightStatuses -contains $word) { $inFlight = $true; break }   # -contains ignores case
+            if ($InFlightStatuses -contains $word) { $inFlight = $true; break }
         }
         if (-not $inFlight) {
             Write-Output 'state: submit'
