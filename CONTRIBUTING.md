@@ -57,8 +57,9 @@ the details.
 
 ## Releasing
 
-A pushed `vX.Y.Z` tag is the release. With every check green, the `Release` workflow publishes the GitHub Release, submits the
-Store update and opens the winget PR. Nothing is left to do after the push. The design is
+A pushed `vX.Y.Z` tag is the release. With every check green, the `Release` workflow publishes the GitHub Release and opens the
+winget PR. **The Store update is manual for now** (below): the `store` job is off, because a Partner Center account on a personal
+Microsoft account can't get the Entra app it signs in with (owner, 2026-12-08). The design is
 [docs/design/auto-release.md](docs/design/auto-release.md).
 
 ```mermaid
@@ -70,12 +71,12 @@ flowchart TD
     pkg --> rel["release<br/>notes from the tag, GitHub Release<br/>(Latest if the highest version)"]
     msix --> rel
     notes --> rel
-    rel --> store["store<br/>submit, What's new"]
+    rel -.-> store["store (off: upload by hand)<br/>submit, What's new"]
     rel --> winget["winget<br/>PR to winget-pkgs"]
 ```
 
-**A tag is public on every surface.** One failing check means no surface gets the version. A bad build that passes the checks
-reaches GitHub users (through the update check) and the Store queue together.
+**A tag is public on GitHub and winget at once.** One failing check means no surface gets the version. A bad build that passes the
+checks reaches GitHub users through the update check.
 
 For every release:
 
@@ -91,8 +92,20 @@ For every release:
    ```
 
 4. Watch the run. If a job fails before `release`, nothing was published: fix it, delete the tag (local and remote) and tag again.
-   If `store` or `winget` fails after `release`, the GitHub Release is out. Fix the cause, then use **Re-run failed jobs**.
-   A re-run never submits twice or opens a second PR.
+   If `winget` fails after `release`, the GitHub Release is out. Fix the cause, then use **Re-run failed jobs**.
+   A re-run never opens a second PR.
+5. Upload the Store package by hand (next section).
+
+### Store: upload by hand
+
+1. In the tag's run (Actions, Release, the run for the tag), download the artifact `Marquee-X.Y.Z-store-x64` and unzip it. It holds
+   `Marquee.App_X.Y.Z.0_x64.msixupload`, already checked by `Test-Package.ps1` and the WACK in that run. The artifact is kept 30 days.
+2. Partner Center, Apps and games, Marquee HDR Player: **Start update** (a new submission).
+3. **Packages:** remove the old package if it is listed, upload the `.msixupload`, and save.
+4. **Store listings:** in every language listed, paste the tag's notes into "What's new in this version", and save.
+5. **Submission options:** publish as soon as it passes certification (or as you prefer). Then **Submit for certification**.
+
+Partner Center allows one pending submission: wait for the previous one to go live before submitting the next.
 
 What to know:
 - **Publishing offers the release to every GitHub copy within a day** (the update check reads `/releases/latest`), so tag only a
@@ -103,12 +116,12 @@ What to know:
 - The install check (a silent install and uninstall on the runner) runs on every PR as well as on a tag. Update mode is not run
   there; it is owner check 3.
 - A manual run (Actions, Release, Run workflow) builds and checks but never publishes, even on a tag.
-- **Store:** Partner Center allows one pending submission. If an earlier version is still in certification, `store` fails and names
-  it. Re-run the job once that one is live. Right after a commit, before Partner Center has processed the package, a re-run can
-  read the submission as "blocked" and fail red without submitting anything. Wait a few minutes and re-run. Re-run an older tag's
-  `store` job only if no newer version was submitted since: it would submit a lower version.
-- **Retention:** the Store upload is kept 30 days and the zip and installer 3 days. Re-run a `store` job within 30 days of its run,
-  and a `release` job within 3.
+- **Store (when the `store` job is back on):** Partner Center allows one pending submission. If an earlier version is still in
+  certification, `store` fails and names it. Re-run the job once that one is live. Right after a commit, before Partner Center has
+  processed the package, a re-run can read the submission as "blocked" and fail red without submitting anything. Wait a few minutes
+  and re-run. Re-run an older tag's `store` job only if no newer version was submitted since: it would submit a lower version.
+- **Retention:** the Store upload is kept 30 days and the zip and installer 3 days. Upload to the Store within 30 days of the run,
+  and re-run a `release` job within 3.
 - **Two tags close together:** each surface publishes one run at a time (its own concurrency group). GitHub keeps one pending job per
   group, so if a third tag is queued while two wait, it replaces the pending one. That job then needs **Re-run failed jobs**.
 - Agents never create or push a `v*` tag, and never re-run a tag run's publishing jobs. The owner does both.
@@ -116,9 +129,11 @@ What to know:
 ### One-time setup for automatic releases
 
 Each surface turns on when its settings exist, so nothing publishes to a surface you have not set up. A surface that is off logs
-"not set up" and stops green. Once its variable is set, a missing secret or ID fails its job.
+"not set up" and stops green. Once its variable is set, a missing secret or ID fails its job. **The Store is off in the workflow
+itself for now** (`if: false` on the `store` job and the preflight's Store check), so steps 1 and the `STORE_*` rows of step 2 are
+for later, once the account can get an Entra app.
 
-1. **Partner Center:** Account settings, User management, Microsoft Entra applications. Link or create an Entra tenant if the
+1. **Partner Center (later):** Account settings, User management, Microsoft Entra applications. Link or create an Entra tenant if the
    account has none. Add a new application with the **Manager** role and create a client secret. Note the secret's expiry. Copy the
    tenant ID, the client ID and the seller ID.
 2. **GitHub:** Settings, Secrets and variables, Actions. Set these (they are the repo's first secrets):
@@ -136,14 +151,14 @@ Each surface turns on when its settings exist, so nothing publishes to a surface
 3. **winget first:** the package exists in `winget-pkgs` only after the open first-submission PR merges. Bring that PR up to the
    current version (and the video file extensions added since) and get it merged, then set `WINGET_PACKAGE_ID`. Until then winget is off.
 4. **Check it:** start the `Release` workflow by hand (Actions, Release, Run workflow, on `main` or on a tag). Its preflight prints
-   `<surface>: ok`, `<surface>: not set up`, or fails with the reason. It commits, opens and publishes nothing. Run it once after
+   `winget: ok`, `winget: not set up`, or fails with the reason (the Store check is skipped while the Store is off). It commits, opens and publishes nothing. Run it once after
    the settings are in, before the first tag. Its output also confirms the Store status strings and JSON fields the scripts assume.
 
 **What `WINGET_TOKEN` can do.** A classic PAT with `public_repo` can write to every public repository its account can write to,
 including your other projects. That is the narrowest scope wingetcreate accepts. A separate GitHub account used only for winget is
 safer, because its token can write to nothing else of yours. Either works with this design; the choice is the owner's.
 
-**Expiry.** Give the PAT an expiry, and note the client secret's. When either lapses, `winget` or `store` fails with an
+**Expiry.** Give the PAT an expiry (and, later, note the client secret's). When either lapses, `winget` or `store` fails with an
 authentication error: renew it and re-run the failed job.
 
 ## Where the docs live

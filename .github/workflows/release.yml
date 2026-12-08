@@ -470,9 +470,13 @@ jobs:
   # publishing condition as `release`; its own concurrency group. Off (green, "store: not set up") until STORE_PRODUCT_ID is set;
   # once it is, a missing Store variable or secret fails the job. A re-run never submits twice: this version already in
   # flight or published ends green, and another version still in flight fails, naming it, without cancelling anything.
+  #
+  # OFF (owner, 2026-12-08): a Partner Center account on a personal Microsoft account can't get the Entra app this job signs in
+  # with, so the Store upload is manual for now (CONTRIBUTING, "Store: upload by hand"). To turn it back on, restore this `if`:
+  #   if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
   store:
     needs: release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: false
     runs-on: windows-2025
     timeout-minutes: 60
     permissions:
@@ -867,9 +871,10 @@ jobs:
           Write-Host 'winget: ok'
 
       # As in the store job: the product ID is trimmed (blank means not set up) and passed on through GITHUB_ENV.
+      # OFF with the store job (owner, 2026-12-08); restore `if: ${{ !cancelled() }}` to turn the Store checks back on.
       - name: Store settings
         id: store
-        if: ${{ !cancelled() }}
+        if: false
         shell: pwsh
         env:
           PRODUCT_ID: ${{ vars.STORE_PRODUCT_ID }}

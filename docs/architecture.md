@@ -637,14 +637,15 @@ flowchart TD
   P --> R["release: read the tag's notes,<br/>publish the GitHub Release<br/>(Latest if the highest version)"]
   M --> R
   N --> R
-  R --> ST["store: submit, set What's new"]
+  R -.-> ST["store (off: upload by hand)<br/>submit, set What's new"]
   R --> W["winget: PR to winget-pkgs"]
   R --> U["GitHub copies' update check<br/>offers it within a day"]
   ST --> C["Store certification"]
 ```
 
 Each publishing job runs only on a tag push, never on a manual run or a pull request, and each surface has its own concurrency group.
-`store` and `winget` are off until their repo variables are set. See [CONTRIBUTING.md](../CONTRIBUTING.md) for the setup.
+`winget` is off until its repo variables are set. `store` is off in the workflow itself for now (`if: false`): the owner uploads the
+`.msixupload` artifact by hand ([auto-release.md](design/auto-release.md), the note at the top). See [CONTRIBUTING.md](../CONTRIBUTING.md) for the setup.
 
 The version comes from the tag. The installer is per user (no administrator), runs `Marquee.exe --register` after copying files and
 `--unregister` before removing them, and keeps `%LOCALAPPDATA%\Marquee` (resume, cache, logs). Hosted Windows runners have no HEVC or

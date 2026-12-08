@@ -5,6 +5,13 @@ draft GitHub Release, download the `.msixupload` from the run and submit it in P
 After this change the tag is the release: with every check green, the workflow publishes the GitHub Release, submits the Store
 update and opens the winget PR. The owner does nothing after `git push origin vX.Y.Z`.
 
+> **Store off for now (owner, 2026-12-08, after the build).** Partner Center's Entra app, which the `store` job signs in with, can't
+> be made for an account on a personal Microsoft account (Partner Center asks for a work account; a public Q&A report from
+> September 2026 says creating a tenant from Partner Center doesn't complete for such accounts). The owner chose to upload to the
+> Store by hand for now: the `store` job and the preflight's Store check have `if: false`, the `msix` job still builds and checks the
+> `.msixupload` on every tag, and CONTRIBUTING's "Store: upload by hand" lists the steps. Everything below about the Store describes
+> the job as built, ready to turn back on.
+
 ## The owner's decisions (2026-12-08, binding)
 
 1. **A pushed tag releases a new version on every surface: GitHub, the Microsoft Store and winget.** No draft, and no
