@@ -41,6 +41,8 @@ stateDiagram-v2
   scene: a key acts, and a move or click is swallowed.
 - Paused, Finished or Error coming up during a stall is a scene change: the count restarts at 3 min, as today.
 - Since the line itself shows only after 1 s of real starvation while not paused, the earliest fade is about 31 s into a stall.
+- **Accepted side effects:** a buffering blip restarts the stats-panel count (the scene changes), and a faded stats panel comes back at
+  full opacity when a stall that went black ends (the playback wake clears the dim).
 - **Unchanged:** playing is never dimmed. The Retry card's "Reconnecting…" and the opening line ("Waiting for the stream…") still count as
   playing. The ruling names the buffering line; widening it is a later call.
 - **Dolby Vision:** the black layer is the same one a paused fade uses, which the owner checked over Dolby Vision
@@ -68,3 +70,5 @@ m5-launch-identity.md) record the change. Each gets a short "changed by bufferin
 
 On a real stalled stream: the screen goes black about 30 s after "Buffering…" shows, wakes by itself when the picture moves, and
 Dolby Vision stays on. Then leave a title at about 1:00, close, reopen: it resumes with the "Resumed from" line.
+A stall that gives up (90 s) brings the error card up under the black (static to static stays black), so the first move or click only
+wakes it.

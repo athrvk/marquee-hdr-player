@@ -134,6 +134,53 @@ public class OledCareTests
     }
 
     [Fact]
+    public void Paused_then_buffering_switches_the_count_to_thirty_seconds()
+    {
+        var (care, clock, _, _) = Create(Scene.Paused);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        care.SetScene(Scene.Buffering);
+        clock.Advance(OledCare.BufferingIdle - Tick);
+        Assert.Equal(OledDim.None, Dim(care));
+        clock.Advance(Tick);
+        Assert.Equal(OledDim.Black, Dim(care));
+    }
+
+    [Fact]
+    public void Buffering_that_ends_before_thirty_seconds_never_dims()
+    {
+        var (care, clock, log, _) = Create(Scene.Buffering);
+        clock.Advance(TimeSpan.FromSeconds(20));
+        care.SetScene(Scene.Playing);
+        clock.Advance(TimeSpan.FromHours(24));
+        Assert.Equal(OledDim.None, Dim(care));
+        Assert.Empty(log);
+    }
+
+    [Fact]
+    public void Buffering_with_the_stats_panel_open_goes_black_at_thirty_seconds_without_a_stats_fade()
+    {
+        var (care, clock, log, _) = Create(Scene.Buffering);
+        care.SetStatsOpen(true);
+        clock.Advance(OledCare.BufferingIdle - Tick);
+        Assert.Equal(OledDim.None, Dim(care));
+        clock.Advance(Tick);
+        Assert.Equal(OledDim.Black, Dim(care));
+        Assert.Equal(["oled: faded (buffering)"], log);
+    }
+
+    [Theory]
+    [InlineData(Scene.Paused)]
+    [InlineData(Scene.Error)]
+    public void A_black_buffering_screen_stays_black_when_a_static_scene_comes_up(Scene next)
+    {
+        var (care, clock, log, _) = Create(Scene.Buffering);
+        clock.Advance(OledCare.BufferingIdle);
+        care.SetScene(next);
+        Assert.Equal(OledDim.Black, Dim(care));
+        Assert.Equal(["oled: faded (buffering)"], log);
+    }
+
+    [Fact]
     public void Buffering_then_paused_starts_the_three_minute_count_fresh()
     {
         var (care, clock, _, _) = Create(Scene.Buffering);

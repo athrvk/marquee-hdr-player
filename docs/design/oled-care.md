@@ -128,7 +128,7 @@ The orbit runs beside it, on its own 2 min clock, in every state while care is o
 **Core: `Marquee.Core/Screen/OledCare.cs`, pure, no UI types.** It follows `ScreenModel`'s shape (`ScreenModel.cs:48-90`: one lock, timers
 from the injected clock, a per-timer epoch, `Changed` raised outside the lock).
 
-- Inputs: `SetEnabled(bool)`, `SetScene(Scene)` with `Scene` = `Playing | Paused | Finished | Error | Ready | None`, `SetStatsOpen(bool)`,
+- Inputs: `SetEnabled(bool)`, `SetScene(Scene)` with `Scene` = `Playing | Paused | Finished | Error | Ready | Buffering | None`, `SetStatsOpen(bool)`,
   `SetMenuOpen(bool)`, `SetScrubbing(bool)`, and `Input(InputKind)` for `Mouse | Click | Key`.
 - `Input` returns `Wake { WasBlack, Swallow }`. `Swallow` is true for a `Click` or `Mouse` that woke from black, never for a `Key`.
 - Output, `OledState(Dim, X, Y)`, with `Dim` = `None | Black | Stats` and the shift in DIP. `Changed` fires when it changes.
@@ -142,14 +142,14 @@ instant wake, the stats panel's opacity, the shift (rounded to whole physical pi
 **Input hooks.** The same real-move filter as `ScreenView.cs:242-253` on the root; a root `PreviewKeyDown` for any key (it runs before the
 accelerators, so the wake comes before the action); `PointerPressed` for clicks and touch. `SetScrubbing` follows `BottomBar`'s drag.
 
-**Log lines.** `oled: faded (<paused|finished|error|ready|stats>)`, `oled: woke (<mouse|click|key|playback>)`, `oled: care on`,
+**Log lines.** `oled: faded (<paused|finished|error|ready|buffering|stats>)`, `oled: woke (<mouse|click|key|playback>)`, `oled: care on`,
 `oled: care off`. The orbit is not logged per step; steps appear only in the detailed `--log` lines. The launch logs `oled: care off` once
 if the stored setting is off (an addition for bug reports, not in the rulings).
 
 ## Dev driver additions (Debug only)
 
 - The `state` line gains `oled=<dim|awake> shift=<x,y>` (`dim` for either fade; `x,y` as `0,0`), after `awake=` at `MainWindow.DevScript.cs:403`.
-- `MARQUEE_DEV_OLED_IDLE=<n>s` (default 3 min) and `MARQUEE_DEV_OLED_STEP=<n>s` (default 2 min), read once in Debug builds like
+- `MARQUEE_DEV_OLED_IDLE=<n>s` (default 3 min; it sets the 30 s stall idle too) and `MARQUEE_DEV_OLED_STEP=<n>s` (default 2 min), read once in Debug builds like
   `MARQUEE_DEV_STATS`, so a script does not wait 3 minutes. Release ignores both.
 - A script step `wake <mouse|click|key>` calls the model's `Input`, the same call the hooks make (the driver sends no real input).
 - `dev-run.ps1` keeps SDR clips for unattended runs. Nothing here touches Windows HDR.

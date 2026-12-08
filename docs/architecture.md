@@ -1469,8 +1469,8 @@ moved or resized. [The design](design/oled-care.md) is the authority; this is th
 stateDiagram-v2
     [*] --> Awake
     Awake --> Counting: scene is static, or stats open while playing
-    Counting --> Counting: input, scene change (restart 3 min)
-    Counting --> Black: 3 min, static scene (faded: reason)
+    Counting --> Counting: input, scene change (restart 3 min; 30 s while buffering)
+    Counting --> Black: 3 min, static scene; 30 s, buffering (faded: reason)
     Counting --> StatsHidden: 3 min, playing with stats open (faded: stats)
     Black --> Awake: input (woke: mouse, click, key)
     Black --> Awake: scene no longer static (woke: playback)
@@ -1478,9 +1478,6 @@ stateDiagram-v2
     StatsHidden --> Black: pause or end, then 3 min
     Awake --> Awake: care off (shift back to 0,0)
 ```
-
-A stall (the "Buffering…" line up, no card) is a static scene too, but its count is 30 s, not 3 min (`OledCare.BufferingIdle`, changed by
-[buffering-fade-resume.md](design/buffering-fade-resume.md), 2026-12-08); it wakes at once when the line goes (woke: playback).
 
 The orbit runs beside it, on its own 2 min clock, in every state while care is on. A step due during a scrub or a drag waits for
 its end and is taken once, with no catch-up; a step due while black is taken at once, unseen.
@@ -1536,7 +1533,7 @@ Each step moves exactly 1 DIP in one axis, 24 positions on the ring, one step ev
 
 | Line | When |
 |---|---|
-| `oled: faded (paused\|finished\|error\|ready\|stats)` | The black cover starts (the reason is the scene), or the stats panel fades |
+| `oled: faded (paused\|finished\|error\|ready\|buffering\|stats)` | The black cover starts (the reason is the scene), or the stats panel fades |
 | `oled: woke (mouse\|click\|key\|playback)` | Input lifted it, or the scene stopped being static (a Play, Watch again, a Retry, a dropped file) |
 | `oled: care on`, `oled: care off` | The setting changed; `care off` is also logged once at launch when the stored setting is off |
 | `settings: oledCare=<bool> saved` | The choice was written to the settings file (`AppPaths.Settings`: `settings.json`, `settings-dev.json` in a Debug build, in `LocalState` in a Store build) |
