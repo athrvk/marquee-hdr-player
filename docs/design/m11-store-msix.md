@@ -522,6 +522,8 @@ sequenceDiagram
 
 ## CI: the `msix` job
 
+> Replaced by [auto-release.md](auto-release.md) (2026-12-08): a tag publishes the GitHub Release, submits the Store update and opens the winget PR; the draft and manual-submit rules below are history.
+
 A new job in `.github/workflows/release.yml`. It's independent of `release`, so an MSIX failure never blocks the GitHub draft.
 
 | | |
