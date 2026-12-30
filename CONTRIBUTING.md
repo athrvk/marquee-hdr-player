@@ -158,8 +158,8 @@ for later, once the account can get an Entra app.
 **Why `workflow`.** Before opening its PR, wingetcreate syncs the token account's `winget-pkgs` fork with Microsoft's repository
 through GitHub's API. When Microsoft has changed one of its workflow files since the fork was last synced, GitHub refuses that sync
 to a token without the `workflow` scope, and wingetcreate reports it as "Failed to connect to GitHub. Check your network
-connection." (this happened on 0.9.1, whose PR was then opened by hand). Without `workflow`, the job works only while the fork
-happens to be in sync.
+connection." Without `workflow`, the job works only while the fork happens to be in sync. A fine-grained token fails the same
+way (0.9.1's `WINGET_TOKEN` was one; its winget PR was then opened by hand).
 
 **What `WINGET_TOKEN` can do.** A classic PAT with `public_repo` and `workflow` can write to every public repository its account can
 write to, including your other projects and their workflow files. A separate GitHub account used only for winget is safer, because
