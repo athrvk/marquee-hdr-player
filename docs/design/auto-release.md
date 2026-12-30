@@ -108,7 +108,8 @@ tags pushed close together publish one after the other and never race.
 ### `winget` (needs `release`)
 
 `wingetcreate update <package id> --version X.Y.Z --urls <the release's setup.exe URL> --release-notes-url <the release page>
---token <token> --submit`. The token is a classic PAT with the `public_repo` scope (fine-grained tokens aren't supported);
+--token <token> --submit`. The token is a classic PAT with the `public_repo` and `workflow` scopes (fine-grained tokens aren't supported; `workflow`
+lets wingetcreate sync the fork when upstream has changed a workflow file, see CONTRIBUTING);
 wingetcreate forks `winget-pkgs` under that account. The manifest has one installer node (x64, Inno, user scope), so one URL.
 `wingetcreate` is downloaded on the runner from its official release; nothing is installed on the owner's machine.
 
@@ -133,12 +134,12 @@ Once a surface's variable is set, a missing secret or ID for that surface fails 
 | `STORE_TENANT_ID`, `STORE_CLIENT_ID`, `STORE_SELLER_ID` | variables | The Entra app's tenant and client IDs, and the Partner Center seller ID |
 | `STORE_CLIENT_SECRET` | **secret** | The Entra app's client secret |
 | `WINGET_PACKAGE_ID` | variable | `athrvk.Marquee` |
-| `WINGET_TOKEN` | **secret** | A classic GitHub PAT, `public_repo` scope only |
+| `WINGET_TOKEN` | **secret** | A classic GitHub PAT, `public_repo` and `workflow` scopes (changed 2026-12-30: 0.9.1's fork sync needed `workflow`) |
 
 These are the repo's first secrets. The identity variables stay variables, as in M11 (S6).
 
-**What `WINGET_TOKEN` can do (the owner's call).** A classic PAT with `public_repo` can write to every public repository its
-account can write to, including the owner's other projects. That's the narrowest scope wingetcreate accepts. The safer option is a
+**What `WINGET_TOKEN` can do (the owner's call).** A classic PAT with `public_repo` and `workflow` can write to every public
+repository its account can write to, including the owner's other projects and their workflow files. The safer option is a
 separate GitHub account used only for winget, whose token can write to nothing of the owner's. The owner chooses which account
 holds the token, and either works with this design. Give the token an expiry and note it in open items, like the client secret.
 

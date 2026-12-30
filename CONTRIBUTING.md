@@ -136,7 +136,8 @@ for later, once the account can get an Entra app.
 1. **Partner Center (later):** Account settings, User management, Microsoft Entra applications. Link or create an Entra tenant if the
    account has none. Add a new application with the **Manager** role and create a client secret. Note the secret's expiry. Copy the
    tenant ID, the client ID and the seller ID.
-2. **GitHub:** Settings, Secrets and variables, Actions. Set these (they are the repo's first secrets):
+2. **GitHub:** Settings, Secrets and variables, Actions. Set these. A **variable** goes on the Variables tab, not under Secrets: the
+   workflow reads `vars.*`, so an ID saved as a secret reads as empty and that surface logs "not set up" (this happened on 0.9.1).
 
    | Name | Kind | What |
    |---|---|---|
@@ -144,7 +145,7 @@ for later, once the account can get an Entra app.
    | `STORE_TENANT_ID`, `STORE_CLIENT_ID`, `STORE_SELLER_ID` | variables | The Entra app's tenant and client IDs, and the Partner Center seller ID |
    | `STORE_CLIENT_SECRET` | secret | The Entra app's client secret |
    | `WINGET_PACKAGE_ID` | variable | `Publisher.Name` of the winget package. Turns the winget surface on |
-   | `WINGET_TOKEN` | secret | A classic GitHub PAT with the `public_repo` scope only (fine-grained tokens are not supported) |
+   | `WINGET_TOKEN` | secret | A classic GitHub PAT with the `public_repo` and `workflow` scopes (fine-grained tokens are not supported) |
 
    The Store IDs show once in the run's "Sign in to Partner Center" step header, before they are masked. They are identifiers, not
    secrets, like the MSIX identity variables.
@@ -154,9 +155,15 @@ for later, once the account can get an Entra app.
    `winget: ok`, `winget: not set up`, or fails with the reason (the Store check is skipped while the Store is off). It commits, opens and publishes nothing. Run it once after
    the settings are in, before the first tag. Its output also confirms the Store status strings and JSON fields the scripts assume.
 
-**What `WINGET_TOKEN` can do.** A classic PAT with `public_repo` can write to every public repository its account can write to,
-including your other projects. That is the narrowest scope wingetcreate accepts. A separate GitHub account used only for winget is
-safer, because its token can write to nothing else of yours. Either works with this design; the choice is the owner's.
+**Why `workflow`.** Before opening its PR, wingetcreate syncs the token account's `winget-pkgs` fork with Microsoft's repository
+through GitHub's API. When Microsoft has changed one of its workflow files since the fork was last synced, GitHub refuses that sync
+to a token without the `workflow` scope, and wingetcreate reports it as "Failed to connect to GitHub. Check your network
+connection." Without `workflow`, the job works only while the fork happens to be in sync. A fine-grained token fails the same
+way (0.9.1's `WINGET_TOKEN` was one; its winget PR was then opened by hand).
+
+**What `WINGET_TOKEN` can do.** A classic PAT with `public_repo` and `workflow` can write to every public repository its account can
+write to, including your other projects and their workflow files. A separate GitHub account used only for winget is safer, because
+its token can write to nothing else of yours. Either works with this design; the choice is the owner's.
 
 **Expiry.** Give the PAT an expiry (and, later, note the client secret's). When either lapses, `winget` or `store` fails with an
 authentication error: renew it and re-run the failed job.
